@@ -96,6 +96,14 @@ class SecurityPolicy:
     src_zone: str = "any"
     dst_zone: str = "any"
     action: str = "permit"
+    src_addr: str = "any"
+    dst_addr: str = "any"
+    src6: str = ""
+    dst6: str = ""
+    service: str = "any"
+    application: str = ""
+    time_range: str = ""
+    mac: str = ""
 
 
 class DataEngine:
@@ -106,6 +114,7 @@ class DataEngine:
         self.acls: dict[str, list[AclRule]] = {}
         self.policies: list[SecurityPolicy] = []
         self.zones: dict[str, list[str]] = {}
+        self.time_ranges: dict[str, dict] = {}
         self.ipsec_proposals: dict[str, dict] = {}
         self.ipsec_policies: dict[str, dict] = {}
         self.sas: list[dict] = []

@@ -187,7 +187,8 @@ def _create_ports(backend: LiveBackend) -> str:
     """
     mode = "ipvlan" if _same_netns_as_pid1() else "veth-host-peer"
     uplink = _uplink()
-    for spec in all_ge_ports():
+    limit = int(os.environ.get("NE_PORT_COUNT", "18"))
+    for spec in all_ge_ports()[:limit]:
         linux = spec["linux"]
         peer = linux + "p"
         if mode == "veth-host-peer":
@@ -207,13 +208,23 @@ def _create_ports(backend: LiveBackend) -> str:
             if up.returncode != 0:
                 raise SystemExit(f"无法在宿主机拉起 {peer}: {up.stderr}")
         else:
-            if not uplink:
-                raise SystemExit("容器里没有默认路由网卡，GE 口无法接到外部网络")
-            try:
-                backend.ip("link", "add", linux, "link", uplink, "type", "ipvlan", "mode", "l2")
-            except Exception as exc:
-                if "File exists" not in str(exc):
-                    raise SystemExit(f"无法在 {uplink} 上创建 ipvlan {linux}: {exc}")
+            created_external = False
+            if uplink:
+                try:
+                    backend.ip("link", "add", linux, "link", uplink, "type", "ipvlan", "mode", "l2")
+                    created_external = True
+                except Exception as exc:
+                    if "File exists" in str(exc):
+                        created_external = True
+            if not created_external:
+                # 没有 ipvlan 时仍创建接口，双容器脚本会再补一条跨 netns 的 underlay。
+                try:
+                    backend.ip("link", "add", linux, "type", "veth", "peer", "name", peer)
+                except Exception as exc:
+                    if "File exists" not in str(exc):
+                        raise
+                backend.ip("link", "set", peer, "up")
+                mode = "veth-internal"
         backend.ip("link", "set", linux, "up")
         created = backend.vpp(f"create host-interface name {linux}").strip()
         if created and "unknown" in created.lower():

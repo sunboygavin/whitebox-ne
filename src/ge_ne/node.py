@@ -8,7 +8,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from .backend import CommandError, DryBackend
-from .engine import AclRule, ApnInstance, DataEngine, IfitInstance
+from .engine import AclRule, ApnInstance, DataEngine, IfitInstance, SecurityPolicy
 from .ports import TOTAL_PORTS, parse_interface
 from .profile import (
     APN_CAPACITY,
@@ -63,7 +63,7 @@ class Node:
         self.vrfs: dict[str, dict] = {}
         self.vlans: dict[str, dict] = {}
         self.bfd: list[dict] = []
-        self.srv6: dict = {"locator": None, "prefix": None, "opcodes": []}
+        self.srv6: dict = {"locator": None, "prefix": None, "opcodes": [], "policies": []}
         self.sids_used = 0
         self.telemetry_ms = TELEMETRY_MIN_MS
         self.syslog: list[str] = []
@@ -199,6 +199,7 @@ class Node:
             "qos": e.qos,
             "ips_loaded": e.ips_loaded,
             "zones": e.zones,
+            "time_ranges": e.time_ranges,
             "sec_policies": [vars(p) if hasattr(p, "__dict__") else p for p in e.policies],
         }
 
@@ -220,6 +221,8 @@ class Node:
         e.qos = blob.get("qos") or {}
         e.ips_loaded = bool(blob.get("ips_loaded"))
         e.zones = blob.get("zones") or {}
+        e.time_ranges = blob.get("time_ranges") or {}
+        e.policies = [SecurityPolicy(**item) for item in (blob.get("sec_policies") or [])]
 
     def note(self, text: str) -> None:
         self.log.append(text)
@@ -559,6 +562,32 @@ class Node:
         )
         self.sids_used = len([o for o in self.srv6["opcodes"] if o["behavior"].startswith("end-dt")])
         self.note(f"srv6 sid {sid} {behavior}")
+
+    def add_srv6_policy(self, name: str, endpoint: str, color: int, bsid: str, nxt: str) -> None:
+        """EVPN/L3VPN over SRv6 Policy：BSID 与下一跳 SID 装进 VPP sr policy。"""
+        self.require("srv6")
+        self.backend.vpp_ok(f"sr policy add bsid {bsid} next {nxt}")
+        policies = [p for p in self.srv6.setdefault("policies", []) if p.get("name") != name]
+        policies.append(
+            {
+                "name": name,
+                "endpoint": endpoint,
+                "color": int(color),
+                "bsid": bsid,
+                "next": nxt,
+            }
+        )
+        self.srv6["policies"] = policies
+        self.note(f"srv6 policy {name} endpoint {endpoint} color {color} bsid {bsid}")
+
+    def steer_srv6(self, prefix: str, policy: str) -> None:
+        self.require("srv6")
+        found = next((p for p in self.srv6.get("policies") or [] if p.get("name") == policy), None)
+        if not found:
+            raise ValueError(f"没有 SRv6 policy {policy}")
+        self.backend.vpp_ok(f"sr steer l3 {prefix} via bsid {found['bsid']}")
+        found["steer"] = prefix
+        self.note(f"srv6 steer {prefix} policy {policy}")
 
     def telemetry_interval(self, ms: int) -> None:
         self.require("telemetry")

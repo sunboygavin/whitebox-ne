@@ -28,8 +28,8 @@
 | GE基础款 | 20 | SRv6支持要求 | SRv6 BE TI-LFA | 否 | 关闭（D列否） | 关闭（D列否） | FRR | 命令默认拒绝 |  |
 | GE基础款 | 21 | SRv6支持要求 | VPN FRR over SRv6 BE | 否 | 关闭（D列否） | 关闭（D列否） | FRR | 命令默认拒绝 |  |
 | GE基础款 | 22 | SRv6规格要求 | End.DT4/DT6 SID 个数 | 128个 | 按 D 列容量 | 按 D 列容量 | VPP | 分配器上限 128，live 安装 DT4/DT6 |  |
-| GE基础款 | 23 | VPN支持要求 | 本地 VRF 与 EVPN L3VPN over SRv6 | 是 | 启用 | 启用（继承） | FRR+VPP | ip vpn-instance + vpp fib-table/DT4/DT6 |  |
-| GE基础款 | 24 | QoS支持要求 | 带宽与 CIR/PIR | 是 | 启用 | 启用（继承） | VPP | qos car / vpp policer |  |
+| GE基础款 | 23 | VPN支持要求 | 本地 VRF 与 EVPN L3VPN over SRv6 | 是 | 启用 | 启用（继承） | FRR+VPP | ip vpn-instance + vpp DT4/DT6；segment-routing ipv6 policy/steer 下发 VPP sr policy |  |
+| GE基础款 | 24 | QoS支持要求 | 带宽与 CIR/PIR | 是 | 启用 | 启用（继承） | VPP | qos car cir/pir 与 interface bandwidth；vpp policer |  |
 | GE基础款 | 25 | OAM支持要求 | SNMP、Syslog、Netconf | 是 | 启用 | 启用（继承） | 管理 | snmpd + 日志文件 + TCP/830 NETCONF get-config |  |
 | GE基础款 | 26 | OAM支持要求 | Telemetry | 是 | 启用 | 启用（继承） | 管理 | 50ms 采样写 telemetry.jsonl 与 :9095/metrics |  |
 | GE基础款 | 27 | OAM支持要求 | Telemetry 最小采样周期 | 50ms | 按 D 列容量 | 按 D 列容量 | 管理 | 小于 50ms 的配置被拒绝 |  |
@@ -91,4 +91,3 @@
 | GE安全款 | 47 | IPSEC隧道数 | 策略≥512 且并发隧道≥512 | 是 | 按 D 列容量 | 按 D 列容量 | VPP+引擎 | 分配器接受 512、拒绝 513；live 在 VPP 安装实际 SA |  |
 
 共 81 行（GE基础款 36，GE安全款 45）。
-

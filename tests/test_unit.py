@@ -175,6 +175,49 @@ class L3VpnTest(unittest.TestCase):
         self.assertIn("advertise ipv4 unicast", text)
         self.assertNotIn("type macip", text)
 
+    def test_srv6_policy_and_bandwidth_and_security_rule(self):
+        os.environ["NE_PROFILE"] = "security"
+        profile = load_profile("security")
+        root = tempfile.mkdtemp(prefix="wb-pol-")
+        node = Node(profile, DryBackend(), root)
+        shell = Shell(node)
+        text = shell.run_lines([
+            "system-view",
+            "segment-routing ipv6",
+            "policy vpn1 endpoint 2001:db8:ffff::2 color 100 binding-sid 2001:db8:a::b1 next 2001:db8:b::d4",
+            "steer l3 10.20.1.0/24 policy vpn1",
+            "quit",
+            "interface GE0/0/0",
+            "bandwidth 1000000",
+            "quit",
+            "time-range work from 08:00 to 18:00",
+            "security-policy",
+            "rule name r1",
+            "source-zone trust",
+            "destination-zone untrust",
+            "source-address 10.1.1.0/24",
+            "destination-address 10.9.0.0/24",
+            "source-ipv6 2001:db8:1::/64",
+            "destination-ipv6 2001:db8:90::/64",
+            "service tcp",
+            "application http",
+            "time-range work",
+            "action permit",
+        ])
+        self.assertNotIn("Error:", text, text)
+        pol = node.srv6["policies"][0]
+        self.assertEqual(pol["bsid"], "2001:db8:a::b1")
+        self.assertEqual(pol["steer"], "10.20.1.0/24")
+        self.assertEqual(node.ifs["GE0/0/0"]["bandwidth"], 1000000)
+        rule = node.engine.policies[-1]
+        self.assertEqual(rule.src_addr, "10.1.1.0/24")
+        self.assertEqual(rule.src6, "2001:db8:1::/64")
+        self.assertEqual(rule.dst6, "2001:db8:90::/64")
+        self.assertEqual(node.engine.time_ranges["work"]["from"], "08:00")
+        vpp = "\n".join(c[1] for c in node.backend.calls if c[0] == "vpp")
+        self.assertIn("sr policy add bsid 2001:db8:a::b1 next 2001:db8:b::d4", vpp)
+        self.assertIn("sr steer l3 10.20.1.0/24 via bsid 2001:db8:a::b1", vpp)
+
 
 class NetconfAuthTest(unittest.TestCase):
     def test_edit_config_without_password_is_rejected(self):

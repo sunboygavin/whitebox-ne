@@ -114,7 +114,7 @@ def check_l3(instance: str, remote_prefix: str, vrf: str) -> tuple[bool, str]:
     )
     vpn_text = vpn.stdout or ""
     vrf_text = vrf_rib.stdout or ""
-    ok = remote_prefix in vpn_text or remote_prefix in vrf_text
+    ok = (remote_prefix in vpn_text or remote_prefix in vrf_text) and "sid=" in (vpn_text + vrf_text)
     report = [
         f"== show bgp ipv4 vpn ({instance}) ==",
         vpn_text or vpn.stderr or "(empty)",

@@ -5,7 +5,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 if docker ps --format '{{.Names}}' 2>/dev/null | grep -q '^cpe-'; then
-  echo "跳板已有 cpe 容器。1.6G 内存只跑 1 个实例。" >&2
+  echo "跳板已有 cpe 容器。日常只留 1 个实例。要做双实例三层联调请用 scripts/jump-dual-l3vpn.sh（每实例堆 64M）。" >&2
   docker ps --format 'table {{.Names}}\t{{.Status}}\t{{.Ports}}'
   exit 1
 fi

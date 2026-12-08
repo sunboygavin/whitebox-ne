@@ -234,6 +234,20 @@ class Shell:
             self.node.set_locator(self.ctx["locator"], parts[1], int(parts[2]) if len(parts) > 2 else 64)
             self.node.save()
             return ""
+        if self.view == "srv6" and parts[0] == "policy":
+            # policy NAME endpoint IPV6 color N binding-sid SID next SID
+            name = parts[1]
+            endpoint = parts[parts.index("endpoint") + 1]
+            color = int(parts[parts.index("color") + 1])
+            bsid = parts[parts.index("binding-sid") + 1]
+            nxt = parts[parts.index("next") + 1]
+            self.node.add_srv6_policy(name, endpoint, color, bsid, nxt)
+            self.node.save()
+            return ""
+        if self.view == "srv6" and parts[:2] == ["steer", "l3"]:
+            self.node.steer_srv6(parts[2], parts[parts.index("policy") + 1])
+            self.node.save()
+            return ""
         if self.view == "locator" and parts[0] == "opcode":
             vpn = ""
             if "vpn-instance" in parts:
@@ -448,6 +462,14 @@ class Shell:
             self.node.engine.zones.setdefault(self.ctx["zone"], []).append(parts[2])
             self.node.save()
             return ""
+        if parts[0] == "time-range" and "from" in parts and "to" in parts:
+            self.node.require("secpolicy")
+            self.node.engine.time_ranges[parts[1]] = {
+                "from": parts[parts.index("from") + 1],
+                "to": parts[parts.index("to") + 1],
+            }
+            self.node.save()
+            return ""
         if parts == ["security-policy"]:
             self.node.require("secpolicy")
             self.stack.append("secpolicy")
@@ -462,6 +484,22 @@ class Shell:
                 rule["src_zone"] = parts[1]
             elif parts[0] == "destination-zone":
                 rule["dst_zone"] = parts[1]
+            elif parts[0] == "source-address":
+                rule["src_addr"] = parts[1]
+            elif parts[0] == "destination-address":
+                rule["dst_addr"] = parts[1]
+            elif parts[0] == "source-ipv6":
+                rule["src6"] = parts[1]
+            elif parts[0] == "destination-ipv6":
+                rule["dst6"] = parts[1]
+            elif parts[0] == "service":
+                rule["service"] = parts[1]
+            elif parts[0] == "application":
+                rule["application"] = parts[1]
+            elif parts[0] == "time-range":
+                rule["time_range"] = parts[1]
+            elif parts[0] == "mac-address":
+                rule["mac"] = parts[1]
             elif parts[0] == "action":
                 rule["action"] = parts[1]
             from .engine import SecurityPolicy
@@ -469,12 +507,20 @@ class Shell:
             self.node.engine.policies = [
                 p for p in self.node.engine.policies if getattr(p, "name", None) != rule["name"]
             ]
-            self.node.engine.policies.append(SecurityPolicy(**{
-                "name": rule["name"],
-                "src_zone": rule.get("src_zone", "any"),
-                "dst_zone": rule.get("dst_zone", "any"),
-                "action": rule.get("action", "permit"),
-            }))
+            self.node.engine.policies.append(SecurityPolicy(
+                name=rule["name"],
+                src_zone=rule.get("src_zone", "any"),
+                dst_zone=rule.get("dst_zone", "any"),
+                action=rule.get("action", "permit"),
+                src_addr=rule.get("src_addr", "any"),
+                dst_addr=rule.get("dst_addr", "any"),
+                src6=rule.get("src6", ""),
+                dst6=rule.get("dst6", ""),
+                service=rule.get("service", "any"),
+                application=rule.get("application", ""),
+                time_range=rule.get("time_range", ""),
+                mac=rule.get("mac", ""),
+            ))
             self.node.save()
             return ""
         if parts[:2] == ["ztna", "policy"]:
@@ -542,6 +588,10 @@ class Shell:
             cir = int(parts[parts.index("cir") + 1])
             pir = int(parts[parts.index("pir") + 1]) if "pir" in parts else cir
             self.node.qos_car(spec, cir, pir)
+        elif parts[0] == "bandwidth":
+            kbps = int(parts[1])
+            self.node.qos_car(spec, kbps, kbps)
+            self.node.ifs[spec["huawei"]]["bandwidth"] = kbps
         elif parts[:2] == ["isis", "enable"]:
             self.node.isis_enable_if(spec, parts[2])
         elif parts[:2] == ["ipsec", "policy"]:
@@ -671,8 +721,14 @@ class Shell:
             lines = [f"Locator {n.srv6.get('locator')} {n.srv6.get('prefix')}"]
             for op in n.srv6.get("opcodes") or []:
                 lines.append(f" {op['sid']} {op['behavior']} vpn {op.get('vpn','')}")
+            for pol in n.srv6.get("policies") or []:
+                lines.append(
+                    f" policy {pol['name']} endpoint {pol['endpoint']} color {pol['color']} "
+                    f"bsid {pol['bsid']} next {pol['next']} steer {pol.get('steer','')}"
+                )
             lines.append("---- VPP ----")
             lines.append(b.vpp("show sr localsids"))
+            lines.append(b.vpp("show sr policies"))
             return "\n".join(lines)
         if what.startswith("vpn-instance") or what == "ip vpn-instance":
             text = [f"{name} RD {body['rd']}" for name, body in n.vrfs.items()]

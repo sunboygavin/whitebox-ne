@@ -1,10 +1,26 @@
 # 跨主机三层：L3VPN over SRv6 BE
 
-两台机器，不是同一台宿主机上的两个 compose service。
+## 同一跳板上的双实例
+
+可以在阿里云跳板这一台机器上起两个容器做 EVPN L3VPN over SRv6。内存约 1.6G，所以每个实例 VPP 堆 **64M**、只要核心插件、只建 2 个口。管理口 A 用 TCP **8787**，B 用 TCP **18081**，都不要用 8081。
+
+```bash
+cd /root/whitebox-ne
+sudo docker build -f docker/Dockerfile.cpe -t whitebox-cpe:latest .
+sudo ./scripts/jump-dual-l3vpn.sh
+```
+
+有 compose 插件时也可以 `docker compose -f docker-compose.dual.yml up -d`，然后仍用上面的脚本做互联和检查；脚本本身用 `docker run`，不依赖插件。
+
+通过时两边 `show bgp ipv4 vpn` 都有对端 IPv4 前缀，并且输出里有 `sid=`。`vppctl show sr localsids` 能看到 End.DT4。这是三层 VPN，不是 MAC EVPN。
+
+## 两台机器
+
+日常也可以一台跳板加一台 Bot。跳板日常只留 1 个实例（堆 128M）；上面的双实例是专门的联调。
 
 | 节点 | 机器 | 内存 | 启动 | 管理口 |
 | --- | --- | --- | --- | --- |
-| A | 阿里云跳板 `59.110.34.246`。代码在 `/root/whitebox-ne`。已有 4G swap、Docker 24.0.9 和 compose 插件。物理内存约 1.6G | 只跑 **1** 个实例。`NE_VPP_HEAP=128M`，`NE_VPP_PLUGINS=core` | `NE_PROFILE=routing` | 实例内 HTTPS 8080，宿主机映射 **TCP 8787**。不要用 8081 |
+| A | 阿里云跳板 `59.110.34.246`。代码在 `/root/whitebox-ne`。已有 4G swap、Docker 24.0.9 和 compose 插件。物理内存约 1.6G | 日常 **1** 个实例，`NE_VPP_HEAP=128M`、`NE_VPP_PLUGINS=core`。双实例联调用 `jump-dual-l3vpn.sh`，每实例 **64M** | `NE_PROFILE=routing` | 实例内 HTTPS 8080，宿主机映射 **TCP 8787**。双实例的 B 用 **18081**。不要用 8081 |
 | B | Bot 电脑，另一台 Linux，可装 Docker | 可大于跳板。路由版默认堆 256M、全量插件；内存不够就同样 128M + core | `NE_PROFILE=routing`，需要安全功能再用 `security` | 安全版宿主机端口 **18081**，不是 8081 |
 
 跳板到不了 Bot 内网。Bot 可以 SSH 到跳板。两边都没有全局 IPv6。SRv6 的 underlay 用隧道里的 IPv6。

@@ -7,7 +7,9 @@
 - `NE_PROFILE=routing`：GE基础款，FRR 控制面 + VPP 数据面
 - `NE_PROFILE=security`：GE安全款，在路由能力上打开 IPsec、国密、NAT66/NAT64、零信任和内容安全
 
-部署是单机 Docker Compose，或 Ubuntu 上的 `ip netns`。不使用 Kubernetes。配置执行 `save` 后写入启动配置，重启回放。说明见 `docs/技术选型.md`、`docs/阿里云部署.md`、`docs/运维.md`、`docs/数联CPE对标矩阵.md`。
+部署是单机 Docker Compose，或 Ubuntu 上的 `ip netns`。不使用 Kubernetes。配置执行 `save` 后写入启动配置，重启回放。说明见 `docs/技术选型.md`、`docs/阿里云部署.md`、`docs/运维.md`、`docs/离线安装.md`、`docs/跨主机L3VPN-SRv6.md`、`docs/数联CPE对标矩阵.md`。
+
+离线包不进 git。在有网的机器执行 `sudo ./scripts/pack-offline.sh`，或从 PR 的 Actions 工作流 `offline-package` 下载 artifact `whitebox-ne-offline`。安装机执行 `sudo ./install.sh routing` 或 `sudo ./install.sh security`。跳板管理口用 TCP 8787，安全版用 18081，不用 8081。约 1.6G 内存时路由版堆 128M；双实例联调每实例 64M，脚本是 `scripts/jump-dual-l3vpn.sh`。
 
 ```bash
 sudo ./scripts/start-ne.sh routing cpe-routing
