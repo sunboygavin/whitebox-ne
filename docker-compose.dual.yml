@@ -12,6 +12,7 @@ services:
       NE_IN_CONTAINER: "1"
       NE_VPP_HEAP: 64M
       NE_VPP_PLUGINS: core
+      NE_FRR_MINIMAL: "1"
       NE_PORT_COUNT: "2"
     cap_add: [NET_ADMIN, NET_RAW, SYS_ADMIN, IPC_LOCK]
     devices:
@@ -29,6 +30,7 @@ services:
       NE_IN_CONTAINER: "1"
       NE_VPP_HEAP: 64M
       NE_VPP_PLUGINS: core
+      NE_FRR_MINIMAL: "1"
       NE_PORT_COUNT: "2"
     cap_add: [NET_ADMIN, NET_RAW, SYS_ADMIN, IPC_LOCK]
     devices:

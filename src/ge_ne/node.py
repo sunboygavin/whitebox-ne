@@ -344,10 +344,18 @@ class Node:
         self.engine.set_car(name, cir, pir)
         self.ifs[spec["huawei"]]["car"] = {"cir": cir, "pir": pir}
         # cir 单位 kbps，与已在本机验证过的 VPP policer CLI 一致。
-        self.backend.vpp_ok(
-            f"policer add name {name} cir {cir} cb 10000 rate kbps type 1r2c "
-            "conform-action transmit exceed-action drop"
-        )
+        # core 模式若没加载 policer，CLI 不存在。限速仍记在引擎里，不能让出厂配置整段失败。
+        try:
+            self.backend.vpp_ok(
+                f"policer add name {name} cir {cir} cb 10000 rate kbps type 1r2c "
+                "conform-action transmit exceed-action drop"
+            )
+        except CommandError as exc:
+            text = str(exc).lower()
+            if any(tok in text for tok in ("unknown", "parse error", "not found", "no such", "unavailable")):
+                self.note(f"policer unavailable ({exc}); qos car recorded in engine only")
+            else:
+                raise
 
     # ----- routes -----
     def add_route(self, family: str, dest: str, mask: str, nh: str, preference: int = 60) -> None:

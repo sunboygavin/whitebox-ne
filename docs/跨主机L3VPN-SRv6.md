@@ -20,8 +20,8 @@ sudo ./scripts/jump-dual-l3vpn.sh
 
 | 节点 | 机器 | 内存 | 启动 | 管理口 |
 | --- | --- | --- | --- | --- |
-| A | 阿里云跳板 `59.110.34.246`。代码在 `/root/whitebox-ne`。已有 4G swap、Docker 24.0.9 和 compose 插件。物理内存约 1.6G | 日常 **1** 个实例，`NE_VPP_HEAP=128M`、`NE_VPP_PLUGINS=core`。双实例联调用 `jump-dual-l3vpn.sh`，每实例 **64M** | `NE_PROFILE=routing` | 实例内 HTTPS 8080，宿主机映射 **TCP 8787**。双实例的 B 用 **18081**。不要用 8081 |
-| B | Bot 电脑，另一台 Linux，可装 Docker | 可大于跳板。路由版默认堆 256M、全量插件；内存不够就同样 128M + core | `NE_PROFILE=routing`，需要安全功能再用 `security` | 安全版宿主机端口 **18081**，不是 8081 |
+| A | 阿里云跳板 `59.110.34.246`。代码在 `/root/whitebox-ne`。已有 4G swap、Docker 24.0.9 和 compose 插件。物理内存约 1.6G | `node-jump.sh`：堆 **64M**、`NE_VPP_PLUGINS=core`、`NE_FRR_MINIMAL=1`、`--network host`。双实例用 `jump-dual-l3vpn.sh`，每实例 64M | `NE_PROFILE=routing` | host 网络时管理 HTTPS 在宿主机 **TCP 8080**。不要用 **8081**。端口映射模式才用 8787 |
+| B | Bot 电脑，另一台 Linux，可装 Docker | 路由版对打：堆 **128M**、core、`NE_FRR_MINIMAL=1`、`--network host`。安全版仍是 256M 全量插件 | `NE_PROFILE=routing`，需要安全功能再用 `security` | 路由版同样是宿主机 **8080**。安全版映射 **18081**，不是 8081 |
 
 跳板到不了 Bot 内网。Bot 可以 SSH 到跳板。两边都没有全局 IPv6。SRv6 的 underlay 用隧道里的 IPv6。
 
@@ -34,7 +34,8 @@ sudo ./scripts/jump-dual-l3vpn.sh
 3. 隧道内地址：跳板 `fd00:c::1/64`，Bot `fd00:c::2/64`。
 4. Locator 走隧道：`2001:db8:a::/64` 在跳板，`2001:db8:b::/64` 在 Bot，经 `fd00:c::` 互指。
 5. BGP 用这条 IPv6 建邻居，地址族是 **ipv4 vpn**（三层 VPN 前缀）加上 EVPN 里的 `advertise ipv4 unicast`（Type-5 三层前缀）。验收不看 MAC/Type-2。
-6. 跳板不要再起第二个 cpe 容器或 netns。
+6. `wg0` 必须有 IPv6 link-local：跳板 `fe80::1/64`，Bot `fe80::2/64`。没有它时 FRR 报 `nexthop_set failed`，BGP 建不起来。`wg-underlay.sh` 会写进 `Address` 并再执行一次 `ip -6 addr replace`。已有隧道时不要 down/up，只补这一条地址。
+7. 跨机容器用 `--network host`，FRR 才能绑到宿主机的 `wg0`。同一台机器上的双容器仍用端口映射，不要两个实例同时 host 网络抢 179/8080。
 
 ## 启动
 
@@ -66,7 +67,7 @@ sudo ./scripts/wg-underlay.sh jump
 sudo ./scripts/wg-underlay.sh bot
 ```
 
-隧道起来后，`ip -6 addr show dev wg0` 应看到跳板 `fd00:c::1/64` 或 Bot `fd00:c::2/64`。`ping -6 -c 1 fd00:c::对方` 通，这才是 SRv6 的 IPv6 underlay。
+隧道起来后，`ip -6 addr show dev wg0` 应同时看到全局地址（跳板 `fd00:c::1/64` 或 Bot `fd00:c::2/64`）和 link-local（`fe80::1/64` 或 `fe80::2/64`）。`ping -6 -c 1 fd00:c::对方` 通，这才是 SRv6 的 IPv6 underlay。
 
 期望：`ip -6 addr show dev wg0` 能看到 `fd00:c::1` 或 `fd00:c::2`，`ping -6 -c 1 fd00:c::对方` 通。
 
@@ -124,6 +125,17 @@ Route Distinguisher: 65002:1
 Bot 上把 `--remote-prefix` 换成 `10.10.1.0/24`，`--instance cpe-b`。
 
 本机可先跑不依赖公网的控制面检查：`sudo ./scripts/l3vpn-local-lab.sh`。通过时两边 VRF BGP 表都有对方的 IPv4 前缀。
+
+## 低内存（约 1.6G 跳板）
+
+2026-12-08 跨机控制面是按下面这组参数跑通的：跳板 `cpe-a` 堆 64M，Bot `cpe-b` 堆 128M，两边都是 routing、`NE_VPP_PLUGINS=core`、`NE_FRR_MINIMAL=1`、`NE_PORT_COUNT=2`、`--network host`。两边 `show bgp ipv4 vpn` 都有对端前缀且带 `sid=`（跳板看到 `10.20.1.0/24 ... sid=2001:db8:b::`，Bot 看到 `10.10.1.0/24 ... sid=2001:db8:a::`）。`ge_ne.l3vpn check` 两边退出码 0。
+
+- **core 不能是空插件目录。** 空目录时 `create host-interface` 不存在。core 关闭默认插件，只启用 `af_packet_plugin.so` 和 `policer_plugin.so`。SRv6 的 End.DT 在 VPP 主程序里，不靠插件。
+- **`NE_FRR_MINIMAL=1`** 只启动 zebra、staticd、bgpd。把 ospfd/isisd/bfdd 一起拉起来会在 1.6G 上把内存打满。这时出厂配置不再下发 OSPF、ISIS、BFD、RIP；静态路由、BGP、VRF、SRv6 locator 仍下发。
+- **出厂 `qos car` 保留。** policer 插件在时会下发到 VPP。CLI 不存在时只记在引擎里并继续启动，不把整段初始配置打失败。
+- 跳板若 IPv6 被关掉或 overcommit 很紧，先执行 `sysctl -w vm.overcommit_memory=1` 和 `sysctl -w net.ipv6.conf.all.disable_ipv6=0`。`node-jump.sh` 会写入 `/etc/sysctl.d/99-whitebox-cpe.conf`。
+- 跳板 VPP `show sr localsids` 能看到 `2001:db8:a::d4` / `::d6`。Bot 上 FRR locator 已是 `2001:db8:b::`，VPP localsid 仍可能停在出厂的 `2001:db8:a::`。控制面验收不依赖这一条，数据面 SID 对齐留到后续。
+- 安全版双节点和 SRv6 policy 这次没有在真机上跑。
 
 ## 和单机 compose 的差别
 

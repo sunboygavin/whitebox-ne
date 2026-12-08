@@ -25,6 +25,13 @@ from .profile import load_profile
 from .services import start_background
 
 FRR_DAEMONS = ["zebra", "staticd", "bgpd", "ospfd", "isisd", "bfdd", "ripd", "vrrpd"]
+FRR_DAEMONS_MINIMAL = ["zebra", "staticd", "bgpd"]
+
+
+def _frr_daemons() -> list[str]:
+    if os.environ.get("NE_FRR_MINIMAL") == "1":
+        return list(FRR_DAEMONS_MINIMAL)
+    return list(FRR_DAEMONS)
 
 
 def _run(argv: list[str], check: bool = False) -> subprocess.CompletedProcess:
@@ -34,19 +41,23 @@ def _run(argv: list[str], check: bool = False) -> subprocess.CompletedProcess:
 def _write_vpp_startup(root: Path, sock: str, prefix: str) -> Path:
     log = root / "vpp.log"
     conf = root / "startup.conf"
-    # 跳板默认走小堆：NE_VPP_HEAP=64M 且 NE_VPP_PLUGINS=core。
-    # 64M 带全量插件会在初始化时耗尽堆；核心转发（含 SRv6 End.DT4）不加载插件即可启动。
-    # 跳板物理内存约 1.6G，默认堆 128M。128M 及以下自动只留 VPP 核心（含 SRv6），
-    # 否则全量插件会在初始化时把堆耗尽。跳板同时只跑这一个实例。
+    # 约 1.6G 内存：堆 64M/128M 走 core。不能把插件目录指到空路径，
+    # 否则 create host-interface 没有 af_packet，policer CLI 也不存在。
+    # 默认关掉其余插件，只打开 af_packet 和 policer。SRv6 End.DT 在 vpp 主程序里。
     heap = os.environ.get("NE_VPP_HEAP", "128M")
     plugins_mode = os.environ.get("NE_VPP_PLUGINS", "")
     if not plugins_mode:
         digits = "".join(ch for ch in heap if ch.isdigit()) or "128"
         plugins_mode = "core" if int(digits) <= 128 else "full"
     if plugins_mode == "core":
-        empty = root / "empty-plugins"
-        empty.mkdir(parents=True, exist_ok=True)
-        plugin_lines = ["plugins {", f"  path {empty}", "}"]
+        plugin_lines = [
+            "plugins {",
+            "  plugin default { disable }",
+            "  plugin dpdk_plugin.so { disable }",
+            "  plugin af_packet_plugin.so { enable }",
+            "  plugin policer_plugin.so { enable }",
+            "}",
+        ]
         stat_size = "8M"
     else:
         plugin_lines = [
@@ -93,8 +104,9 @@ def _prepare_frr(name: str) -> None:
         shutil.rmtree(inst, ignore_errors=True)
     inst.mkdir(parents=True, exist_ok=True)
     src = Path("/etc/frr/daemons").read_text(encoding="utf-8")
+    enabled = _frr_daemons()
     for daemon in FRR_DAEMONS + ["ospf6d"]:
-        src = src.replace(f"{daemon}=no", f"{daemon}=yes" if daemon in FRR_DAEMONS else f"{daemon}=no")
+        src = src.replace(f"{daemon}=no", f"{daemon}=yes" if daemon in enabled else f"{daemon}=no")
     (inst / "daemons").write_text(src, encoding="utf-8")
     (inst / "vtysh.conf").write_text("service integrated-vtysh-config\n", encoding="utf-8")
     (inst / "frr.conf").write_text(
@@ -109,7 +121,7 @@ def _prepare_frr(name: str) -> None:
 
 def _start_frr(name: str, log_dir: Path) -> list[int]:
     pids = []
-    for daemon in FRR_DAEMONS:
+    for daemon in _frr_daemons():
         log = log_dir / f"{daemon}.log"
         proc = subprocess.Popen(
             [

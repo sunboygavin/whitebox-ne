@@ -46,11 +46,13 @@ PUB="$(cat "$WG_DIR/publickey")"
 echo "本端 WireGuard 公钥: ${PUB}"
 echo "把这行公钥填到对端 $WG_DIR/peer.pub 后再 up。"
 if [[ "$ROLE" == "jump" ]]; then
-  ADDR="fd00:c::1/64"
+  ADDR="fd00:c::1/64, fe80::1/64"
   PEER_IP="fd00:c::2/128"
+  LL="fe80::1/64"
 else
-  ADDR="fd00:c::2/64"
+  ADDR="fd00:c::2/64, fe80::2/64"
   PEER_IP="fd00:c::1/128"
+  LL="fe80::2/64"
   if [[ -z "$JUMP_ENDPOINT" ]]; then
     echo "Bot 必须设置 JUMP_ENDPOINT=跳板公网 IP" >&2
     exit 2
@@ -84,6 +86,11 @@ PEER="$(cat "$WG_DIR/peer.pub")"
 chmod 600 "$WG_DIR/wg0.conf"
 wg-quick down wg0 >/dev/null 2>&1 || true
 wg-quick up wg0
+# FRR 给 BGP 下一跳选源地址时要求接口有 IPv6 link-local。没有 fe80:: 会 nexthop_set failed。
+ip -6 addr replace "$LL" dev wg0
+sysctl -w net.ipv6.conf.all.disable_ipv6=0 >/dev/null || true
+sysctl -w net.ipv6.conf.default.disable_ipv6=0 >/dev/null || true
+sysctl -w net.ipv6.conf.wg0.disable_ipv6=0 >/dev/null || true
 if [[ "$WG_TRANSPORT" == "tcp" ]]; then
   if ! command -v socat >/dev/null; then
     apt-get install -y socat || dnf install -y socat

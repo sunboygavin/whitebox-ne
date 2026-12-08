@@ -19,7 +19,7 @@ up_one() {
     --cap-add NET_ADMIN --cap-add NET_RAW --cap-add SYS_ADMIN --cap-add IPC_LOCK \
     --device /dev/net/tun \
     -e NE_PROFILE=routing -e NE_NAME="$name" -e NE_IN_CONTAINER=1 \
-    -e NE_VPP_HEAP=64M -e NE_VPP_PLUGINS=core -e NE_PORT_COUNT=2 \
+    -e NE_VPP_HEAP=64M -e NE_VPP_PLUGINS=core -e NE_FRR_MINIMAL=1 -e NE_PORT_COUNT=2 \
     -p "${web}:8080/tcp" -p "${bgp}:179/tcp" \
     whitebox-cpe:latest
 }

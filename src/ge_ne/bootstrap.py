@@ -2,8 +2,13 @@
 
 from __future__ import annotations
 
+import os
+
 
 def lines(profile: str) -> list[str]:
+    # NE_FRR_MINIMAL=1 只起 zebra/staticd/bgpd。ospf/isis/bfd/rip 没有守护进程，
+    # 下发会让启动配置失败。静态路由、BGP、VRF、SRv6 仍在。
+    minimal = os.environ.get("NE_FRR_MINIMAL") == "1"
     cmds = [
         "system-view",
         f"sysname {'CPE-SEC' if profile == 'security' else 'CPE-RT'}",
@@ -22,22 +27,32 @@ def lines(profile: str) -> list[str]:
         "quit",
         "ip route-static 10.9.0.0 255.255.255.0 10.1.1.2",
         "ipv6 route-static 2001:db8:90:: 64 2001:db8:1::2",
-        "ospf 1 router-id 10.0.0.1",
-        "area 0.0.0.0",
-        "network 10.1.1.0 0.0.0.255",
-        "quit",
-        "quit",
+    ]
+    if not minimal:
+        cmds += [
+            "ospf 1 router-id 10.0.0.1",
+            "area 0.0.0.0",
+            "network 10.1.1.0 0.0.0.255",
+            "quit",
+            "quit",
+        ]
+    cmds += [
         "bgp 65001",
         "router-id 10.0.0.1",
         "peer 10.1.1.2 as-number 65002",
         "quit",
-        "isis 1",
-        "network-entity 49.0001.0000.0000.0001.00",
-        "is-level level-2",
-        "quit",
-        "interface GE0/0/0",
-        "isis enable 1",
-        "quit",
+    ]
+    if not minimal:
+        cmds += [
+            "isis 1",
+            "network-entity 49.0001.0000.0000.0001.00",
+            "is-level level-2",
+            "quit",
+            "interface GE0/0/0",
+            "isis enable 1",
+            "quit",
+        ]
+    cmds += [
         "vlan 100",
         "description users",
         "quit",
@@ -60,13 +75,18 @@ def lines(profile: str) -> list[str]:
         "opcode ::d6 end-dt6 vpn-instance vpn1",
         "quit",
         "quit",
-        "bfd",
-        "session wan0 peer 10.1.1.2 interface GE0/0/0",
-        "min-tx-interval 100",
-        "min-rx-interval 100",
-        "detect-multiplier 3",
-        "quit",
-        "quit",
+    ]
+    if not minimal:
+        cmds += [
+            "bfd",
+            "session wan0 peer 10.1.1.2 interface GE0/0/0",
+            "min-tx-interval 100",
+            "min-rx-interval 100",
+            "detect-multiplier 3",
+            "quit",
+            "quit",
+        ]
+    cmds += [
         "apn instance app1 id 1",
         "match destination 10.9.0.10 protocol tcp dest-port 443",
         "quit",
@@ -86,9 +106,10 @@ def lines(profile: str) -> list[str]:
         "network 10.1.1.0 mask 255.255.255.0",
         "gateway-list 10.1.1.1",
         "quit",
-        "rip 1",
-        "return",
     ]
+    if not minimal:
+        cmds.append("rip 1")
+    cmds.append("return")
     if profile == "security":
         cmds += [
             "system-view",

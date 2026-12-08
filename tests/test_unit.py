@@ -175,6 +175,53 @@ class L3VpnTest(unittest.TestCase):
         self.assertIn("advertise ipv4 unicast", text)
         self.assertNotIn("type macip", text)
 
+    def test_minimal_frr_bootstrap_keeps_bgp_and_qos(self):
+        os.environ["NE_FRR_MINIMAL"] = "1"
+        try:
+            text = "\n".join(lines("routing"))
+        finally:
+            os.environ.pop("NE_FRR_MINIMAL", None)
+        self.assertIn("bgp 65001", text)
+        self.assertIn("qos car cir 100000 pir 200000", text)
+        self.assertIn("locator MAIN", text)
+        self.assertNotIn("ospf 1", text)
+        self.assertNotIn("\nisis 1\n", "\n" + text + "\n")
+        self.assertNotIn("\nbfd\n", "\n" + text + "\n")
+        self.assertNotIn("rip 1", text)
+
+    def test_core_plugins_keep_af_packet_and_policer(self):
+        from ge_ne.startup import _write_vpp_startup
+
+        os.environ["NE_VPP_PLUGINS"] = "core"
+        os.environ["NE_VPP_HEAP"] = "64M"
+        try:
+            root = Path(tempfile.mkdtemp(prefix="wb-vpp-"))
+            conf = _write_vpp_startup(root, "/run/vpp/cpe-a.sock", "cpe-a")
+            text = conf.read_text(encoding="utf-8")
+        finally:
+            os.environ.pop("NE_VPP_PLUGINS", None)
+            os.environ.pop("NE_VPP_HEAP", None)
+        self.assertIn("plugin af_packet_plugin.so { enable }", text)
+        self.assertIn("plugin policer_plugin.so { enable }", text)
+        self.assertIn("main-heap-size 64M", text)
+        self.assertNotIn("empty-plugins", text)
+
+    def test_qos_car_survives_missing_policer_cli(self):
+        from ge_ne.backend import CommandError
+
+        class NoPolicer(DryBackend):
+            def vpp_ok(self, line: str) -> str:
+                if line.startswith("policer "):
+                    raise CommandError("unknown command: policer")
+                return super().vpp_ok(line)
+
+        os.environ["NE_PROFILE"] = "routing"
+        node = Node(load_profile("routing"), NoPolicer(), tempfile.mkdtemp(prefix="wb-car-"))
+        spec = node.ensure_if("GE0/0/0")
+        node.qos_car(spec, 100000, 200000)
+        self.assertEqual(node.ifs["GE0/0/0"]["car"]["cir"], 100000)
+        self.assertTrue(any("policer unavailable" in line for line in node.log))
+
     def test_srv6_policy_and_bandwidth_and_security_rule(self):
         os.environ["NE_PROFILE"] = "security"
         profile = load_profile("security")

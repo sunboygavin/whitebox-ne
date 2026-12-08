@@ -18,4 +18,6 @@ mkdir -p /var/lib/whitebox /var/log/whitebox /run/vpp /var/run/frr
 exec ip netns exec "$NAME" env \
   NE_INSIDE=1 NE_PROFILE="$PROFILE" NE_NAME="$NAME" PYTHONPATH="$PYTHONPATH" \
   NE_VPP_HEAP="${NE_VPP_HEAP:-256M}" NE_VPP_PLUGINS="${NE_VPP_PLUGINS:-full}" \
+  NE_FRR_MINIMAL="${NE_FRR_MINIMAL:-}" NE_PORT_COUNT="${NE_PORT_COUNT:-}" \
+  NE_FACTORY_RESET="${NE_FACTORY_RESET:-}" \
   python3 -m ge_ne.startup start --profile "$PROFILE" --name "$NAME" --foreground
