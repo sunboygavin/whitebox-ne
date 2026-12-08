@@ -1,0 +1,19 @@
+#!/bin/bash
+# 启动一个数联 CPE 虚拟化网元。
+# 用法: sudo ./scripts/start-ne.sh routing|security [名称]
+# 容器内由 entrypoint 设置 NE_IN_CONTAINER=1，不再套 ip netns。
+set -euo pipefail
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+export PYTHONPATH="${ROOT}/src${PYTHONPATH:+:$PYTHONPATH}"
+PROFILE="${1:-${NE_PROFILE:-routing}}"
+NAME="${2:-${NE_NAME:-cpe-${PROFILE}}}"
+if [[ "${NE_IN_CONTAINER:-}" == "1" ]]; then
+  exec python3 -m ge_ne.startup start --profile "$PROFILE" --name "$NAME" --foreground
+fi
+if [[ "$(id -u)" -ne 0 ]]; then
+  exec sudo -E NE_PROFILE="$PROFILE" NE_NAME="$NAME" PYTHONPATH="$PYTHONPATH" "$0" "$PROFILE" "$NAME"
+fi
+ip netns add "$NAME" 2>/dev/null || true
+mkdir -p /var/lib/whitebox /var/log/whitebox /run/vpp /var/run/frr
+exec ip netns exec "$NAME" env NE_INSIDE=1 NE_PROFILE="$PROFILE" NE_NAME="$NAME" PYTHONPATH="$PYTHONPATH" \
+  python3 -m ge_ne.startup start --profile "$PROFILE" --name "$NAME" --foreground

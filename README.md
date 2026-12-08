@@ -1,5 +1,22 @@
 # WhiteBox Network Element (NE) Project - 深度开发与部署指南
 
+## 数联 CPE 虚拟化网元（routing / security）
+
+同一套代码，用参数启动两个版本，对标 Excel **D 列「数联CPE」**（不是智享 SDWAN 的 E/F 列）：
+
+- `NE_PROFILE=routing`：GE基础款，FRR 控制面 + VPP 数据面
+- `NE_PROFILE=security`：GE安全款，在路由能力上打开 IPsec、国密、NAT66/NAT64、零信任和内容安全
+
+部署是单机 Docker Compose，或 Ubuntu 上的 `ip netns`。不使用 Kubernetes。配置执行 `save` 后写入启动配置，重启回放。说明见 `docs/技术选型.md`、`docs/阿里云部署.md`、`docs/运维.md`、`docs/数联CPE对标矩阵.md`。
+
+```bash
+sudo ./scripts/start-ne.sh routing cpe-routing
+sudo ./scripts/necli --name cpe-routing -c "display version"
+sudo ./scripts/smoke-cpe.sh
+```
+
+
+
 这是一个**生产级、企业级**的白盒网元实施方案，基于 **FRRouting (FRR)** 协议栈构建，旨在提供高性能、标准化、可观测的路由和管理功能。
 
 **🎉 v2.0 优化版 (2026-02-26)** - 借鉴 VyOS 和 OpenConfig 最佳实践
