@@ -222,6 +222,45 @@ class L3VpnTest(unittest.TestCase):
         self.assertEqual(node.ifs["GE0/0/0"]["car"]["cir"], 100000)
         self.assertTrue(any("policer unavailable" in line for line in node.log))
 
+    def test_locator_rehome_and_l2_evpn_command(self):
+        from ge_ne.l2vpn import frr_lines as l2_lines
+
+        os.environ["NE_PROFILE"] = "routing"
+        node = Node(load_profile("routing"), DryBackend(), tempfile.mkdtemp(prefix="wb-l2-"))
+        node.set_locator("MAIN", "2001:db8:a::", 64)
+        node.add_opcode("::d4", "end-dt4", "vpn1")
+        node.add_opcode("::d6", "end-dt6", "vpn1")
+        node.set_locator("MAIN", "2001:db8:b::", 64)
+        sids = {op["opcode"]: op["sid"] for op in node.srv6["opcodes"]}
+        self.assertEqual(sids["::d4"], "2001:db8:b::d4")
+        self.assertEqual(sids["::d6"], "2001:db8:b::d6")
+        vpp = "\n".join(c[1] for c in node.backend.calls if c[0] == "vpp")
+        self.assertIn("sr localsid del address 2001:db8:a::d4", vpp)
+        self.assertIn("sr localsid address 2001:db8:b::d4 behavior end.dt4 0", vpp)
+        shell = Shell(node)
+        text = shell.run_lines([
+            "system-view",
+            "bgp 65001",
+            "router-id 10.0.0.1",
+            "quit",
+            "evpn vni 100 rd 65001:100 rt 65001:100 mac 02:00:00:00:00:0a interface GE0/0/0.100",
+        ])
+        self.assertNotIn("Error:", text, text)
+        self.assertEqual(node.l2evpn[0]["mac"], "02:00:00:00:00:0a")
+        self.assertIn("set interface l2 bridge", vpp + "\n" + "\n".join(
+            c[1] for c in node.backend.calls if c[0] == "vpp"
+        ))
+        rendered = "\n".join(l2_lines(
+            local_asn="65001", peer_asn="65002", router_id="10.0.0.1",
+            local_v6="fd00:c::1", peer_v6="fd00:c::2",
+            vni="100", rd="65001:100", rt="65001:100", mac="02:00:00:00:00:0a",
+        ))
+        self.assertIn("address-family l2vpn evpn", rendered)
+        self.assertIn("advertise-all-vni", rendered)
+        self.assertIn("vni 100", rendered)
+        self.assertNotIn("bgp local-mac", rendered)
+        self.assertNotIn("address-family ipv4 vpn", rendered)
+
     def test_srv6_policy_and_bandwidth_and_security_rule(self):
         os.environ["NE_PROFILE"] = "security"
         profile = load_profile("security")

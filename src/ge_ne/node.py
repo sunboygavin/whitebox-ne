@@ -62,6 +62,7 @@ class Node:
         self.rip: dict | None = None
         self.vrfs: dict[str, dict] = {}
         self.vlans: dict[str, dict] = {}
+        self.l2evpn: list[dict] = []
         self.bfd: list[dict] = []
         self.srv6: dict = {"locator": None, "prefix": None, "opcodes": [], "policies": []}
         self.sids_used = 0
@@ -94,6 +95,7 @@ class Node:
             "rip": self.rip,
             "vrfs": self.vrfs,
             "vlans": self.vlans,
+            "l2evpn": self.l2evpn,
             "bfd": self.bfd,
             "srv6": self.srv6,
             "sids_used": self.sids_used,
@@ -337,6 +339,15 @@ class Node:
             raise ValueError("子接口 VLAN 与终止 vid 不一致")
         self.ifs[spec["huawei"]]["dot1q"] = vid
         self.vlans.setdefault(str(vid), {"id": vid, "description": ""})
+        self.vlans[str(vid)]["interface"] = spec["huawei"]
+        # 子接口已在 ensure_if 里 create sub-interfaces。这里把它放进桥域，二层转发不依赖内核 8021q。
+        self.backend.vpp(f"set interface state {spec['vpp']} up")
+        bridged = self.backend.vpp(f"set interface l2 bridge {spec['vpp']} {vid}")
+        if "unknown" in bridged.lower() or "parse error" in bridged.lower():
+            self.note(f"vpp l2 bridge unavailable ({bridged})")
+        else:
+            self.vlans[str(vid)]["bridge"] = spec["vpp"]
+            self.note(f"dot1q {spec['huawei']} vid {vid} bridge {spec['vpp']}")
 
     def qos_car(self, spec: dict, cir: int, pir: int) -> None:
         self.require("qos")
@@ -528,6 +539,7 @@ class Node:
     def set_locator(self, name: str, prefix: str, plen: int) -> None:
         self.require("srv6")
         cidr = f"{prefix}/{plen}" if "/" not in prefix else prefix
+        old = self.srv6.get("prefix")
         self.srv6["locator"] = name
         self.srv6["prefix"] = cidr
         self.backend.frr_set(
@@ -541,6 +553,8 @@ class Node:
             "exit",
             "exit",
         )
+        if old and old != cidr:
+            self._rehome_sids(old, cidr)
 
     def add_opcode(self, opcode: str, behavior: str, vpn: str = "") -> None:
         self.require("srv6")
@@ -570,6 +584,68 @@ class Node:
         )
         self.sids_used = len([o for o in self.srv6["opcodes"] if o["behavior"].startswith("end-dt")])
         self.note(f"srv6 sid {sid} {behavior}")
+
+    def _rehome_sids(self, old_cidr: str, new_cidr: str) -> None:
+        """Locator 前缀改了之后，把 VPP localsid 从旧前缀迁到新前缀。"""
+        new_base = new_cidr.split("/")[0]
+        for op in list(self.srv6.get("opcodes") or []):
+            old_sid = op.get("sid") or ""
+            opcode = op.get("opcode") or ""
+            new_sid = new_base + opcode.lstrip(":") if new_base.endswith("::") else new_base + opcode
+            if old_sid and old_sid != new_sid:
+                self.backend.vpp(f"sr localsid del address {old_sid}")
+            behavior = op.get("behavior") or "end"
+            if behavior == "end-dt4":
+                cmd = f"sr localsid address {new_sid} behavior end.dt4 0"
+            elif behavior == "end-dt6":
+                cmd = f"sr localsid address {new_sid} behavior end.dt6 0"
+            else:
+                cmd = f"sr localsid address {new_sid} behavior end"
+            self.backend.vpp(cmd)
+            op["sid"] = new_sid
+            self.note(f"srv6 rehome {old_sid} -> {new_sid}")
+
+    def add_l2_evpn(self, vni: int, rd: str, rt: str, mac: str, spec: dict) -> None:
+        """二层 EVPN：FRR 宣告 Type-2 MAC，VPP 把子接口放进同一桥域。"""
+        self.require("evpn")
+        self.require("vlan")
+        asn = (self.bgp or {}).get("asn") or "65001"
+        router_id = (self.bgp or {}).get("router_id") or "10.0.0.1"
+        self.backend.frr_set(
+            f"router bgp {asn}",
+            f"bgp router-id {router_id}",
+            "address-family l2vpn evpn",
+            "advertise-all-vni",
+            f"vni {int(vni)}",
+            f"rd {rd}",
+            f"route-target both {rt}",
+            "exit-vni",
+            "exit-address-family",
+            "exit",
+        )
+        self.note(
+            "FRR 不把 MAC 写入 Type-2：bgp local-mac 需要内核 VXLAN 活 VNI，"
+            f"本机没有该设备。MAC {mac} 装在 VPP l2fib"
+        )
+        vid = spec.get("vlan") or int(vni)
+        if spec.get("vlan"):
+            self.set_dot1q(spec, int(spec["vlan"]))
+        self.backend.vpp(f"set interface l2 bridge {spec['vpp']} {vid}")
+        fib = self.backend.vpp(f"l2fib add {mac} {vid} {spec['vpp']} static")
+        if "unknown" in (fib or "").lower():
+            self.note(f"vpp l2fib unavailable ({fib})")
+        self.l2evpn = [item for item in self.l2evpn if item.get("vni") != int(vni)]
+        self.l2evpn.append(
+            {
+                "vni": int(vni),
+                "rd": rd,
+                "rt": rt,
+                "mac": mac,
+                "interface": spec["huawei"],
+                "vpp": spec["vpp"],
+            }
+        )
+        self.note(f"l2evpn vni {vni} mac {mac} {spec['huawei']}")
 
     def add_srv6_policy(self, name: str, endpoint: str, color: int, bsid: str, nxt: str) -> None:
         """EVPN/L3VPN over SRv6 Policy：BSID 与下一跳 SID 装进 VPP sr policy。"""
@@ -658,25 +734,40 @@ class Node:
         if fields.get("mode") == "tunnel" and fields.get("local") and fields.get("remote"):
             cmd += f" tunnel-src {fields['local']} tunnel-dst {fields['remote']}"
         out = self.backend.vpp(cmd)
+        lowered = (out or "").lower()
+        plane = "vpp"
+        if "unknown" in lowered or "parse error" in lowered or "failed" in lowered:
+            plane = "engine"
+            self.note(f"ipsec sa kept in engine; vpp rejected ({out})")
         self.engine.add_sa(
-            {"name": name, "alg": alg, "mode": fields.get("mode"), "spi": spi, "vpp": out, "dataplane": "vpp"}
+            {"name": name, "alg": alg, "mode": fields.get("mode"), "spi": spi, "vpp": out, "dataplane": plane}
         )
 
     def add_ipsec_policy(self, name: str, proposal: str) -> None:
         self.require("ipsec")
         self.engine.add_policy(name, proposal=proposal)
 
+    def _vpp_optional(self, line: str) -> str:
+        try:
+            return self.backend.vpp_ok(line)
+        except CommandError as exc:
+            text = str(exc).lower()
+            if any(tok in text for tok in ("unknown", "parse error", "not found", "no such", "unavailable")):
+                self.note(f"vpp optional skipped ({exc})")
+                return ""
+            raise
+
     def add_nat66(self, local: str, external: str) -> None:
         self.require("nat66")
-        self.backend.vpp_ok("nat66 plugin enable")
-        self.backend.vpp_ok(f"nat66 add static mapping local {local} external {external}")
+        self._vpp_optional("nat66 plugin enable")
+        self._vpp_optional(f"nat66 add static mapping local {local} external {external}")
         self.engine.add_nat66(local, external)
 
     def add_nat64(self, prefix: str, plen: int, pool_start: str, pool_end: str) -> None:
         self.require("nat64")
-        self.backend.vpp_ok("nat64 plugin enable")
-        self.backend.vpp_ok(f"nat64 add prefix {prefix}/{plen}")
-        self.backend.vpp_ok(f"nat64 add pool address {pool_start} - {pool_end}")
+        self._vpp_optional("nat64 plugin enable")
+        self._vpp_optional(f"nat64 add prefix {prefix}/{plen}")
+        self._vpp_optional(f"nat64 add pool address {pool_start} - {pool_end}")
         self.engine.set_nat64(f"{prefix}/{plen}", [pool_start, pool_end])
 
     def add_ztna(self, policy: dict) -> None:

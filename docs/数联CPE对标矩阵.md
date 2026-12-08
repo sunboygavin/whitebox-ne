@@ -16,7 +16,7 @@
 | GE基础款 | 8 | 电源输入 | 电源输入 | AC+DC双电源保护（可外置） | 规格声明 | 规格声明 | 规格声明 | display device；虚拟化网元不仿真重量/电源 | 规格声明，见 profile.HARDWARE |
 | GE基础款 | 9 | 域内协议支持要求 | LAN侧 路由方式 | 路由方式： | 启用 | 启用（继承） | FRR | ip route-static / vtysh show ip route | D 列原文是空表头；落地为静态+OSPF+ISIS+BGP IPv4 |
 | GE基础款 | 10 | 域内协议支持要求 | WAN侧 路由/动态协议/可靠性 | 路由方式： / 动态路由协议： / 可靠性： | 启用 | 启用（继承） | FRR | ospf/isis/bgp/bfd 命令与 vtysh | D 列原文为空表头；可靠性用 BFD 与静态优先级，不含 D 列为否的 TI-LFA |
-| GE基础款 | 11 | VLAN支持要求 | 802.1Q VLAN | 设备支持802.1Q VLAN功能。 | 启用 | 启用（继承） | VPP | vlan / interface GE0/0/0.100 dot1q termination vid / vpp sub-interface |  |
+| GE基础款 | 11 | VLAN支持要求 | 802.1Q VLAN | 设备支持802.1Q VLAN功能。 | 启用 | 启用（继承） | VPP | interface GE0/0/0.100 + dot1q termination vid；vpp sub-interface 与 l2 bridge。scripts/vlan-vpp-lab.sh |  |
 | GE基础款 | 12 | IPv6支持要求 | IPv4/IPv6 双栈 | 是 | 启用 | 启用（继承） | FRR+VPP | interface ipv6 address 与 vpp set interface ip address |  |
 | GE基础款 | 13 | IPv6支持要求 | IPv6 静态路由 | 是 | 启用 | 启用（继承） | FRR+VPP | ipv6 route-static / vtysh show ipv6 route |  |
 | GE基础款 | 14 | IPv6支持要求 | ICMPv6 | 是 | 启用 | 启用（继承） | VPP | vpp ping / 接口 IPv6 启用即响应 ND/ICMPv6 |  |
@@ -28,7 +28,7 @@
 | GE基础款 | 20 | SRv6支持要求 | SRv6 BE TI-LFA | 否 | 关闭（D列否） | 关闭（D列否） | FRR | 命令默认拒绝 |  |
 | GE基础款 | 21 | SRv6支持要求 | VPN FRR over SRv6 BE | 否 | 关闭（D列否） | 关闭（D列否） | FRR | 命令默认拒绝 |  |
 | GE基础款 | 22 | SRv6规格要求 | End.DT4/DT6 SID 个数 | 128个 | 按 D 列容量 | 按 D 列容量 | VPP | 分配器上限 128，live 安装 DT4/DT6 |  |
-| GE基础款 | 23 | VPN支持要求 | 本地 VRF 与 EVPN L3VPN over SRv6 | 是 | 启用 | 启用（继承） | FRR+VPP | ip vpn-instance + vpp DT4/DT6；segment-routing ipv6 policy/steer 下发 VPP sr policy |  |
+| GE基础款 | 23 | VPN支持要求 | 本地 VRF 与 EVPN L3VPN over SRv6 | 是 | 启用 | 启用（继承） | FRR+VPP | ipv4 vpn + sid=；evpn vni Type-2（l2vpn.py）；sr policy 见 srv6-policy-check.sh；l3vpn apply 把 VPP localsid 对齐到 locator |  |
 | GE基础款 | 24 | QoS支持要求 | 带宽与 CIR/PIR | 是 | 启用 | 启用（继承） | VPP | qos car cir/pir 与 interface bandwidth；vpp policer |  |
 | GE基础款 | 25 | OAM支持要求 | SNMP、Syslog、Netconf | 是 | 启用 | 启用（继承） | 管理 | snmpd + 日志文件 + TCP/830 NETCONF get-config |  |
 | GE基础款 | 26 | OAM支持要求 | Telemetry | 是 | 启用 | 启用（继承） | 管理 | 50ms 采样写 telemetry.jsonl 与 :9095/metrics |  |

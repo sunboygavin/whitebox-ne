@@ -222,6 +222,17 @@ class Shell:
             return ""
         if self.view == "acl" and parts[0] == "rule":
             return self._acl_rule(parts)
+        if parts[:2] == ["evpn", "vni"] and "mac" in parts and "interface" in parts:
+            spec = self.node.ensure_if(parts[parts.index("interface") + 1])
+            self.node.add_l2_evpn(
+                int(parts[2]),
+                parts[parts.index("rd") + 1],
+                parts[parts.index("rt") + 1],
+                parts[parts.index("mac") + 1],
+                spec,
+            )
+            self.node.save()
+            return ""
         if parts[:2] == ["segment-routing", "ipv6"] or parts == ["segment-routing"]:
             self.node.require("srv6")
             self.stack.append("srv6")
@@ -735,7 +746,22 @@ class Shell:
             text.append(b.vtysh("show vrf"))
             return "\n".join(text)
         if what.startswith("vlan"):
-            return "\n".join(f"VLAN {v['id']} {v.get('description','')}" for v in n.vlans.values()) or "No VLAN"
+            rows = []
+            for v in n.vlans.values():
+                rows.append(
+                    f"VLAN {v['id']} {v.get('description','')} if {v.get('interface','')} bridge {v.get('bridge','')}"
+                )
+            return "\n".join(rows) or "No VLAN"
+        if what.startswith("evpn") or what.startswith("l2vpn"):
+            rows = ["L2 EVPN"]
+            for item in n.l2evpn:
+                rows.append(
+                    f" vni {item['vni']} rd {item['rd']} rt {item['rt']} mac {item['mac']} {item['interface']}"
+                )
+            rows.append(b.vtysh("show bgp l2vpn evpn route type macip"))
+            rows.append(b.vpp("show bridge-domain"))
+            rows.append(b.vpp("show l2fib verbose"))
+            return "\n".join(rows)
         if what.startswith("qos"):
             lines = [f"{k}: CIR {v['cir']} kbps PIR {v['pir']} kbps" for k, v in n.engine.qos.items()]
             lines.append(b.vpp("show policer"))

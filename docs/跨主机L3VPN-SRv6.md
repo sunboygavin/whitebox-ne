@@ -134,8 +134,8 @@ Bot 上把 `--remote-prefix` 换成 `10.10.1.0/24`，`--instance cpe-b`。
 - **`NE_FRR_MINIMAL=1`** 只启动 zebra、staticd、bgpd。把 ospfd/isisd/bfdd 一起拉起来会在 1.6G 上把内存打满。这时出厂配置不再下发 OSPF、ISIS、BFD、RIP；静态路由、BGP、VRF、SRv6 locator 仍下发。
 - **出厂 `qos car` 保留。** policer 插件在时会下发到 VPP。CLI 不存在时只记在引擎里并继续启动，不把整段初始配置打失败。
 - 跳板若 IPv6 被关掉或 overcommit 很紧，先执行 `sysctl -w vm.overcommit_memory=1` 和 `sysctl -w net.ipv6.conf.all.disable_ipv6=0`。`node-jump.sh` 会写入 `/etc/sysctl.d/99-whitebox-cpe.conf`。
-- 跳板 VPP `show sr localsids` 能看到 `2001:db8:a::d4` / `::d6`。Bot 上 FRR locator 已是 `2001:db8:b::`，VPP localsid 仍可能停在出厂的 `2001:db8:a::`。控制面验收不依赖这一条，数据面 SID 对齐留到后续。
-- 安全版双节点和 SRv6 policy 这次没有在真机上跑。
+- `l3vpn apply` 会按本端 locator 重装 VPP `end.dt4` / `end.dt6`。Bot 使用 `2001:db8:b::/64` 时，localsid 不再停在出厂的 `2001:db8:a::`。套接字不存在时只跳过这一步，三层 BGP 检查照常。
+- 二层 VLAN 与 EVPN Type-2、SRv6 policy 查看、安全版双实例，见 `docs/二层EVPN.md`。
 
 ## 和单机 compose 的差别
 

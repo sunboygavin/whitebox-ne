@@ -7,8 +7,10 @@
 from __future__ import annotations
 
 import argparse
+import re
 import subprocess
 import sys
+from pathlib import Path
 
 
 def frr_lines(
@@ -78,6 +80,30 @@ def frr_lines(
         "exit",
         "end",
     ]
+
+
+def align_vpp_locator(instance: str, locator_prefix: str) -> str:
+    """把 VPP localsid 迁到当前 locator。出厂 SID 停在 2001:db8:a:: 时，对端要改成自己的前缀。"""
+    sock = Path(f"/run/vpp/{instance}.sock")
+    if not sock.exists():
+        return f"vpp socket {sock} 不存在，跳过 localsid 对齐"
+    base = locator_prefix.split("/")[0]
+    if not base.endswith("::"):
+        base = base + "::"
+
+    def vpp(line: str) -> str:
+        proc = subprocess.run(["vppctl", "-s", str(sock), line], capture_output=True, text=True)
+        return ((proc.stdout or "") + (proc.stderr or "")).strip()
+
+    current = vpp("show sr localsids")
+    for addr in re.findall(r"[0-9A-Fa-f:]+:[0-9A-Fa-f:]*", current):
+        if addr.startswith(base):
+            continue
+        vpp(f"sr localsid del address {addr}")
+    notes = [vpp(f"sr localsid address {base}d4 behavior end.dt4 0")]
+    notes.append(vpp(f"sr localsid address {base}d6 behavior end.dt6 0"))
+    after = vpp("show sr localsids")
+    return "\n".join(notes + [after])
 
 
 def apply_frr(instance: str, lines: list[str]) -> str:
@@ -159,6 +185,7 @@ def main(argv: list[str] | None = None) -> int:
             local_prefix=args.local_prefix,
         )
         print(apply_frr(args.instance, lines))
+        print(align_vpp_locator(args.instance, args.locator_prefix))
         return 0
     remote = args.remote_prefix or args.local_prefix
     ok, report = check_l3(args.instance, remote, args.vrf)

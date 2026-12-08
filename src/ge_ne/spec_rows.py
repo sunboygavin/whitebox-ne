@@ -46,7 +46,7 @@ _add(S, 9, "基础软件规格", "域内协议支持要求", "LAN侧 路由方�
 _add(S, 10, "基础软件规格", "域内协议支持要求", "WAN侧 路由/动态协议/可靠性", "路由方式： / 动态路由协议： / 可靠性：",
      "feature_on", "ospf", "FRR", "ospf/isis/bgp/bfd 命令与 vtysh", "D 列原文为空表头；可靠性用 BFD 与静态优先级，不含 D 列为否的 TI-LFA")
 _add(S, 11, "基础软件规格", "VLAN支持要求", "802.1Q VLAN", "设备支持802.1Q VLAN功能。", "feature_on", "vlan",
-     "VPP", "vlan / interface GE0/0/0.100 dot1q termination vid / vpp sub-interface")
+     "VPP", "interface GE0/0/0.100 + dot1q termination vid；vpp sub-interface 与 l2 bridge。scripts/vlan-vpp-lab.sh")
 _add(S, 12, "基础软件规格", "IPv6支持要求", "IPv4/IPv6 双栈", "是", "feature_on", "ipv6", "FRR+VPP", "interface ipv6 address 与 vpp set interface ip address")
 _add(S, 13, "基础软件规格", "IPv6支持要求", "IPv6 静态路由", "是", "feature_on", "ipv6_static", "FRR+VPP", "ipv6 route-static / vtysh show ipv6 route")
 _add(S, 14, "基础软件规格", "IPv6支持要求", "ICMPv6", "是", "feature_on", "icmpv6", "VPP", "vpp ping / 接口 IPv6 启用即响应 ND/ICMPv6")
@@ -58,7 +58,7 @@ _add(S, 19, "基础软件规格", "SRv6支持要求", "ISISv6 SID 分发", "是"
 _add(S, 20, "基础软件规格", "SRv6支持要求", "SRv6 BE TI-LFA", "否", "feature_off", "tilfa", "FRR", "命令默认拒绝")
 _add(S, 21, "基础软件规格", "SRv6支持要求", "VPN FRR over SRv6 BE", "否", "feature_off", "vpn_frr", "FRR", "命令默认拒绝")
 _add(S, 22, "基础软件规格", "SRv6规格要求", "End.DT4/DT6 SID 个数", "128个", "capacity", "srv6", "VPP", "分配器上限 128，live 安装 DT4/DT6")
-_add(S, 23, "基础软件规格", "VPN支持要求", "本地 VRF 与 EVPN L3VPN over SRv6", "是", "feature_on", "vrf", "FRR+VPP", "ip vpn-instance + vpp DT4/DT6；segment-routing ipv6 policy/steer 下发 VPP sr policy")
+_add(S, 23, "基础软件规格", "VPN支持要求", "本地 VRF 与 EVPN L3VPN over SRv6", "是", "feature_on", "vrf", "FRR+VPP", "ipv4 vpn + sid=；evpn vni Type-2（l2vpn.py）；sr policy 见 srv6-policy-check.sh；l3vpn apply 把 VPP localsid 对齐到 locator")
 _add(S, 24, "基础软件规格", "QoS支持要求", "带宽与 CIR/PIR", "是", "feature_on", "qos", "VPP", "qos car cir/pir 与 interface bandwidth；vpp policer")
 _add(S, 25, "基础软件规格", "OAM支持要求", "SNMP、Syslog、Netconf", "是", "feature_on", "snmp", "管理", "snmpd + 日志文件 + TCP/830 NETCONF get-config")
 _add(S, 26, "基础软件规格", "OAM支持要求", "Telemetry", "是", "feature_on", "telemetry", "管理", "50ms 采样写 telemetry.jsonl 与 :9095/metrics")
