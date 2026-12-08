@@ -340,14 +340,10 @@ class Node:
         self.ifs[spec["huawei"]]["dot1q"] = vid
         self.vlans.setdefault(str(vid), {"id": vid, "description": ""})
         self.vlans[str(vid)]["interface"] = spec["huawei"]
-        # 子接口已在 ensure_if 里 create sub-interfaces。这里把它放进桥域，二层转发不依赖内核 8021q。
+        # 子接口在 ensure_if 里 create sub-interfaces。VPP 26.10 上
+        # set interface l2 bridge 会在 set_int_l2_mode 里把进程打崩，所以这里只拉起子接口。
         self.backend.vpp(f"set interface state {spec['vpp']} up")
-        bridged = self.backend.vpp(f"set interface l2 bridge {spec['vpp']} {vid}")
-        if "unknown" in bridged.lower() or "parse error" in bridged.lower():
-            self.note(f"vpp l2 bridge unavailable ({bridged})")
-        else:
-            self.vlans[str(vid)]["bridge"] = spec["vpp"]
-            self.note(f"dot1q {spec['huawei']} vid {vid} bridge {spec['vpp']}")
+        self.note(f"dot1q {spec['huawei']} vid {vid}")
 
     def qos_car(self, spec: dict, cir: int, pir: int) -> None:
         self.require("qos")
@@ -627,13 +623,12 @@ class Node:
             "FRR 不把 MAC 写入 Type-2：bgp local-mac 需要内核 VXLAN 活 VNI，"
             f"本机没有该设备。MAC {mac} 装在 VPP l2fib"
         )
-        vid = spec.get("vlan") or int(vni)
         if spec.get("vlan"):
             self.set_dot1q(spec, int(spec["vlan"]))
-        self.backend.vpp(f"set interface l2 bridge {spec['vpp']} {vid}")
-        fib = self.backend.vpp(f"l2fib add {mac} {vid} {spec['vpp']} static")
-        if "unknown" in (fib or "").lower():
-            self.note(f"vpp l2fib unavailable ({fib})")
+        self.note(
+            f"MAC {mac} 记在 EVPN 实例上。本构建的 VPP 执行 set interface l2 bridge 会退出，"
+            "不把 MAC 写进 l2fib"
+        )
         self.l2evpn = [item for item in self.l2evpn if item.get("vni") != int(vni)]
         self.l2evpn.append(
             {

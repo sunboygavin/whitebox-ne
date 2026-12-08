@@ -30,7 +30,7 @@ cp scripts/jump-dual-l3vpn.sh scripts/jump-dual-security.sh scripts/l2vpn-local-
    scripts/node-jump.sh scripts/node-bot.sh \
    scripts/wg-underlay.sh scripts/necli scripts/stop-ne.sh scripts/start-ne.sh \
    "$PKG/scripts/"
-cp docs/离线安装.md docs/运维.md docs/跨主机L3VPN-SRv6.md docs/二层EVPN.md docs/阿里云部署.md \
+cp docs/部署与使用.md docs/离线安装.md docs/运维.md docs/跨主机L3VPN-SRv6.md docs/二层EVPN.md docs/阿里云部署.md \
    docs/华为命令与操作.md docs/数联CPE对标矩阵.md "$PKG/docs/"
 cp -a src/ge_ne/. "$PKG/src/ge_ne/"
 chmod +x "$PKG/install.sh" "$PKG/scripts/"*.sh "$PKG/scripts/necli"
@@ -45,7 +45,7 @@ cat > "$PKG/README.txt" << EOF
 二层 EVPN：sudo ./scripts/l2vpn-local-lab.sh
 VLAN 子接口：sudo ./scripts/vlan-vpp-lab.sh
 SRv6 policy：sudo ./scripts/srv6-policy-check.sh <vpp.sock>
-用法见 docs/离线安装.md
+用法见 docs/部署与使用.md 和 docs/离线安装.md
 管理口不要使用宿主机 8081。路由版默认 TCP 8787，安全版默认 TCP 18081。
 EOF
 

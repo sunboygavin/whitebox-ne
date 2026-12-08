@@ -199,7 +199,8 @@ def _create_ports(backend: LiveBackend) -> str:
     """
     mode = "ipvlan" if _same_netns_as_pid1() else "veth-host-peer"
     uplink = _uplink()
-    limit = int(os.environ.get("NE_PORT_COUNT", "18"))
+    raw_count = (os.environ.get("NE_PORT_COUNT") or "18").strip()
+    limit = int(raw_count)
     for spec in all_ge_ports()[:limit]:
         linux = spec["linux"]
         peer = linux + "p"
@@ -210,8 +211,9 @@ def _create_ports(backend: LiveBackend) -> str:
                 if "File exists" not in str(exc):
                     raise
             move = subprocess.run(["ip", "link", "set", peer, "netns", "1"], capture_output=True, text=True)
-            if move.returncode != 0 and "File exists" not in (move.stderr or ""):
-                raise SystemExit(f"无法把 {peer} 移到宿主机网络命名空间: {move.stderr}")
+            err = move.stderr or ""
+            if move.returncode != 0 and "File exists" not in err and "same name exists" not in err:
+                raise SystemExit(f"无法把 {peer} 移到宿主机网络命名空间: {err}")
             up = subprocess.run(
                 ["nsenter", "-t", "1", "-n", "ip", "link", "set", peer, "up"],
                 capture_output=True,
@@ -267,6 +269,7 @@ def start(profile_name: str, name: str, foreground: bool) -> None:
     try:
         _wait_vpp(sock)
     except SystemExit:
+        vpp.kill()
         vpp_log.flush()
         tail = (log_dir / "vpp.stdout").read_text(encoding="utf-8", errors="replace")[-2000:]
         raise SystemExit(f"VPP 启动失败\n{tail}")
@@ -352,7 +355,11 @@ def stop(name: str) -> None:
     # pkill -f 正则不一定按上面工作，再按命令行精确扫一次。
     proc = subprocess.run(["ps", "-eo", "pid,cmd"], capture_output=True, text=True)
     for line in (proc.stdout or "").splitlines():
-        if f"-N {name}" in line or f"/run/vpp/{name}.sock" in line:
+        if (
+            f"-N {name}" in line
+            or f"/run/vpp/{name}.sock" in line
+            or f"/var/log/whitebox/{name}/startup.conf" in line
+        ):
             pid = line.split()[0]
             if pid.isdigit() and int(pid) != os.getpid():
                 subprocess.run(["kill", pid], check=False)

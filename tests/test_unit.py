@@ -247,7 +247,7 @@ class L3VpnTest(unittest.TestCase):
         ])
         self.assertNotIn("Error:", text, text)
         self.assertEqual(node.l2evpn[0]["mac"], "02:00:00:00:00:0a")
-        self.assertIn("set interface l2 bridge", vpp + "\n" + "\n".join(
+        self.assertIn("create sub-interfaces", "\n".join(
             c[1] for c in node.backend.calls if c[0] == "vpp"
         ))
         rendered = "\n".join(l2_lines(

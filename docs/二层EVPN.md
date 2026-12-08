@@ -12,7 +12,7 @@ interface GE0/0/0.100
  ip address 10.1.100.1 255.255.255.0
 ```
 
-数据面会执行 `create sub-interfaces`、`set interface state … up`，再 `set interface l2 bridge` 放进桥域。只做三层互通时，子接口上的 IP 就够，不必进桥。
+数据面会执行 `create sub-interfaces` 和 `set interface state … up`。本机构建的 VPP 26.10 在 `set interface l2 bridge` 里走到 `set_int_l2_mode` 后进程退出，所以出厂配置不发这条命令。VLAN 互通用子接口上的 IP，不依赖桥域。
 
 本机检查（两个 64M VPP，只开 af_packet）：
 
@@ -33,7 +33,7 @@ display evpn
 
 FRR 收到 `address-family l2vpn evpn`、`advertise-all-vni`、`vni` 和 `route-target both`。这是 L2 VNI，不是 `ipv4 vpn`。
 
-`bgp local-mac` 在 FRR 8.4 上要求该 VNI 已经是内核 VXLAN 活口。日志原文是 `VNI hash entry for VNI … not live at MACIP ADD`。本内核创建 vxlan 设备会返回 `Unknown device type`，所以这条命令不会把 MAC 写进 EVPN RIB。CLI 仍把 MAC 写入 VPP `l2fib`。验收看 EVPN 邻居和 `show bgp l2vpn evpn vni` 里的 L2 VNI，不把空的 Type-2 表说成已经学到 MAC。
+`bgp local-mac` 在 FRR 8.4 上要求该 VNI 已经是内核 VXLAN 活口。日志原文是 `VNI hash entry for VNI … not live at MACIP ADD`。本内核创建 vxlan 设备会返回 `Unknown device type`，所以这条命令不会把 MAC 写进 EVPN RIB。CLI 记下 MAC，但不调用会打崩 VPP 的 `l2fib`/`l2 bridge`。验收看 EVPN 邻居和 `show bgp l2vpn evpn vni` 里的 L2 VNI，不把空的 Type-2 表说成已经学到 MAC。
 
 不依赖公网的控制面检查：
 
