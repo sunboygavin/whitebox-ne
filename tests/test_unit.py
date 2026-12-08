@@ -261,6 +261,30 @@ class L3VpnTest(unittest.TestCase):
         self.assertNotIn("bgp local-mac", rendered)
         self.assertNotIn("address-family ipv4 vpn", rendered)
 
+    def test_display_srv6_syncs_locator_from_vpp(self):
+        class SidBackend(DryBackend):
+            def vpp(self, line: str) -> str:
+                self.calls.append(("vpp", line))
+                if "show sr localsids" in line:
+                    return "2001:db8:b::d4\nBehavior: DT4\n2001:db8:b::d6\nBehavior: DT6\n"
+                return super().vpp(line)
+
+        os.environ["NE_PROFILE"] = "routing"
+        root = tempfile.mkdtemp(prefix="wb-sid-")
+        node = Node(load_profile("routing"), SidBackend(), root)
+        node.set_locator("MAIN", "2001:db8:a::", 64)
+        node.add_opcode("::d4", "end-dt4", "vpn1")
+        node.add_opcode("::d6", "end-dt6", "vpn1")
+        node.applied_cli.append("prefix 2001:db8:a:: 64")
+        node.save()
+        text = Shell(node).execute("display srv6 local-sid")
+        self.assertIn("Locator MAIN 2001:db8:b::/64", text)
+        self.assertIn("2001:db8:b::d4", text)
+        self.assertNotIn("2001:db8:a::d4", text.split("---- VPP ----")[0])
+        self.assertIn("prefix 2001:db8:b:: 64", node.applied_cli)
+        bridged = "\n".join(c[1] for c in node.backend.calls if c[0] == "vpp")
+        self.assertNotIn("set interface l2 bridge", bridged)
+
     def test_srv6_policy_and_bandwidth_and_security_rule(self):
         os.environ["NE_PROFILE"] = "security"
         profile = load_profile("security")

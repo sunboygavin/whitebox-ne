@@ -340,8 +340,8 @@ class Node:
         self.ifs[spec["huawei"]]["dot1q"] = vid
         self.vlans.setdefault(str(vid), {"id": vid, "description": ""})
         self.vlans[str(vid)]["interface"] = spec["huawei"]
-        # 子接口在 ensure_if 里 create sub-interfaces。VPP 26.10 上
-        # set interface l2 bridge 会在 set_int_l2_mode 里把进程打崩，所以这里只拉起子接口。
+        # 子接口在 ensure_if 里 create sub-interfaces。出厂不把子接口放进桥域：
+        # full 插件 + 256M 堆时 set interface l2 bridge 会在 l2fib_table_init 里把 VPP 打成 OOM。
         self.backend.vpp(f"set interface state {spec['vpp']} up")
         self.note(f"dot1q {spec['huawei']} vid {vid}")
 
@@ -580,6 +580,49 @@ class Node:
         )
         self.sids_used = len([o for o in self.srv6["opcodes"] if o["behavior"].startswith("end-dt")])
         self.note(f"srv6 sid {sid} {behavior}")
+
+    def reconcile_srv6_from_vpp(self) -> None:
+        """VPP localsid 已经迁走时，把 CLI 里的 locator 和 opcode SID 改成同一前缀。"""
+        import re
+
+        text = self.backend.vpp("show sr localsids") or ""
+        lowered = text.lower()
+        if not text or "unknown" in lowered or "connect" in lowered or "refused" in lowered:
+            return
+        dt4 = next(
+            (addr for addr in re.findall(r"[0-9A-Fa-f:]+:[0-9A-Fa-f:]*", text) if addr.endswith("d4")),
+            "",
+        )
+        if not dt4.endswith("d4"):
+            return
+        base = dt4[: -len("d4")]
+        current = (self.srv6.get("prefix") or "").split("/")[0]
+        if current == base:
+            return
+        self.srv6["locator"] = self.srv6.get("locator") or "MAIN"
+        self.srv6["prefix"] = f"{base}/64"
+        opcodes = list(self.srv6.get("opcodes") or [])
+        if not opcodes:
+            opcodes = [
+                {"opcode": "::d4", "behavior": "end-dt4", "sid": base + "d4", "vpn": ""},
+                {"opcode": "::d6", "behavior": "end-dt6", "sid": base + "d6", "vpn": ""},
+            ]
+        for op in opcodes:
+            opcode = op.get("opcode") or ""
+            op["sid"] = base + opcode.lstrip(":") if base.endswith("::") else base + opcode
+        self.srv6["opcodes"] = opcodes
+        rewritten = []
+        for line in self.applied_cli:
+            parts = line.split()
+            if len(parts) >= 3 and parts[0] == "prefix" and ":" in parts[1]:
+                rewritten.append(f"prefix {base} 64")
+            else:
+                rewritten.append(line)
+        self.applied_cli = rewritten
+        self.save()
+        if (self.root / "startup-config.json").exists():
+            self.write_startup()
+        self.note(f"srv6 locator synced from vpp to {base}/64")
 
     def _rehome_sids(self, old_cidr: str, new_cidr: str) -> None:
         """Locator 前缀改了之后，把 VPP localsid 从旧前缀迁到新前缀。"""

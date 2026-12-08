@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import re
 import subprocess
 import sys
@@ -102,8 +103,52 @@ def align_vpp_locator(instance: str, locator_prefix: str) -> str:
         vpp(f"sr localsid del address {addr}")
     notes = [vpp(f"sr localsid address {base}d4 behavior end.dt4 0")]
     notes.append(vpp(f"sr localsid address {base}d6 behavior end.dt6 0"))
+    notes.append(sync_saved_locator(instance, f"{base}/64"))
     after = vpp("show sr localsids")
     return "\n".join(notes + [after])
+
+
+def sync_saved_locator(instance: str, locator_prefix: str) -> str:
+    """让 display srv6 读到的 state.json 与刚装进 VPP 的 locator 一致。"""
+    root = Path("/var/lib/whitebox") / instance
+    updated = []
+    base = locator_prefix.split("/")[0]
+    if not base.endswith("::"):
+        base += "::"
+    prefix = f"{base}/64"
+    for name in ("state.json", "startup-config.json"):
+        path = root / name
+        if not path.exists():
+            continue
+        data = json.loads(path.read_text(encoding="utf-8"))
+        srv6 = data.get("srv6") or {"locator": "MAIN", "prefix": prefix, "opcodes": [], "policies": []}
+        srv6["locator"] = srv6.get("locator") or "MAIN"
+        srv6["prefix"] = prefix
+        opcodes = list(srv6.get("opcodes") or [])
+        if not opcodes:
+            opcodes = [
+                {"opcode": "::d4", "behavior": "end-dt4", "sid": base + "d4", "vpn": ""},
+                {"opcode": "::d6", "behavior": "end-dt6", "sid": base + "d6", "vpn": ""},
+            ]
+        for op in opcodes:
+            opcode = op.get("opcode") or ""
+            op["sid"] = base + opcode.lstrip(":") if base.endswith("::") else base + opcode
+        srv6["opcodes"] = opcodes
+        data["srv6"] = srv6
+        lines = []
+        for line in data.get("applied_cli") or []:
+            parts = line.split()
+            if len(parts) >= 3 and parts[0] == "prefix" and ":" in parts[1]:
+                lines.append(f"prefix {base} 64")
+            else:
+                lines.append(line)
+        if lines:
+            data["applied_cli"] = lines
+        path.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
+        updated.append(name)
+    if not updated:
+        return f"没有 /var/lib/whitebox/{instance} 的状态文件，CLI 下次 display srv6 会从 VPP 读"
+    return "CLI locator 已写成 " + prefix + " (" + ", ".join(updated) + ")"
 
 
 def apply_frr(instance: str, lines: list[str]) -> str:

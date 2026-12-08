@@ -1,7 +1,7 @@
 #!/bin/bash
 # 同一台低内存机器上的两个安全版实例。堆 64M、core 插件、FRR 最小集。
 # core 没有 nat/ipsec 插件时，NAT/IPsec 记在引擎里并继续启动；零信任和安全策略仍可用。
-# 管理口 A=8787，B=18081。不要占用 8081。内存够且要 VPP NAT/IPsec 时，单实例改 NE_VPP_PLUGINS=full、堆 256M。
+# 管理口 A=8787，B=18081。不要占用 8081。内存够且要 VPP NAT/IPsec 时，单实例改 NE_VPP_PLUGINS=full、堆 512M。256M full 会在 l2fib 初始化时 OOM。
 set -euo pipefail
 if [[ "$(id -u)" -ne 0 ]]; then
   exec sudo -E "$0" "$@"

@@ -75,17 +75,17 @@ Bot 的 FRR locator 改成 `2001:db8:b::/64` 之后，出厂 VPP SID 可能还�
 在 VPP 套接字上查看一条 policy：
 
 ```bash
-sudo ./scripts/srv6-policy-check.sh /run/vpp/cpe-b.sock
+sudo ./scripts/srv6-policy-check.sh /run/vpp/cpe-a.sock
 ```
 
 容器内套接字路径与 `NE_NAME` 相同。通过时 `show sr policies` 含 binding SID。
 
 ## 安全版双节点
 
-约 1.6G 内存不能把两个安全版都开成 256M 全量插件。低内存组合是：
+约 1.6G 内存不能把两个安全版都开成 512M 全量插件。低内存组合是：
 
 ```bash
 sudo ./scripts/jump-dual-security.sh
 ```
 
-每实例堆 64M、core 插件、`NE_FRR_MINIMAL=1`。管理口 A 为 TCP 8787，B 为 TCP 18081，零信任分别映射 18443 和 28443。core 没有 nat/ipsec 插件时，NAT 和 IPsec SA 记在引擎里，启动不中断；要 VPP 上的 NAT66/IPsec，用单实例 `NE_VPP_PLUGINS=full` 且堆至少 256M。
+每实例堆 64M、core 插件、`NE_FRR_MINIMAL=1`。管理口 A 为 TCP 8787，B 为 TCP 18081，零信任分别映射 18443 和 28443。core 没有 nat 插件时，NAT 记在引擎里，启动不中断。要 VPP 上的 NAT66/IPsec，用单实例 `NE_VPP_PLUGINS=full` 且堆 **512M**。256M full 在 `l2fib_table_init` 会 OOM，所以出厂子接口不进入桥域。

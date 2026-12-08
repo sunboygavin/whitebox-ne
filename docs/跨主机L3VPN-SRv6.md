@@ -21,7 +21,7 @@ sudo ./scripts/jump-dual-l3vpn.sh
 | 节点 | 机器 | 内存 | 启动 | 管理口 |
 | --- | --- | --- | --- | --- |
 | A | 阿里云跳板 `59.110.34.246`。代码在 `/root/whitebox-ne`。已有 4G swap、Docker 24.0.9 和 compose 插件。物理内存约 1.6G | `node-jump.sh`：堆 **64M**、`NE_VPP_PLUGINS=core`、`NE_FRR_MINIMAL=1`、`--network host`。双实例用 `jump-dual-l3vpn.sh`，每实例 64M | `NE_PROFILE=routing` | host 网络时管理 HTTPS 在宿主机 **TCP 8080**。不要用 **8081**。端口映射模式才用 8787 |
-| B | Bot 电脑，另一台 Linux，可装 Docker | 路由版对打：堆 **128M**、core、`NE_FRR_MINIMAL=1`、`--network host`。安全版仍是 256M 全量插件 | `NE_PROFILE=routing`，需要安全功能再用 `security` | 路由版同样是宿主机 **8080**。安全版映射 **18081**，不是 8081 |
+| B | Bot 电脑，另一台 Linux，可装 Docker | 路由版对打：堆 **128M**、core、`NE_FRR_MINIMAL=1`、`--network host`。安全版默认堆 **512M**、全量插件 | `NE_PROFILE=routing`，需要安全功能再用 `security` | 路由版同样是宿主机 **8080**。安全版映射 **18081**，不是 8081 |
 
 跳板到不了 Bot 内网。Bot 可以 SSH 到跳板。两边都没有全局 IPv6。SRv6 的 underlay 用隧道里的 IPv6。
 

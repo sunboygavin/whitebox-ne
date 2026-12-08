@@ -729,6 +729,7 @@ class Shell:
             lines.append(b.vpp("show acl-plugin acl"))
             return "\n".join(lines)
         if what.startswith("srv6"):
+            n.reconcile_srv6_from_vpp()
             lines = [f"Locator {n.srv6.get('locator')} {n.srv6.get('prefix')}"]
             for op in n.srv6.get("opcodes") or []:
                 lines.append(f" {op['sid']} {op['behavior']} vpn {op.get('vpn','')}")

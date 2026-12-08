@@ -39,12 +39,13 @@ services:
       dockerfile: docker/Dockerfile.cpe
     image: whitebox-cpe:latest
     container_name: cpe-security
-    # 不要在 1.6G 跳板上起安全版。8081 被 huawei-learn 占用，管理口映射 18081。
+    # 不要在 1.6G 跳板上起安全版。full 插件默认堆 512M，256M 在 l2fib 初始化时会 OOM。
+    # 8081 被 huawei-learn 占用，管理口映射 18081。
     environment:
       NE_PROFILE: security
       NE_NAME: cpe-security
       NE_IN_CONTAINER: "1"
-      NE_VPP_HEAP: 256M
+      NE_VPP_HEAP: 512M
       NE_VPP_PLUGINS: full
     cap_add:
       - NET_ADMIN

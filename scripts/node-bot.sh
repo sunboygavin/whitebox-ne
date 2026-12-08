@@ -32,7 +32,7 @@ if [[ "$PROFILE" == "routing" ]]; then
   echo "Bot ${NAME} profile=routing heap=${HEAP} plugins=${NE_VPP_PLUGINS:-core} frr=minimal network=host"
   echo "管理 HTTPS 在宿主机 TCP 8080。不要占用 8081。"
 else
-  HEAP="${NE_VPP_HEAP:-256M}"
+  HEAP="${NE_VPP_HEAP:-512M}"
   PLUGINS="${NE_VPP_PLUGINS:-full}"
   WEB_PORT=18081
   if ss -ltn 2>/dev/null | grep -q ':18081 ' || ss -ltn 2>/dev/null | grep -q ':8081 '; then

@@ -39,7 +39,7 @@ fi
 if [[ "$PROFILE" == "security" ]]; then
   NAME="${NE_NAME:-cpe-security}"
   WEB_PORT="${WEB_PORT:-18081}"
-  HEAP="${NE_VPP_HEAP:-256M}"
+  HEAP="${NE_VPP_HEAP:-512M}"
   PLUGINS="${NE_VPP_PLUGINS:-full}"
   BGP_PORT="${BGP_PORT:-1179}"
   NETCONF_PORT="${NETCONF_PORT:-1830}"
