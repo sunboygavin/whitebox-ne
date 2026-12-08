@@ -31,3 +31,7 @@ Thumbs.db
 # 日志文件
 logs/
 *.log
+__pycache__/
+*.pyc
+build/
+dist/

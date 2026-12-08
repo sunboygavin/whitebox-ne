@@ -1,0 +1,63 @@
+# 单机简要部署。两个 service 用同一镜像，靠 NE_PROFILE 区分。
+# 启动其中一个:
+#   docker compose -f docker-compose.cpe.yml --profile routing up -d --build
+#   docker compose -f docker-compose.cpe.yml --profile security up -d --build
+# 不要用 Kubernetes / Helm / Operator。
+
+services:
+  cpe-routing:
+    profiles: ["routing"]
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.cpe
+    image: whitebox-cpe:latest
+    container_name: cpe-routing
+    environment:
+      NE_PROFILE: routing
+      NE_NAME: cpe-routing
+      NE_IN_CONTAINER: "1"
+      NE_VPP_HEAP: 128M
+      NE_VPP_PLUGINS: core
+    cap_add:
+      - NET_ADMIN
+      - NET_RAW
+      - SYS_ADMIN
+      - IPC_LOCK
+    devices:
+      - /dev/net/tun:/dev/net/tun
+    ports:
+      - "179:179/tcp"
+      - "830:830/tcp"
+      - "161:161/udp"
+      - "9095:9095/tcp"
+      - "8787:8080/tcp"
+
+  cpe-security:
+    profiles: ["security"]
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.cpe
+    image: whitebox-cpe:latest
+    container_name: cpe-security
+    # 不要在 1.6G 跳板上起安全版。full 插件默认堆 512M，256M 在 l2fib 初始化时会 OOM。
+    # 8081 被 huawei-learn 占用，管理口映射 18081。
+    environment:
+      NE_PROFILE: security
+      NE_NAME: cpe-security
+      NE_IN_CONTAINER: "1"
+      NE_VPP_HEAP: 512M
+      NE_VPP_PLUGINS: full
+    cap_add:
+      - NET_ADMIN
+      - NET_RAW
+      - SYS_ADMIN
+      - IPC_LOCK
+    devices:
+      - /dev/net/tun:/dev/net/tun
+    ports:
+      - "1179:179/tcp"
+      - "1830:830/tcp"
+      - "1161:161/udp"
+      - "9096:9095/tcp"
+      - "18081:8080/tcp"
+      - "18443:18443/tcp"

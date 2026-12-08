@@ -1,0 +1,38 @@
+# 数联 CPE 单容器镜像：FRR 控制面 + VPP 数据面 + 华为风格 CLI。
+# 不是 Kubernetes 工作负载。用环境变量 NE_PROFILE=routing|security 选择版本。
+FROM ubuntu:24.04
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    PYTHONPATH=/opt/whitebox-ne/src \
+    NE_IN_CONTAINER=1 \
+    NE_PROFILE=routing \
+    NE_NAME=cpe \
+    NE_VPP_HEAP=128M \
+    NE_VPP_PLUGINS=core
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        ca-certificates curl iproute2 python3 python3-cryptography \
+        frr frr-pythontools snmpd snmp procps \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN mkdir -p /tmp/vppdebs \
+    && base=https://packagecloud.io/fdio/release/ubuntu \
+    && for f in \
+        pool/noble/main/libv/vpp/libvppinfra_26.10-release_amd64.deb \
+        pool/noble/main/v/vpp/vpp_26.10-release_amd64.deb \
+        pool/noble/main/v/vpp/vpp-plugin-core_26.10-release_amd64.deb \
+        pool/noble/main/v/vpp/vpp-crypto-engines_26.10-release_amd64.deb; do \
+        curl -fL --retry 3 -o "/tmp/vppdebs/$(basename "$f")" "$base/$f"; \
+    done \
+    && VPP_INSTALL_SKIP_SYSCTL=1 apt-get update \
+    && VPP_INSTALL_SKIP_SYSCTL=1 apt-get install -y /tmp/vppdebs/*.deb \
+    && rm -rf /tmp/vppdebs /var/lib/apt/lists/*
+
+COPY src /opt/whitebox-ne/src
+COPY scripts /opt/whitebox-ne/scripts
+COPY docker/entrypoint-cpe.sh /opt/whitebox-ne/docker/entrypoint-cpe.sh
+RUN chmod +x /opt/whitebox-ne/scripts/*.sh /opt/whitebox-ne/docker/entrypoint-cpe.sh
+
+WORKDIR /opt/whitebox-ne
+EXPOSE 179/tcp 830/tcp 161/udp 8080/tcp 9095/tcp 18443/tcp
+ENTRYPOINT ["/opt/whitebox-ne/docker/entrypoint-cpe.sh"]
