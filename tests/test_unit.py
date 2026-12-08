@@ -151,6 +151,57 @@ class EngineTest(unittest.TestCase):
         self.assertEqual(eng.police("ge", 100), "green")
 
 
+class L3VpnTest(unittest.TestCase):
+    def test_overlay_is_ipv4_vpn_not_only_l2(self):
+        from ge_ne.l3vpn import frr_lines
+
+        lines = frr_lines(
+            local_asn="65001",
+            peer_asn="65002",
+            router_id="10.0.0.1",
+            local_v6="fd00:c::1",
+            peer_v6="fd00:c::2",
+            locator="MAIN",
+            locator_prefix="2001:db8:a::/64",
+            vrf="vpn1",
+            rd="65001:1",
+            rt="65001:1",
+            local_prefix="10.10.1.0/24",
+        )
+        text = "\n".join(lines)
+        self.assertIn("address-family ipv4 vpn", text)
+        self.assertIn("network 10.10.1.0/24", text)
+        self.assertIn("sid vpn export auto", text)
+        self.assertIn("advertise ipv4 unicast", text)
+        self.assertNotIn("type macip", text)
+
+
+class NetconfAuthTest(unittest.TestCase):
+    def test_edit_config_without_password_is_rejected(self):
+        from ge_ne.mgmt import netconf_reply
+
+        root = Path(tempfile.mkdtemp(prefix="wb-nc-"))
+        (root / "mgmt.user").write_text("admin\n", encoding="utf-8")
+        (root / "mgmt.password").write_text("secret\n", encoding="utf-8")
+        reply = netconf_reply(
+            "unused",
+            b"<edit-config><cmd>system-view</cmd><cmd>ip route-static 1.2.3.0 255.255.255.0 1.2.3.1</cmd></edit-config>",
+            root=root,
+        )
+        self.assertIn(b"access-denied", reply)
+        self.assertNotIn(b"<ok/>", reply)
+
+    def test_edit_config_with_password_is_not_denied(self):
+        from ge_ne.mgmt import rpc_authorized
+
+        root = Path(tempfile.mkdtemp(prefix="wb-nc-"))
+        (root / "mgmt.user").write_text("admin\n", encoding="utf-8")
+        (root / "mgmt.password").write_text("secret\n", encoding="utf-8")
+        text = "<edit-config><mgmt-user>admin</mgmt-user><mgmt-password>secret</mgmt-password><cmd>display version</cmd></edit-config>"
+        self.assertTrue(rpc_authorized(text, root))
+        self.assertFalse(rpc_authorized("<edit-config><cmd>system-view</cmd></edit-config>", root))
+
+
 class SpecTest(unittest.TestCase):
     def test_every_excel_row_present(self):
         basic = [r for r in ROWS if r["sheet"] == "GE基础款"]

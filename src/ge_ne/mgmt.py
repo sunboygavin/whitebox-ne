@@ -3,14 +3,22 @@
 from __future__ import annotations
 
 import base64
+import datetime
+import ipaddress
 import json
 import re
 import secrets
 import socket
+import ssl
 import subprocess
 import threading
 import time
 from pathlib import Path
+
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import rsa
+from cryptography.x509.oid import NameOID
 
 
 def ensure_credentials(root: Path) -> None:
@@ -31,7 +39,45 @@ def _creds(root: Path) -> tuple[str, str]:
     return user, password
 
 
+def ensure_tls(root: Path) -> tuple[Path, Path]:
+    cert_path = root / "mgmt.crt"
+    key_path = root / "mgmt.key"
+    if cert_path.exists() and key_path.exists():
+        return cert_path, key_path
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "cpe-mgmt")])
+    now = datetime.datetime.now(datetime.timezone.utc)
+    cert = (
+        x509.CertificateBuilder()
+        .subject_name(name)
+        .issuer_name(name)
+        .public_key(key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(now)
+        .not_valid_after(now + datetime.timedelta(days=825))
+        .add_extension(
+            x509.SubjectAlternativeName(
+                [x509.DNSName("localhost"), x509.IPAddress(ipaddress.IPv4Address("127.0.0.1"))]
+            ),
+            critical=False,
+        )
+        .sign(key, hashes.SHA256())
+    )
+    key_path.write_bytes(
+        key.private_bytes(
+            encoding=serialization.Encoding.PEM,
+            format=serialization.PrivateFormat.PKCS8,
+            encryption_algorithm=serialization.NoEncryption(),
+        )
+    )
+    cert_path.write_bytes(cert.public_bytes(serialization.Encoding.PEM))
+    key_path.chmod(0o600)
+    cert_path.chmod(0o644)
+    return cert_path, key_path
+
+
 def start_web(name: str, root: Path) -> None:
+    ensure_tls(root)
     threading.Thread(target=_web, args=(name, root), name="mgmt-web", daemon=True).start()
 
 
@@ -39,8 +85,28 @@ def start_alarm_poller(name: str, root: Path) -> None:
     threading.Thread(target=_alarms, args=(name, root), name="alarms", daemon=True).start()
 
 
-def netconf_reply(name: str, payload: bytes) -> bytes:
+def rpc_authorized(text: str, root: Path) -> bool:
+    user, password = _creds(root)
+    found_user = re.search(r"<mgmt-user>(.*?)</mgmt-user>", text)
+    found_pw = re.search(r"<mgmt-password>(.*?)</mgmt-password>", text)
+    if not found_user or not found_pw or not password:
+        return False
+    return secrets.compare_digest(found_user.group(1), user) and secrets.compare_digest(
+        found_pw.group(1), password
+    )
+
+
+def netconf_reply(name: str, payload: bytes, root: Path | None = None) -> bytes:
+    root = root or Path("/var/lib/whitebox") / name
     text = payload.decode("utf-8", errors="replace")
+    if not rpc_authorized(text, root):
+        body = (
+            "<rpc-reply xmlns='urn:ietf:params:xml:ns:netconf:base:1.0'>"
+            "<rpc-error><error-tag>access-denied</error-tag>"
+            "<error-message>NETCONF 需要 mgmt-user 与 mgmt-password</error-message>"
+            "</rpc-error></rpc-reply>]]>]]>"
+        )
+        return body.encode()
     if "<edit-config" in text or "<cli>" in text:
         cmds = re.findall(r"<cmd>(.*?)</cmd>", text, flags=re.S)
         if not cmds:
@@ -56,7 +122,7 @@ def netconf_reply(name: str, payload: bytes) -> bytes:
         )
         return body.encode()
     xml = ""
-    path = Path("/var/lib/whitebox") / name / "running.xml"
+    path = root / "running.xml"
     if path.exists():
         xml = path.read_text(encoding="utf-8")
     body = (
@@ -101,12 +167,20 @@ def _alarms(name: str, root: Path) -> None:
 
 
 def _web(name: str, root: Path) -> None:
+    cert_path, key_path = ensure_tls(root)
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.load_cert_chain(cert_path, key_path)
     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     sock.bind(("0.0.0.0", 8080))
     sock.listen(16)
     while True:
-        conn, _ = sock.accept()
+        raw, _ = sock.accept()
+        try:
+            conn = context.wrap_socket(raw, server_side=True)
+        except ssl.SSLError:
+            raw.close()
+            continue
         try:
             data = b""
             conn.settimeout(5)
@@ -177,7 +251,7 @@ def _page(name: str, root: Path) -> str:
 <style>body{{font-family:sans-serif;margin:24px}} textarea{{width:100%;height:8rem}} pre{{background:#f4f4f4;padding:12px;white-space:pre-wrap}}</style>
 </head><body>
 <h1>数联 CPE 管理 {name}</h1>
-<p>命令经同一 CLI 下发到 FRR / VPP，并写入审计日志。这是运行中的管理面，不是静态页面。</p>
+<p>管理面使用 HTTPS。命令经同一 CLI 下发到 FRR / VPP，并写入审计日志。</p>
 <form method="post" action="/api/cli" onsubmit="return sendCli(event)">
 <textarea id="cmds">display version
 display alarm

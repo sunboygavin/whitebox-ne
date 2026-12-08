@@ -16,6 +16,8 @@ services:
       NE_PROFILE: routing
       NE_NAME: cpe-routing
       NE_IN_CONTAINER: "1"
+      NE_VPP_HEAP: 128M
+      NE_VPP_PLUGINS: core
     cap_add:
       - NET_ADMIN
       - NET_RAW
@@ -28,7 +30,7 @@ services:
       - "830:830/tcp"
       - "161:161/udp"
       - "9095:9095/tcp"
-      - "8080:8080/tcp"
+      - "8787:8080/tcp"
 
   cpe-security:
     profiles: ["security"]
@@ -37,10 +39,13 @@ services:
       dockerfile: docker/Dockerfile.cpe
     image: whitebox-cpe:latest
     container_name: cpe-security
+    # 不要在 1.6G 跳板上起安全版。8081 被 huawei-learn 占用，管理口映射 18081。
     environment:
       NE_PROFILE: security
       NE_NAME: cpe-security
       NE_IN_CONTAINER: "1"
+      NE_VPP_HEAP: 256M
+      NE_VPP_PLUGINS: full
     cap_add:
       - NET_ADMIN
       - NET_RAW
@@ -53,5 +58,5 @@ services:
       - "1830:830/tcp"
       - "1161:161/udp"
       - "9096:9095/tcp"
-      - "8081:8080/tcp"
+      - "18081:8080/tcp"
       - "18443:18443/tcp"

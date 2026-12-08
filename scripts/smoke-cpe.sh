@@ -93,6 +93,22 @@ run_profile() {
       return 1
     fi
     log "PASS 路由版 IPsec 关闭"
+    if sudo ip netns exec "$name" ip link show ge000p >/dev/null 2>&1; then
+      log "FAIL ge000p 仍在网元网络命名空间内"
+      return 1
+    fi
+    if ! ip link show ge000p >/dev/null 2>&1; then
+      log "FAIL 宿主机上看不到 ge000p"
+      return 1
+    fi
+    sudo ip addr replace 10.1.1.2/24 dev ge000p
+    sudo ip link set ge000p up
+    if ! ping -c 1 -W 2 -I ge000p 10.1.1.1 >/tmp/cpe-ping.txt 2>&1; then
+      log "FAIL 宿主机经 ge000p 无法到达网元 10.1.1.1"
+      cat /tmp/cpe-ping.txt | tee -a "$REPORT"
+      return 1
+    fi
+    log "PASS 宿主机经 ge000p 到达 GE0/0/0"
   else
     if ! sudo vppctl -s "/run/vpp/${name}.sock" show nat66 static mappings | grep -q "2001:db8:10::1"; then
       log "FAIL 安全版 NAT66"
@@ -136,12 +152,12 @@ PY
     pw="$(sudo cat "/var/lib/whitebox/${name}/mgmt.password")"
     local web
     web="$(sudo ip netns exec "$name" python3 - <<PY
-import base64, urllib.request
+import base64, ssl, urllib.request
 pw = open("/var/lib/whitebox/${name}/mgmt.password").read().strip()
-req = urllib.request.Request("http://127.0.0.1:8080/api/cli", data=b"display alarm\\n", method="POST")
+req = urllib.request.Request("https://127.0.0.1:8080/api/cli", data=b"display alarm\n", method="POST")
 token = base64.b64encode(f"admin:{pw}".encode()).decode()
 req.add_header("Authorization", "Basic " + token)
-print(urllib.request.urlopen(req, timeout=5).read().decode())
+print(urllib.request.urlopen(req, timeout=5, context=ssl._create_unverified_context()).read().decode())
 PY
 )"
     log "web alarm: ${web}"

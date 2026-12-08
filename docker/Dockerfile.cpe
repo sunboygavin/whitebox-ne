@@ -6,7 +6,9 @@ ENV DEBIAN_FRONTEND=noninteractive \
     PYTHONPATH=/opt/whitebox-ne/src \
     NE_IN_CONTAINER=1 \
     NE_PROFILE=routing \
-    NE_NAME=cpe
+    NE_NAME=cpe \
+    NE_VPP_HEAP=128M \
+    NE_VPP_PLUGINS=core
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
         ca-certificates curl iproute2 python3 python3-cryptography \

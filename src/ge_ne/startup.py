@@ -34,6 +34,29 @@ def _run(argv: list[str], check: bool = False) -> subprocess.CompletedProcess:
 def _write_vpp_startup(root: Path, sock: str, prefix: str) -> Path:
     log = root / "vpp.log"
     conf = root / "startup.conf"
+    # 跳板默认走小堆：NE_VPP_HEAP=64M 且 NE_VPP_PLUGINS=core。
+    # 64M 带全量插件会在初始化时耗尽堆；核心转发（含 SRv6 End.DT4）不加载插件即可启动。
+    # 跳板物理内存约 1.6G，默认堆 128M。128M 及以下自动只留 VPP 核心（含 SRv6），
+    # 否则全量插件会在初始化时把堆耗尽。跳板同时只跑这一个实例。
+    heap = os.environ.get("NE_VPP_HEAP", "128M")
+    plugins_mode = os.environ.get("NE_VPP_PLUGINS", "")
+    if not plugins_mode:
+        digits = "".join(ch for ch in heap if ch.isdigit()) or "128"
+        plugins_mode = "core" if int(digits) <= 128 else "full"
+    if plugins_mode == "core":
+        empty = root / "empty-plugins"
+        empty.mkdir(parents=True, exist_ok=True)
+        plugin_lines = ["plugins {", f"  path {empty}", "}"]
+        stat_size = "8M"
+    else:
+        plugin_lines = [
+            "plugins {",
+            "  plugin dpdk_plugin.so { disable }",
+            "  plugin linux_cp_plugin.so { enable }",
+            "  plugin linux_nl_plugin.so { enable }",
+            "}",
+        ]
+        stat_size = "32M"
     conf.write_text(
         "\n".join(
             [
@@ -48,13 +71,12 @@ def _write_vpp_startup(root: Path, sock: str, prefix: str) -> Path:
                 "api-segment {",
                 f"  prefix {prefix}",
                 "}",
-                "plugins {",
-                "  plugin dpdk_plugin.so { disable }",
-                "  plugin linux_cp_plugin.so { enable }",
-                "  plugin linux_nl_plugin.so { enable }",
+                "memory {",
+                f"  main-heap-size {heap}",
                 "}",
+                *plugin_lines,
                 "statseg {",
-                "  size 32M",
+                f"  size {stat_size}",
                 f"  socket-name /run/vpp/{prefix}-stats.sock",
                 "}",
                 "",
@@ -141,23 +163,63 @@ def _wait_vpp(sock: str, timeout: float = 20) -> None:
     raise SystemExit(f"VPP 没有起来 ({sock}): {last}")
 
 
-def _create_ports(backend: LiveBackend) -> None:
+def _same_netns_as_pid1() -> bool:
+    try:
+        return os.readlink("/proc/self/ns/net") == os.readlink("/proc/1/ns/net")
+    except OSError:
+        return True
+
+
+def _uplink() -> str | None:
+    proc = subprocess.run(["ip", "-o", "route", "show", "default"], capture_output=True, text=True)
+    for line in (proc.stdout or "").splitlines():
+        parts = line.split()
+        if "dev" in parts:
+            return parts[parts.index("dev") + 1]
+    return None
+
+
+def _create_ports(backend: LiveBackend) -> str:
+    """把每个 GE 口接到外部网络。
+
+    宿主机 netns：veth 一端留在 init 网络命名空间，另一端放进网元。
+    容器：在容器出口网卡上做 ipvlan，报文从 eth0 出去。
+    """
+    mode = "ipvlan" if _same_netns_as_pid1() else "veth-host-peer"
+    uplink = _uplink()
     for spec in all_ge_ports():
         linux = spec["linux"]
         peer = linux + "p"
-        try:
-            backend.ip("link", "add", linux, "type", "veth", "peer", "name", peer)
-        except Exception as exc:
-            if "File exists" not in str(exc):
-                raise
+        if mode == "veth-host-peer":
+            try:
+                backend.ip("link", "add", linux, "type", "veth", "peer", "name", peer)
+            except Exception as exc:
+                if "File exists" not in str(exc):
+                    raise
+            move = subprocess.run(["ip", "link", "set", peer, "netns", "1"], capture_output=True, text=True)
+            if move.returncode != 0 and "File exists" not in (move.stderr or ""):
+                raise SystemExit(f"无法把 {peer} 移到宿主机网络命名空间: {move.stderr}")
+            up = subprocess.run(
+                ["nsenter", "-t", "1", "-n", "ip", "link", "set", peer, "up"],
+                capture_output=True,
+                text=True,
+            )
+            if up.returncode != 0:
+                raise SystemExit(f"无法在宿主机拉起 {peer}: {up.stderr}")
+        else:
+            if not uplink:
+                raise SystemExit("容器里没有默认路由网卡，GE 口无法接到外部网络")
+            try:
+                backend.ip("link", "add", linux, "link", uplink, "type", "ipvlan", "mode", "l2")
+            except Exception as exc:
+                if "File exists" not in str(exc):
+                    raise SystemExit(f"无法在 {uplink} 上创建 ipvlan {linux}: {exc}")
         backend.ip("link", "set", linux, "up")
-        backend.ip("link", "set", peer, "up")
         created = backend.vpp(f"create host-interface name {linux}").strip()
-        vpp_if = created.split()[-1] if created else spec["vpp"]
-        if vpp_if != spec["vpp"]:
-            # 实际名字与约定不一致时仍按约定继续，错误会在 set interface 暴露。
-            pass
+        if created and "unknown" in created.lower():
+            raise SystemExit(f"VPP 无法挂接 {linux}: {created}")
         backend.vpp_ok(f"set interface state {spec['vpp']} up")
+    return mode
 
 
 def start(profile_name: str, name: str, foreground: bool) -> None:
@@ -188,7 +250,7 @@ def start(profile_name: str, name: str, foreground: bool) -> None:
 
     # 进程已经在目标 netns 内，backend 不再套一层 ip netns。
     backend = LiveBackend(None, name, sock)
-    _create_ports(backend)
+    port_mode = _create_ports(backend)
     _prepare_frr(name)
     frr_pids = _start_frr(name, log_dir)
     _wait_vtysh(name)
@@ -206,6 +268,7 @@ def start(profile_name: str, name: str, foreground: bool) -> None:
         "frr": name,
         "vpp_pid": vpp.pid,
         "supervisor_pid": os.getpid(),
+        "port_attach": port_mode,
     }
     (root / "runtime.json").write_text(json.dumps(runtime, indent=2), encoding="utf-8")
     (root / "supervisor.pid").write_text(str(os.getpid()), encoding="utf-8")
