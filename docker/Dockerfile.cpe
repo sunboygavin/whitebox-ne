@@ -7,15 +7,16 @@ ARG VPP_VER=26.10-release
 
 FROM ubuntu:24.04 AS vppdebs
 ARG VPP_VER
-RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl \
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl dpkg-dev \
     && mkdir -p /debs && base=https://packagecloud.io/fdio/release/ubuntu \
+    && ARCH="$(dpkg --print-architecture)" \
     && for f in \
-        pool/noble/main/libv/vpp/libvppinfra_${VPP_VER}_amd64.deb \
-        pool/noble/main/libv/vpp/libvppinfra-dev_${VPP_VER}_amd64.deb \
-        pool/noble/main/v/vpp/vpp_${VPP_VER}_amd64.deb \
-        pool/noble/main/v/vpp/vpp-dev_${VPP_VER}_amd64.deb \
-        pool/noble/main/v/vpp/vpp-plugin-core_${VPP_VER}_amd64.deb \
-        pool/noble/main/v/vpp/vpp-crypto-engines_${VPP_VER}_amd64.deb; do \
+        pool/noble/main/libv/vpp/libvppinfra_${VPP_VER}_${ARCH}.deb \
+        pool/noble/main/libv/vpp/libvppinfra-dev_${VPP_VER}_${ARCH}.deb \
+        pool/noble/main/v/vpp/vpp_${VPP_VER}_${ARCH}.deb \
+        pool/noble/main/v/vpp/vpp-dev_${VPP_VER}_${ARCH}.deb \
+        pool/noble/main/v/vpp/vpp-plugin-core_${VPP_VER}_${ARCH}.deb \
+        pool/noble/main/v/vpp/vpp-crypto-engines_${VPP_VER}_${ARCH}.deb; do \
         curl -fL --retry 3 -o "/debs/$(basename "$f")" "$base/$f"; \
     done
 

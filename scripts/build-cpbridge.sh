@@ -73,11 +73,12 @@ make -C "$ROOT/src/cpbridge/shim" install DESTDIR="$DESTDIR"
 BUILD="$(mktemp -d)"
 cmake -S "$ROOT/src/cpbridge/vpp_plugin" -B "$BUILD" -DCMAKE_BUILD_TYPE=Release >/dev/null
 cmake --build "$BUILD" -j"$JOBS"
+MULTIARCH="$(dpkg-architecture -qDEB_HOST_MULTIARCH 2>/dev/null || echo x86_64-linux-gnu)"
 install -D -m 0644 "$BUILD/lib/vpp_plugins/cpbridge_plugin.so" \
-  "$DESTDIR/usr/lib/x86_64-linux-gnu/vpp_plugins/cpbridge_plugin.so"
+  "$DESTDIR/usr/lib/${MULTIARCH}/vpp_plugins/cpbridge_plugin.so"
 rm -rf "$BUILD"
 
 echo "cpbridge components installed${DESTDIR:+ into $DESTDIR}:"
 echo "  /usr/lib/frr/modules/zebra_vpp.so"
 echo "  /usr/lib/frr/libcpb_shim.so"
-echo "  /usr/lib/x86_64-linux-gnu/vpp_plugins/cpbridge_plugin.so"
+echo "  /usr/lib/${MULTIARCH}/vpp_plugins/cpbridge_plugin.so"
