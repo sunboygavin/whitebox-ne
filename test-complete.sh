@@ -160,22 +160,10 @@ fi
 
 # Test 7: Documentation
 log_test "Checking documentation files"
-if [ -f "OPENCONFIG_GUIDE.md" ]; then
-    test_passed "OPENCONFIG_GUIDE.md exists"
+if [ -f "docs/操作手册.md" ]; then
+    test_passed "docs/操作手册.md exists"
 else
-    test_failed "OPENCONFIG_GUIDE.md not found"
-fi
-
-if [ -f "TEST_OPENCONFIG.md" ]; then
-    test_passed "TEST_OPENCONFIG.md exists"
-else
-    test_failed "TEST_OPENCONFIG.md not found"
-fi
-
-if [ -f "OPENCONFIG_IMPLEMENTATION_REPORT.md" ]; then
-    test_passed "OPENCONFIG_IMPLEMENTATION_REPORT.md exists"
-else
-    test_failed "OPENCONFIG_IMPLEMENTATION_REPORT.md not found"
+    test_failed "docs/操作手册.md not found"
 fi
 
 # Test 8: FRR integration
@@ -270,7 +258,7 @@ if [ $FAILED_TESTS -eq 0 ]; then
     echo "Next steps:"
     echo "1. Run 'sudo ./setup-openconfig.sh' to install"
     echo "2. Run 'sudo ./test-openconfig.sh' for full functional test"
-    echo "3. Check OPENCONFIG_GUIDE.md for usage instructions"
+    echo "3. Read docs/操作手册.md"
     echo ""
     exit 0
 else

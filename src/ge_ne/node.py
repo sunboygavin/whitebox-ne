@@ -78,6 +78,9 @@ class Node:
         self.gre: list[dict] = []
         self.nqa: list[dict] = []
         self.mirrors: list[dict] = []
+        self.prefix_lists: list[dict] = []
+        self.route_maps: dict[str, dict] = {}
+        self.vrf_tables: dict[str, int] = {}
         self.applied_cli: list[str] = []
         self.engine = DataEngine(profile.is_security)
         self.log: list[str] = []
@@ -111,6 +114,9 @@ class Node:
             "gre": self.gre,
             "nqa": self.nqa,
             "mirrors": self.mirrors,
+            "prefix_lists": self.prefix_lists,
+            "route_maps": self.route_maps,
+            "vrf_tables": self.vrf_tables,
             "applied_cli": self.applied_cli,
             "engine": self._engine_dump(),
         }
@@ -365,18 +371,35 @@ class Node:
                 raise
 
     # ----- routes -----
-    def add_route(self, family: str, dest: str, mask: str, nh: str, preference: int = 60) -> None:
+    def add_route(self, family: str, dest: str, mask: str, nh: str, preference: int = 60, vpn: str = "") -> None:
         self.require("ipv6_static" if family == "ipv6" else "static")
+        if vpn:
+            self.require("vrf")
         if "/" in dest:
             cidr = dest
-        elif "." in str(mask) and not str(mask).startswith("255"):
+        elif mask and "." in str(mask) and not str(mask).startswith("255"):
             cidr = wildcard_to_cidr(dest, mask)
-        else:
+        elif mask:
             cidr = f"{dest}/{prefix_len(mask)}"
+        else:
+            cidr = dest
         dev = self._dev_for_nh(nh, family)
-        item = {"family": family, "cidr": cidr, "nh": nh, "preference": preference, "dev": dev}
-        self.routes = [r for r in self.routes if not (r["cidr"] == cidr and r["nh"] == nh)]
+        item = {"family": family, "cidr": cidr, "nh": nh, "preference": preference, "dev": dev, "vpn": vpn}
+        self.routes = [
+            r for r in self.routes
+            if not (r["cidr"] == cidr and r["nh"] == nh and r.get("vpn", "") == vpn)
+        ]
         self.routes.append(item)
+        if vpn:
+            table = self.vrf_table(vpn)
+            # FRR 8.4 把 distance 放在 vrf 前面；不写时默认是 1，不是华为的 60。
+            if family == "ipv6":
+                self.backend.frr_set(f"ipv6 route {cidr} {nh} {preference} vrf {vpn}")
+            else:
+                self.backend.frr_set(f"ip route {cidr} {nh} {preference} vrf {vpn}")
+            self.backend.vpp(f"ip route add {cidr} via {nh} table {table}")
+            self.note(f"route {cidr} via {nh} vpn {vpn} preference {preference}")
+            return
         if family == "ipv6":
             self.backend.frr_set(f"ipv6 route {cidr} {nh} {dev} {preference}")
             self.backend.vpp_ok(f"ip route add {cidr} via {nh} {self._vpp_if(dev)}")
@@ -385,12 +408,37 @@ class Node:
             self.backend.vpp_ok(f"ip route add {cidr} via {nh} {self._vpp_if(dev)}")
         self.note(f"route {cidr} via {nh}")
 
-    def undo_route(self, family: str, cidr: str, nh: str) -> None:
-        self.routes = [r for r in self.routes if not (r["cidr"] == cidr and r["nh"] == nh)]
+    def undo_route(self, family: str, cidr: str, nh: str, vpn: str = "") -> None:
+        pref = 60
+        for item in self.routes:
+            if item["cidr"] == cidr and item["nh"] == nh and item.get("vpn", "") == vpn:
+                pref = item.get("preference", 60)
+                break
+        self.routes = [
+            r for r in self.routes
+            if not (r["cidr"] == cidr and r["nh"] == nh and r.get("vpn", "") == vpn)
+        ]
+        if vpn:
+            table = self.vrf_table(vpn)
+            if family == "ipv6":
+                self.backend.frr_set(f"no ipv6 route {cidr} {nh} {pref} vrf {vpn}")
+            else:
+                self.backend.frr_set(f"no ip route {cidr} {nh} {pref} vrf {vpn}")
+            self.backend.vpp(f"ip route del {cidr} via {nh} table {table}")
+            return
         if family == "ipv6":
             self.backend.frr_set(f"no ipv6 route {cidr} {nh}")
         else:
             self.backend.frr_set(f"no ip route {cidr} {nh}")
+
+    def vrf_table(self, name: str) -> int:
+        if name not in self.vrf_tables:
+            used = set(self.vrf_tables.values())
+            n = 10
+            while n in used:
+                n += 1
+            self.vrf_tables[name] = n
+        return self.vrf_tables[name]
 
     def _dev_for_nh(self, nh: str, family: str) -> str:
         # 选择已经配置、且与下一跳同网段的接口；找不到就用 GE0/0/0。
@@ -436,6 +484,22 @@ class Node:
             "no bgp ebgp-requires-policy",
             "exit",
         )
+        for name, body in self.vrfs.items():
+            lines = [f"router bgp {asn} vrf {name}", "address-family ipv4 unicast"]
+            if body.get("rd"):
+                lines.append(f"rd vpn export {body['rd']}")
+            for item in body.get("targets") or []:
+                direction = item["direction"]
+                rt = item["rt"]
+                if direction == "both":
+                    lines.append(f"rt vpn both {rt}")
+                elif direction == "export":
+                    lines.append(f"rt vpn export {rt}")
+                elif direction == "import":
+                    lines.append(f"rt vpn import {rt}")
+            if len(lines) > 2:
+                lines += ["export vpn", "import vpn", "exit-address-family", "exit"]
+                self.backend.frr_set(*lines)
 
     def bgp_peer(self, ip: str, asn: str) -> None:
         af = "ipv6" if ":" in ip else "ipv4"
@@ -454,6 +518,339 @@ class Node:
             "exit-address-family",
             "exit",
         )
+
+    def _bgp_asn(self) -> str:
+        if not self.bgp:
+            raise ValueError("先配置 bgp <as>")
+        return str(self.bgp["asn"])
+
+    def bgp_multihop(self, ip: str, hops: int) -> None:
+        if ":" in ip:
+            self.require("bgp4plus")
+        asn = self._bgp_asn()
+        self.backend.frr_set(f"router bgp {asn}", f"neighbor {ip} ebgp-multihop {int(hops)}", "exit")
+
+    def bgp_update_source(self, ip: str, source: str) -> None:
+        if ":" in ip:
+            self.require("bgp4plus")
+        asn = self._bgp_asn()
+        self.backend.frr_set(f"router bgp {asn}", f"neighbor {ip} update-source {source}", "exit")
+
+    def bgp_activate(self, af: str, peer: str, vpn: str = "") -> None:
+        asn = self._bgp_asn()
+        if af == "vpnv4":
+            lines = ["address-family ipv4 vpn", f"neighbor {peer} activate", "exit-address-family"]
+            self.backend.frr_set(f"router bgp {asn}", *lines, "exit")
+        elif af == "evpn":
+            self.require("evpn")
+            self.backend.frr_set(
+                f"router bgp {asn}",
+                "address-family l2vpn evpn",
+                f"neighbor {peer} activate",
+                "exit-address-family",
+                "exit",
+            )
+        elif af == "vpn":
+            self.require("vrf")
+            self.backend.frr_set(
+                f"router bgp {asn} vrf {vpn}",
+                "address-family ipv4 unicast",
+                f"neighbor {peer} activate",
+                "exit-address-family",
+                "exit",
+            )
+        elif af == "ipv6-unicast":
+            self.require("bgp4plus")
+            self.backend.frr_set(
+                f"router bgp {asn}",
+                "address-family ipv6 unicast",
+                f"neighbor {peer} activate",
+                "exit-address-family",
+                "exit",
+            )
+        else:
+            self.backend.frr_set(
+                f"router bgp {asn}",
+                "address-family ipv4 unicast",
+                f"neighbor {peer} activate",
+                "exit-address-family",
+                "exit",
+            )
+        self.bgp.setdefault("activated", []).append({"af": af, "peer": peer, "vpn": vpn})
+
+    def bgp_deactivate(self, af: str, peer: str, vpn: str = "") -> None:
+        asn = self._bgp_asn()
+        if af == "vpnv4":
+            stanza = (f"router bgp {asn}", "address-family ipv4 vpn")
+        elif af == "evpn":
+            stanza = (f"router bgp {asn}", "address-family l2vpn evpn")
+        elif af == "vpn":
+            stanza = (f"router bgp {asn} vrf {vpn}", "address-family ipv4 unicast")
+        elif af == "ipv6-unicast":
+            self.require("bgp4plus")
+            stanza = (f"router bgp {asn}", "address-family ipv6 unicast")
+        else:
+            stanza = (f"router bgp {asn}", "address-family ipv4 unicast")
+        self.backend.frr_set(*stanza, f"no neighbor {peer} activate", "exit-address-family", "exit")
+
+    def bgp_remove_peer(self, ip: str) -> None:
+        asn = self._bgp_asn()
+        self.bgp["peers"] = [p for p in self.bgp.get("peers") or [] if p.get("ip") != ip]
+        self.backend.frr_set(f"router bgp {asn}", f"no neighbor {ip}", "exit")
+
+    def bgp_network(self, dest: str, mask: str, af: str, vpn: str = "") -> None:
+        asn = self._bgp_asn()
+        if "/" in dest:
+            cidr = dest
+        elif mask:
+            cidr = f"{dest}/{prefix_len(mask)}"
+        else:
+            cidr = dest
+        self.bgp.setdefault("networks", []).append({"cidr": cidr, "af": af, "vpn": vpn})
+        if af == "ipv6-unicast":
+            self.require("bgp4plus")
+            self.backend.frr_set(
+                f"router bgp {asn}", "address-family ipv6 unicast",
+                f"network {cidr}", "exit-address-family", "exit",
+            )
+            return
+        if af == "vpn" and vpn:
+            self.require("vrf")
+            self.backend.frr_set(
+                f"router bgp {asn} vrf {vpn}", "address-family ipv4 unicast",
+                f"network {cidr}", "exit-address-family", "exit",
+            )
+            return
+        self.backend.frr_set(
+            f"router bgp {asn}", "address-family ipv4 unicast",
+            f"network {cidr}", "exit-address-family", "exit",
+        )
+
+    def bgp_redistribute(self, proto: str, af: str, vpn: str = "") -> None:
+        mapping = {"direct": "connected", "static": "static", "ospf": "ospf", "isis": "isis", "bgp": "bgp", "rip": "rip"}
+        if proto not in mapping:
+            raise ValueError(f"不支持的引入协议 {proto}")
+        src = mapping[proto]
+        asn = self._bgp_asn()
+        if af == "ipv6-unicast":
+            self.require("bgp4plus")
+            head = (f"router bgp {asn}", "address-family ipv6 unicast")
+        elif af == "vpn" and vpn:
+            self.require("vrf")
+            head = (f"router bgp {asn} vrf {vpn}", "address-family ipv4 unicast")
+        else:
+            head = (f"router bgp {asn}", "address-family ipv4 unicast")
+        self.backend.frr_set(*head, f"redistribute {src}", "exit-address-family", "exit")
+
+    def bgp_advertise_evpn(self) -> None:
+        self.require("evpn")
+        asn = self._bgp_asn()
+        self.backend.frr_set(
+            f"router bgp {asn}",
+            "address-family l2vpn evpn",
+            "advertise ipv4 unicast",
+            "exit-address-family",
+            "exit",
+        )
+
+    def bgp_srv6_locator(self, locator: str, vpn: str = "") -> None:
+        self.require("srv6")
+        asn = self._bgp_asn()
+        self.backend.frr_set(
+            f"router bgp {asn}",
+            "segment-routing srv6",
+            f"locator {locator}",
+            "exit",
+            "exit",
+        )
+        if vpn:
+            self.require("vrf")
+            self.backend.frr_set(
+                f"router bgp {asn} vrf {vpn}",
+                "address-family ipv4 unicast",
+                "sid vpn export auto",
+                "export vpn",
+                "import vpn",
+                "exit-address-family",
+                "exit",
+            )
+
+    def vpn_target(self, name: str, rt: str, direction: str) -> None:
+        self.require("vrf")
+        body = self.vrfs.setdefault(name, {"rd": ""})
+        body.setdefault("targets", []).append({"rt": rt, "direction": direction})
+        self.backend.frr_set(f"vrf {name}", "exit-vrf")
+        if not self.bgp:
+            return
+        asn = self.bgp["asn"]
+        lines = [f"router bgp {asn} vrf {name}", "address-family ipv4 unicast"]
+        if direction == "both":
+            lines.append(f"rt vpn both {rt}")
+        elif direction == "export":
+            lines.append(f"rt vpn export {rt}")
+        elif direction == "import":
+            lines.append(f"rt vpn import {rt}")
+        else:
+            raise ValueError("vpn-target 方向只能是 both、export 或 import")
+        lines += ["export vpn", "import vpn", "exit-address-family", "exit"]
+        self.backend.frr_set(*lines)
+
+    def bind_vpn(self, spec: dict, vpn: str) -> None:
+        self.require("vrf")
+        self.vrfs.setdefault(vpn, {"rd": ""})
+        self.ifs[spec["huawei"]]["vpn"] = vpn
+        table = self.vrf_table(vpn)
+        self.backend.frr_set(f"vrf {vpn}", "exit-vrf")
+        try:
+            self.backend.ip("link", "add", vpn, "type", "vrf", "table", str(table))
+        except CommandError:
+            self.note(f"vrf link {vpn} already present")
+        self.backend.ip("link", "set", vpn, "up")
+        self.backend.ip("link", "set", spec["linux"], "master", vpn)
+        self.backend.frr_set(f"interface {spec['linux']} vrf {vpn}", "exit")
+        try:
+            self.backend.vpp_ok(f"ip table add {table}")
+            self.backend.vpp_ok(f"set interface ip table {spec['vpp']} {table}")
+        except CommandError as exc:
+            self.note(f"vpp vrf table unavailable ({exc})")
+
+    def add_prefix_list(self, name: str, seq: str, action: str, prefix: str, length: str = "", ge: str = "", le: str = "", family: str = "ip") -> None:
+        if family == "ipv6":
+            self.require("ipv6")
+        if "/" in prefix:
+            cidr = prefix
+        elif length:
+            cidr = f"{prefix}/{prefix_len(length)}"
+        else:
+            cidr = prefix
+        line = f"{family} prefix-list {name} seq {seq} {action} {cidr}"
+        if ge:
+            line += f" ge {ge}"
+        if le:
+            line += f" le {le}"
+        self.backend.frr_set(line)
+        self.prefix_lists = [p for p in self.prefix_lists if not (p["name"] == name and str(p["seq"]) == str(seq))]
+        self.prefix_lists.append({
+            "name": name, "seq": str(seq), "action": action, "cidr": cidr,
+            "ge": ge, "le": le, "family": family,
+        })
+
+    def ensure_route_map(self, name: str, action: str, seq: int) -> None:
+        self.route_maps[name] = {"action": action, "seq": int(seq), "matches": [], "sets": []}
+        self.backend.frr_set(f"route-map {name} {action} {int(seq)}", "exit")
+
+    def route_map_line(self, name: str, line: str) -> None:
+        body = self.route_maps.get(name)
+        if not body:
+            raise ValueError("先配置 route-policy")
+        self.backend.frr_set(f"route-map {name} {body['action']} {body['seq']}", line, "exit")
+        if line.startswith("match"):
+            body["matches"].append(line)
+        else:
+            body["sets"].append(line)
+
+    def ospf_redistribute(self, proto: str) -> None:
+        self.require("ospf")
+        mapping = {"direct": "connected", "static": "static", "bgp": "bgp", "isis": "isis", "rip": "rip"}
+        if proto not in mapping:
+            raise ValueError(f"不支持的引入协议 {proto}")
+        self.backend.frr_set("router ospf", f"redistribute {mapping[proto]}", "exit")
+
+    def ospf_passive(self, spec: dict) -> None:
+        self.require("ospf")
+        self.backend.frr_set("router ospf", f"passive-interface {spec['linux']}", "exit")
+
+    def ospf_stub(self, area: str) -> None:
+        self.require("ospf")
+        self.backend.frr_set("router ospf", f"area {area} stub", "exit")
+
+    def ospf_enable_if(self, spec: dict, area: str) -> None:
+        self.require("ospf")
+        self.backend.frr_set(f"interface {spec['linux']}", f"ip ospf area {area}", "exit")
+
+    def isis_cost_style(self, style: str) -> None:
+        self.require("isis")
+        if not self.isis:
+            raise ValueError("先配置 isis")
+        mapping = {"wide": "wide", "narrow": "narrow", "wide-compatible": "transition"}
+        self.backend.frr_set(f"router isis {self.isis['id']}", f"metric-style {mapping.get(style, style)}", "exit")
+        self.isis["cost_style"] = style
+
+    def isis_hostname(self, name: str) -> None:
+        self.require("isis")
+        self.backend.frr_set(f"hostname {name}")
+        if self.isis:
+            self.backend.frr_set(f"router isis {self.isis['id']}", "hostname dynamic", "exit")
+            self.isis["name"] = name
+
+    def isis_ipv6_topology(self) -> None:
+        self.require("isis")
+        self.require("isisv6")
+        if not self.isis:
+            raise ValueError("先配置 isis")
+        self.backend.frr_set(f"router isis {self.isis['id']}", "topology ipv6-unicast", "exit")
+
+    def isis_redistribute(self, proto: str) -> None:
+        self.require("isis")
+        if not self.isis:
+            raise ValueError("先配置 isis")
+        mapping = {"direct": "connected", "static": "static", "bgp": "bgp", "ospf": "ospf"}
+        if proto not in mapping:
+            raise ValueError(f"不支持的引入协议 {proto}")
+        self.backend.frr_set(f"router isis {self.isis['id']}", f"redistribute {mapping[proto]} level-2", "exit")
+
+    def isis_circuit(self, spec: dict, level: str) -> None:
+        self.require("isis")
+        mapping = {"level-1": "level-1", "level-2": "level-2-only", "level-1-2": "level-1-2"}
+        self.backend.frr_set(f"interface {spec['linux']}", f"isis circuit-type {mapping[level]}", "exit")
+
+    def isis_metric(self, spec: dict, metric: int) -> None:
+        self.require("isis")
+        self.backend.frr_set(f"interface {spec['linux']}", f"isis metric {int(metric)}", "exit")
+
+    def isis_ipv6_if(self, spec: dict, pid: str) -> None:
+        self.require("isisv6")
+        self.backend.frr_set(f"interface {spec['linux']}", f"ipv6 router isis {pid}", "exit")
+
+    def undo_bfd(self, name: str) -> None:
+        self.require("bfd")
+        found = [b for b in self.bfd if b["name"] == name]
+        self.bfd = [b for b in self.bfd if b["name"] != name]
+        for item in found:
+            self.backend.frr_set("bfd", f"no peer {item['peer']} interface {item['linux']}", "exit")
+            spec_vpp = "host-" + item["linux"].split(".")[0]
+            self.backend.vpp(
+                f"bfd udp session del interface {spec_vpp} local-addr {item.get('local', '0.0.0.0')} peer-addr {item['peer']}"
+            )
+
+    def enable_ospfv3(self, pid: str = "1") -> None:
+        self.require("ospfv3")
+        # FRR 8.4 的 OSPFv3 进程是 router ospf6，不接受 router ospfv3。pid 只记在日志里。
+        self.note(f"ospfv3 {pid} -> router ospf6")
+        self.backend.frr_set("router ospf6", "exit")
+
+    def enable_tilfa(self) -> None:
+        self.require("tilfa")
+        pid = (self.isis or {}).get("id") or "1"
+        self.backend.frr_set(f"router isis {pid}", "fast-reroute ti-lfa", "exit")
+
+    def enable_vpn_frr(self) -> None:
+        self.require("vpn_frr")
+        asn = (self.bgp or {}).get("asn") or "65001"
+        self.backend.frr_set(
+            f"router bgp {asn}",
+            "address-family ipv4 vpn",
+            "maximum-paths 8",
+            "maximum-paths ibgp 8",
+            "exit-address-family",
+            "exit",
+        )
+
+    def set_vrrp(self, spec: dict, vrid: str, vip: str) -> None:
+        self.require("vrrp")
+        self.vrrp = [v for v in self.vrrp if not (v.get("interface") == spec["huawei"] and str(v.get("vrid")) == str(vrid))]
+        self.vrrp.append({"interface": spec["huawei"], "vrid": str(vrid), "vip": vip, "linux": spec["linux"]})
+        self.backend.frr_set(f"interface {spec['linux']}", f"vrrp {vrid} ip {vip}", "exit")
 
     def set_isis(self, pid: str, net: str, level: str) -> None:
         self.require("isis")
@@ -487,8 +884,18 @@ class Node:
 
     def set_vrf(self, name: str, rd: str) -> None:
         self.require("vrf")
-        self.vrfs[name] = {"rd": rd}
+        body = self.vrfs.get(name) or {}
+        body["rd"] = rd
+        self.vrfs[name] = body
         self.backend.frr_set(f"vrf {name}", "exit-vrf")
+        if self.bgp:
+            self.backend.frr_set(
+                f"router bgp {self.bgp['asn']} vrf {name}",
+                "address-family ipv4 unicast",
+                f"rd vpn export {rd}",
+                "exit-address-family",
+                "exit",
+            )
 
     def set_vlan(self, vid: str, description: str = "") -> None:
         self.require("vlan")
@@ -510,6 +917,7 @@ class Node:
             "tx": tx,
             "rx": rx,
             "mult": mult,
+            "local": self._local_on(spec),
         }
         self.bfd = [b for b in self.bfd if b["name"] != name]
         self.bfd.append(item)
@@ -840,10 +1248,11 @@ class Node:
             lines.append(" undo shutdown" if st.get("admin_up", True) else " shutdown")
             lines.append("#")
         for r in self.routes:
+            vpn = f"vpn-instance {r['vpn']} " if r.get("vpn") else ""
             if r["family"] == "ipv6":
-                lines.append(f"ipv6 route-static {r['cidr']} {r['nh']} preference {r['preference']}")
+                lines.append(f"ipv6 route-static {vpn}{r['cidr']} {r['nh']} preference {r['preference']}")
             else:
-                lines.append(f"ip route-static {r['cidr']} {r['nh']} preference {r['preference']}")
+                lines.append(f"ip route-static {vpn}{r['cidr']} {r['nh']} preference {r['preference']}")
         if self.ospf:
             lines.append(f"ospf {self.ospf['id']} router-id {self.ospf['router_id']}")
             for n in self.ospf["networks"]:
