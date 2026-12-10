@@ -499,7 +499,7 @@ class CliHelpTest(unittest.TestCase):
             "peer 10.1.1.2 enable",
             "quit",
             "quit",
-            "ip route-static vpn-instance vpn1 10.20.1.0 255.255.255.0 10.20.1.1",
+            "ip route-static vpn-instance vpn1 10.20.1.0 255.255.255.0 10.20.1.1 preference 100",
             "ip ip-prefix PFX index 10 permit 10.10.1.0 24 greater-equal 24 less-equal 32",
             "route-policy RP permit node 10",
             "if-match ip-prefix PFX",
@@ -523,7 +523,18 @@ class CliHelpTest(unittest.TestCase):
         self.assertIn("address-family l2vpn evpn", frr)
         self.assertIn("advertise ipv4 unicast", frr)
         self.assertIn("neighbor 10.1.1.2 ebgp-multihop 10", frr)
-        self.assertIn("ip route 10.20.1.0/24 10.20.1.1 vrf vpn1", frr)
+        self.assertIn("ip route 10.20.1.0/24 10.20.1.1 100 vrf vpn1", frr)
+        vpp = "\n".join(c[1] for c in self.node.backend.calls if c[0] == "vpp")
+        self.assertIn("ip route add 10.20.1.0/24 via 10.20.1.1 table ", vpp)
+        self.shell.execute("system-view")
+        undone = self.shell.execute(
+            "undo ip route-static vpn-instance vpn1 10.20.1.0 255.255.255.0 10.20.1.1"
+        )
+        self.assertNotIn("Error:", undone, undone)
+        frr = self._frr()
+        vpp = "\n".join(c[1] for c in self.node.backend.calls if c[0] == "vpp")
+        self.assertIn("no ip route 10.20.1.0/24 10.20.1.1 100 vrf vpn1", frr)
+        self.assertIn("ip route del 10.20.1.0/24 via 10.20.1.1 table ", vpp)
         self.assertIn("ip prefix-list PFX seq 10 permit 10.10.1.0/24 ge 24 le 32", frr)
         self.assertIn("route-map RP permit 10", frr)
         self.assertIn("match ip address prefix-list PFX", frr)
@@ -562,6 +573,17 @@ class CliHelpTest(unittest.TestCase):
         self.assertIn("否", denied)
         denied_peer = self.shell.execute("peer fd00:c::2 as-number 65002")
         self.assertIn("否", denied_peer)
+        os.environ["NE_ENABLE"] = "ospfv3"
+        try:
+            node = Node(load_profile("routing"), DryBackend(), tempfile.mkdtemp(prefix="wb-ospf6-"))
+            shell = Shell(node)
+            text = shell.run_lines(["system-view", "ospfv3 1"])
+            self.assertNotIn("Error:", text, text)
+            frr = "\n".join(" ".join(c[1]) for c in node.backend.calls if c[0] == "frr")
+            self.assertIn("router ospf6", frr)
+            self.assertNotIn("router ospfv3", frr)
+        finally:
+            os.environ.pop("NE_ENABLE", None)
         os.environ["NE_ENABLE"] = "bgp4plus"
         try:
             node = Node(load_profile("routing"), DryBackend(), tempfile.mkdtemp(prefix="wb-bgp6-"))

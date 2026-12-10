@@ -392,12 +392,13 @@ class Node:
         self.routes.append(item)
         if vpn:
             table = self.vrf_table(vpn)
+            # FRR 8.4 把 distance 放在 vrf 前面；不写时默认是 1，不是华为的 60。
             if family == "ipv6":
-                self.backend.frr_set(f"ipv6 route {cidr} {nh} vrf {vpn}")
+                self.backend.frr_set(f"ipv6 route {cidr} {nh} {preference} vrf {vpn}")
             else:
-                self.backend.frr_set(f"ip route {cidr} {nh} vrf {vpn}")
+                self.backend.frr_set(f"ip route {cidr} {nh} {preference} vrf {vpn}")
             self.backend.vpp(f"ip route add {cidr} via {nh} table {table}")
-            self.note(f"route {cidr} via {nh} vpn {vpn}")
+            self.note(f"route {cidr} via {nh} vpn {vpn} preference {preference}")
             return
         if family == "ipv6":
             self.backend.frr_set(f"ipv6 route {cidr} {nh} {dev} {preference}")
@@ -408,15 +409,22 @@ class Node:
         self.note(f"route {cidr} via {nh}")
 
     def undo_route(self, family: str, cidr: str, nh: str, vpn: str = "") -> None:
+        pref = 60
+        for item in self.routes:
+            if item["cidr"] == cidr and item["nh"] == nh and item.get("vpn", "") == vpn:
+                pref = item.get("preference", 60)
+                break
         self.routes = [
             r for r in self.routes
             if not (r["cidr"] == cidr and r["nh"] == nh and r.get("vpn", "") == vpn)
         ]
         if vpn:
+            table = self.vrf_table(vpn)
             if family == "ipv6":
-                self.backend.frr_set(f"no ipv6 route {cidr} {nh} vrf {vpn}")
+                self.backend.frr_set(f"no ipv6 route {cidr} {nh} {pref} vrf {vpn}")
             else:
-                self.backend.frr_set(f"no ip route {cidr} {nh} vrf {vpn}")
+                self.backend.frr_set(f"no ip route {cidr} {nh} {pref} vrf {vpn}")
+            self.backend.vpp(f"ip route del {cidr} via {nh} table {table}")
             return
         if family == "ipv6":
             self.backend.frr_set(f"no ipv6 route {cidr} {nh}")
@@ -817,7 +825,9 @@ class Node:
 
     def enable_ospfv3(self, pid: str = "1") -> None:
         self.require("ospfv3")
-        self.backend.frr_set(f"router ospfv3 {pid}", "exit")
+        # FRR 8.4 的 OSPFv3 进程是 router ospf6，不接受 router ospfv3。pid 只记在日志里。
+        self.note(f"ospfv3 {pid} -> router ospf6")
+        self.backend.frr_set("router ospf6", "exit")
 
     def enable_tilfa(self) -> None:
         self.require("tilfa")
