@@ -85,16 +85,10 @@ fi
 
 # Test 5: Documentation
 log_test "检查文档文件"
-if [ -f "OPENCONFIG_GUIDE.md" ]; then
-    test_passed "OPENCONFIG_GUIDE.md 存在"
+if [ -f "docs/操作手册.md" ]; then
+    test_passed "docs/操作手册.md 存在"
 else
-    test_failed "OPENCONFIG_GUIDE.md 不存在"
-fi
-
-if [ -f "TEST_OPENCONFIG.md" ]; then
-    test_passed "TEST_OPENCONFIG.md 存在"
-else
-    test_failed "TEST_OPENCONFIG.md 不存在"
+    test_failed "docs/操作手册.md 不存在"
 fi
 
 # Test 6: FRR integration
@@ -195,12 +189,12 @@ if [ $FAILED_TESTS -eq 0 ]; then
     echo "  - 2 个配置转换适配器（C 语言）"
     echo "  - 1 个自动安装脚本（setup-openconfig.sh）"
     echo "  - 1 个测试套件（test-openconfig.sh）"
-    echo "  - 2 份完整文档（OPENCONFIG_GUIDE.md, TEST_OPENCONFIG.md）"
+    echo "  - 操作手册 docs/操作手册.md"
     echo ""
     echo "后续步骤："
     echo "1. 运行 'sudo ./setup-openconfig.sh' 安装 Sysrepo 和 Netopeer2"
     echo "2. 运行 'sudo ./test-openconfig.sh' 进行完整功能测试"
-    echo "3. 查看 'OPENCONFIG_GUIDE.md' 了解使用方法"
+    echo "3. 查看 docs/操作手册.md"
     echo ""
     exit 0
 else

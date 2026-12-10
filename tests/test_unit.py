@@ -432,5 +432,156 @@ class CliDryTest(unittest.TestCase):
         self.assertIn("block", ips)
 
 
+class CliHelpTest(unittest.TestCase):
+    def setUp(self):
+        os.environ["NE_PROFILE"] = "routing"
+        self.node = Node(load_profile("routing"), DryBackend(), tempfile.mkdtemp(prefix="wb-help-"))
+        self.shell = Shell(self.node)
+
+    def _frr(self) -> str:
+        return "\n".join(" ".join(c[1]) if isinstance(c[1], tuple) else str(c[1]) for c in self.node.backend.calls if c[0] == "frr")
+
+    def test_question_and_prefix_and_tab(self):
+        from ge_ne.grammar import completions, help_text
+
+        top = self.shell.execute("?")
+        self.assertIn("system-view", top)
+        self.assertIn("display", top)
+        self.assertIn("quit", top)
+        self.assertNotIn("ipsec", top.split("display")[0])
+        nxt = self.shell.execute("display ?")
+        self.assertIn("ip", nxt)
+        self.assertIn("bgp", nxt)
+        self.assertIn("路由", nxt)
+        prefix = self.shell.execute("dis?")
+        self.assertIn("display", prefix)
+        self.assertNotIn("diagnose", prefix)
+        cr = self.shell.execute("display ip routing-table ?")
+        self.assertIn("vpn-instance", cr)
+        self.assertIn("<cr>", cr)
+        self.assertEqual(completions("user", "dis"), ["display"])
+        self.assertIn("ip", completions("user", "display "))
+        self.assertIn("bgp", completions("user", "display "))
+        self.assertIn("route-static", completions("system", "ip route-"))
+        self.assertIn("routing-table", completions("user", "display ip "))
+        # 帮助查询不写入运行配置
+        self.assertEqual(self.node.applied_cli, [])
+        ambiguous = self.shell.execute("d")
+        self.assertIn("不唯一", ambiguous)
+        self.assertIn("display", help_text("user", "d?"))
+
+    def test_vpn_routes_and_bgp_families_hit_frr(self):
+        text = self.shell.run_lines([
+            "system-view",
+            "ip vpn-instance vpn1",
+            "route-distinguisher 65001:1",
+            "ipv4-family",
+            "vpn-target 65001:1 both",
+            "quit",
+            "quit",
+            "bgp 65001",
+            "router-id 10.0.0.1",
+            "peer 10.1.1.2 as-number 65002",
+            "peer 10.1.1.2 ebgp-max-hop 10",
+            "ipv4-family unicast",
+            "network 10.9.0.0 24",
+            "quit",
+            "ipv4-family vpnv4",
+            "peer 10.1.1.2 enable",
+            "quit",
+            "ipv4-family vpn-instance vpn1",
+            "network 10.10.1.0 255.255.255.0",
+            "import-route direct",
+            "segment-routing ipv6 locator MAIN",
+            "advertise l2vpn evpn",
+            "quit",
+            "l2vpn-family evpn",
+            "peer 10.1.1.2 enable",
+            "quit",
+            "quit",
+            "ip route-static vpn-instance vpn1 10.20.1.0 255.255.255.0 10.20.1.1",
+            "ip ip-prefix PFX index 10 permit 10.10.1.0 24 greater-equal 24 less-equal 32",
+            "route-policy RP permit node 10",
+            "if-match ip-prefix PFX",
+            "apply local-preference 200",
+            "quit",
+            "interface GE0/0/1",
+            "ip binding vpn-instance vpn1",
+            "ospf enable 1 area 0.0.0.0",
+            "vrrp vrid 1 virtual-ip 10.1.2.254",
+            "return",
+        ])
+        self.assertNotIn("Error:", text, text)
+        frr = self._frr()
+        self.assertIn("address-family ipv4 vpn", frr)
+        self.assertIn("neighbor 10.1.1.2 activate", frr)
+        self.assertIn("router bgp 65001 vrf vpn1", frr)
+        self.assertIn("network 10.10.1.0/24", frr)
+        self.assertIn("redistribute connected", frr)
+        self.assertIn("sid vpn export auto", frr)
+        self.assertIn("rt vpn both 65001:1", frr)
+        self.assertIn("address-family l2vpn evpn", frr)
+        self.assertIn("advertise ipv4 unicast", frr)
+        self.assertIn("neighbor 10.1.1.2 ebgp-multihop 10", frr)
+        self.assertIn("ip route 10.20.1.0/24 10.20.1.1 vrf vpn1", frr)
+        self.assertIn("ip prefix-list PFX seq 10 permit 10.10.1.0/24 ge 24 le 32", frr)
+        self.assertIn("route-map RP permit 10", frr)
+        self.assertIn("match ip address prefix-list PFX", frr)
+        self.assertIn("set local-preference 200", frr)
+        self.assertIn("interface ge001 vrf vpn1", frr)
+        self.assertIn("ip ospf area 0.0.0.0", frr)
+        self.assertIn("vrrp 1 ip 10.1.2.254", frr)
+        self.shell.execute("display ip routing-table vpn-instance vpn1")
+        self.shell.execute("display bgp vpnv4 all routing-table")
+        self.shell.execute("display bgp vpnv4 vpn-instance vpn1 routing-table")
+        self.shell.execute("display bgp l2vpn evpn")
+        self.shell.execute("dis bgp peer")
+        self.shell.execute("display bgp peer verbose")
+        self.shell.execute("display route-policy RP")
+        self.shell.execute("display ip ip-prefix PFX")
+        self.shell.execute("display segment-routing ipv6 locator MAIN")
+        shown = [c[1] for c in self.node.backend.calls if c[0] == "vtysh"]
+        flat = [" ".join(item) for item in shown]
+        self.assertIn("show ip route vrf vpn1", flat)
+        self.assertIn("show bgp ipv4 vpn", flat)
+        self.assertIn("show bgp vrf vpn1 ipv4", flat)
+        self.assertTrue(any("show bgp l2vpn evpn" in line for line in flat))
+        self.assertIn("show bgp summary", flat)
+        self.assertIn("show bgp neighbors", flat)
+        self.assertIn("show route-map RP", flat)
+        self.assertIn("show ip prefix-list PFX", flat)
+        self.assertTrue(any(line.startswith("show segment-routing srv6 locator MAIN") for line in flat))
+
+    def test_spec_off_stays_off_and_ipv6_bgp_is_gated(self):
+        self.shell.execute("system-view")
+        self.assertIn("否", self.shell.execute("ospfv3 1"))
+        self.assertIn("否", self.shell.execute("tilfa enable"))
+        self.assertIn("否", self.shell.execute("vpn-frr"))
+        self.shell.execute("bgp 65001")
+        denied = self.shell.execute("ipv6-family unicast")
+        self.assertIn("否", denied)
+        denied_peer = self.shell.execute("peer fd00:c::2 as-number 65002")
+        self.assertIn("否", denied_peer)
+        os.environ["NE_ENABLE"] = "bgp4plus"
+        try:
+            node = Node(load_profile("routing"), DryBackend(), tempfile.mkdtemp(prefix="wb-bgp6-"))
+            shell = Shell(node)
+            text = shell.run_lines([
+                "system-view",
+                "bgp 65001",
+                "ipv6-family unicast",
+                "network 2001:db8:90:: 64",
+                "quit",
+                "peer fd00:c::2 as-number 65002",
+            ])
+            self.assertNotIn("Error:", text, text)
+            frr = "\n".join(" ".join(c[1]) for c in node.backend.calls if c[0] == "frr")
+            self.assertIn("address-family ipv6 unicast", frr)
+            self.assertIn("network 2001:db8:90::/64", frr)
+            self.assertIn("neighbor fd00:c::2 remote-as 65002", frr)
+        finally:
+            os.environ.pop("NE_ENABLE", None)
+
+
 if __name__ == "__main__":
     unittest.main()
