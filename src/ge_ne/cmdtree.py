@@ -1,0 +1,782 @@
+"""华为 VRP 风格命令树：? 在线帮助、Tab 补全、关键字缩写。
+
+每个视图一组命令模式，模式是空格分隔的词：
+  关键字        display
+  参数          <A.B.C.D>  <X:X::X:X>  <1-65535>  <STRING>  <IFNAME>  <TEXT>（吃掉剩余全部）
+  可选段        [ peer <A.B.C.D> ]       （不嵌套）
+  多选一        { ospf | bgp | isis }    （只放关键字）
+
+与 VRP 一致的行为：
+  dis?            列出以 dis 开头的关键字
+  display ?       列出下一个可输入的关键字/参数及说明，可直接回车时给出 <cr>
+  dis ip rou      关键字可缩写，唯一前缀即可，执行前展开成全称
+  无法识别        Error: Unrecognized command found at '^' position.
+"""
+
+from __future__ import annotations
+
+import ipaddress
+import re
+from dataclasses import dataclass, field
+
+# ----------------------------------------------------------------------
+# 关键字说明（与华为帮助的语义对齐，中文描述）
+
+KW_HELP = {
+    "display": "显示信息",
+    "system-view": "进入系统视图",
+    "save": "保存当前配置为启动配置",
+    "quit": "退出当前视图",
+    "return": "返回用户视图",
+    "undo": "取消当前配置",
+    "ping": "检查网络连通性",
+    "tracert": "跟踪到目的地址的路径",
+    "screen-length": "设置分屏显示行数",
+    "temporary": "仅当前会话生效",
+    "diagnose": "诊断命令",
+    "help": "帮助",
+    "sysname": "设置设备名称",
+    "interface": "接口",
+    "ip": "IP 相关配置",
+    "ipv6": "IPv6 相关配置",
+    "route-static": "静态路由",
+    "preference": "路由优先级",
+    "ospf": "OSPF 协议",
+    "ospfv3": "OSPFv3 协议",
+    "router-id": "路由器 ID",
+    "area": "OSPF 区域",
+    "network": "发布网段",
+    "import-route": "引入外部路由",
+    "silent-interface": "抑制接口发送协议报文",
+    "bgp": "BGP 协议",
+    "peer": "对等体",
+    "as-number": "对等体 AS 号",
+    "description": "描述信息",
+    "connect-interface": "建立会话使用的源接口",
+    "ebgp-max-hop": "EBGP 多跳",
+    "password": "MD5 认证口令",
+    "cipher": "密文口令",
+    "enable": "使能",
+    "timer": "定时器",
+    "keepalive": "保活时间",
+    "hold": "保持时间",
+    "ipv4-family": "IPv4 地址族视图",
+    "ipv6-family": "IPv6 地址族视图",
+    "unicast": "单播",
+    "isis": "IS-IS 协议",
+    "network-entity": "网络实体名称",
+    "is-level": "IS-IS 级别",
+    "level-1": "Level-1",
+    "level-2": "Level-2",
+    "level-1-2": "Level-1-2",
+    "cost": "开销",
+    "cost-style": "开销类型",
+    "wide": "宽度量",
+    "circuit-type": "链路类型",
+    "p2p": "点到点",
+    "rip": "RIP 协议",
+    "vlan": "VLAN",
+    "vpn-instance": "VPN 实例",
+    "route-distinguisher": "路由标识 RD",
+    "vpn-target": "VPN Target",
+    "acl": "访问控制列表",
+    "number": "ACL 编号",
+    "rule": "规则",
+    "permit": "允许",
+    "deny": "拒绝",
+    "source": "源",
+    "destination": "目的",
+    "destination-port": "目的端口",
+    "eq": "等于",
+    "tcp": "TCP",
+    "udp": "UDP",
+    "icmp": "ICMP",
+    "evpn": "EVPN",
+    "vni": "VXLAN 网络标识",
+    "segment-routing": "段路由",
+    "locator": "SRv6 Locator",
+    "prefix": "前缀",
+    "opcode": "SID 操作码",
+    "end-dt4": "End.DT4",
+    "end-dt6": "End.DT6",
+    "end": "End",
+    "end-x": "End.X",
+    "policy": "策略",
+    "endpoint": "尾端",
+    "color": "颜色",
+    "binding-sid": "绑定 SID",
+    "next": "下一跳 SID",
+    "steer": "引流",
+    "l3": "三层",
+    "bfd": "BFD",
+    "session": "会话",
+    "min-tx-interval": "最小发送间隔(ms)",
+    "min-rx-interval": "最小接收间隔(ms)",
+    "detect-multiplier": "检测倍数",
+    "address": "地址",
+    "dhcp-alloc": "DHCP 获取地址",
+    "shutdown": "关闭接口",
+    "mtu": "最大传输单元",
+    "speed": "速率",
+    "duplex": "双工模式",
+    "full": "全双工",
+    "half": "半双工",
+    "auto": "自协商",
+    "dot1q": "802.1Q",
+    "termination": "终结",
+    "vid": "VLAN ID",
+    "qos": "QoS",
+    "car": "流量监管",
+    "cir": "承诺信息速率(kbit/s)",
+    "pir": "峰值信息速率(kbit/s)",
+    "bandwidth": "接口带宽(kbit/s)",
+    "ipsec": "IPsec",
+    "proposal": "安全提议",
+    "dhcp": "DHCP",
+    "select": "选择",
+    "global": "全局地址池",
+    "network-type": "网络类型",
+    "broadcast": "广播",
+    "hello": "Hello 间隔",
+    "dead": "失效时间",
+    "apn": "APN6",
+    "instance": "实例",
+    "id": "标识",
+    "match": "匹配",
+    "protocol": "协议",
+    "dest-port": "目的端口",
+    "ifit": "随流检测",
+    "period": "周期",
+    "flow": "流",
+    "telemetry": "遥测",
+    "sample-interval": "采样间隔(ms)",
+    "snmp-agent": "SNMP 代理",
+    "community": "团体名",
+    "read": "只读",
+    "write": "读写",
+    "info-center": "信息中心",
+    "loghost": "日志主机",
+    "ntp-service": "NTP 服务",
+    "unicast-server": "单播服务器",
+    "netconf": "NETCONF",
+    "dns": "DNS",
+    "resolve": "动态解析",
+    "server": "服务器",
+    "pool": "地址池",
+    "mask": "掩码",
+    "gateway-list": "网关",
+    "transform": "安全协议",
+    "esp": "ESP",
+    "ah": "AH",
+    "encapsulation-mode": "封装模式",
+    "tunnel": "隧道",
+    "transport": "传输",
+    "encryption-algorithm": "加密算法",
+    "authentication-algorithm": "认证算法",
+    "local": "本端",
+    "remote": "对端",
+    "ike": "IKE",
+    "isakmp": "IKE 协商",
+    "nat66": "NAT66",
+    "nat64": "NAT64",
+    "static": "静态",
+    "external": "外部",
+    "firewall": "防火墙",
+    "zone": "安全域",
+    "add": "添加",
+    "time-range": "时间段",
+    "from": "开始",
+    "to": "结束",
+    "security-policy": "安全策略",
+    "name": "名称",
+    "source-zone": "源安全域",
+    "destination-zone": "目的安全域",
+    "source-address": "源地址",
+    "destination-address": "目的地址",
+    "source-ipv6": "源 IPv6",
+    "destination-ipv6": "目的 IPv6",
+    "service": "服务",
+    "application": "应用",
+    "mac-address": "MAC 地址",
+    "action": "动作",
+    "ztna": "零信任",
+    "user": "用户",
+    "min-score": "最低信任分",
+    "ips": "入侵防御",
+    "alg": "应用层网关",
+    "version": "版本",
+    "current-configuration": "当前配置",
+    "saved-configuration": "启动配置",
+    "this": "当前视图配置",
+    "device": "设备信息",
+    "clock": "系统时间",
+    "routing-table": "路由表",
+    "fib": "转发表",
+    "brief": "简要信息",
+    "peer-brief": "对等体简要信息",
+    "lsdb": "链路状态数据库",
+    "routing": "路由",
+    "verbose": "详细信息",
+    "all": "全部",
+    "alarm": "告警",
+    "active": "活动",
+    "audit": "审计日志",
+    "logbuffer": "日志缓冲区",
+    "trapbuffer": "告警缓冲区",
+    "cpu-usage": "CPU 占用",
+    "memory-usage": "内存占用",
+    "memory": "内存",
+    "cpu": "CPU",
+    "users": "在线用户",
+    "module": "已启用模块",
+    "security": "安全",
+    "modules": "模块",
+    "arp": "ARP 表",
+    "neighbors": "邻居表",
+    "statistics": "统计",
+    "local-sid": "本地 SID",
+    "srv6": "SRv6",
+    "l2vpn": "二层 VPN",
+    "direct": "直连路由",
+    "cpbridge": "FRR 与 VPP 合一通道",
+    "dataplane": "数据面",
+    "engine": "引擎",
+    "-a": "指定源地址",
+    "-c": "报文个数",
+    "inject": "注入",
+    "count": "次数",
+    "src": "源",
+    "dst": "目的",
+    "level": "级别",
+    "unicast-route": "单播路由",
+}
+
+PARAM_HELP = {
+    "<A.B.C.D>": "IPv4 地址",
+    "<X:X::X:X>": "IPv6 地址",
+    "<IPADDR>": "IPv4/IPv6 地址",
+    "<PREFIX>": "IPv4/IPv6 前缀，如 10.1.1.0/24",
+    "<MASK>": "掩码，点分或长度",
+    "<WILDCARD>": "反掩码，如 0.0.0.255",
+    "<IFNAME>": "接口名，如 GE0/0/0、GE0/0/0.100、LoopBack0",
+    "<STRING>": "字符串",
+    "<TEXT>": "任意文本（到行尾）",
+    "<AS>": "AS 号 <1-4294967295>",
+    "<RD>": "RD，如 65001:1",
+    "<AREA>": "区域号，整数或点分",
+    "<NET>": "网络实体名称，如 49.0001.0000.0000.0001.00",
+    "<SID>": "IPv6 SID 或操作码",
+}
+
+RANGE_RE = re.compile(r"^<(\d+)-(\d+)>$")
+
+
+def _is_ipv4(tok: str) -> bool:
+    try:
+        ipaddress.IPv4Address(tok)
+        return True
+    except ValueError:
+        return False
+
+
+def _is_ipv6(tok: str) -> bool:
+    try:
+        ipaddress.IPv6Address(tok.split("%")[0])
+        return True
+    except ValueError:
+        return False
+
+
+def param_ok(param: str, tok: str) -> bool:
+    m = RANGE_RE.match(param)
+    if m:
+        return tok.isdigit() and int(m.group(1)) <= int(tok) <= int(m.group(2))
+    if param == "<A.B.C.D>":
+        return _is_ipv4(tok)
+    if param == "<X:X::X:X>":
+        return _is_ipv6(tok)
+    if param == "<IPADDR>":
+        return _is_ipv4(tok) or _is_ipv6(tok)
+    if param == "<PREFIX>":
+        try:
+            ipaddress.ip_network(tok, strict=False)
+            return "/" in tok or ":" in tok
+        except ValueError:
+            return False
+    if param in ("<MASK>", "<WILDCARD>"):
+        return _is_ipv4(tok) or (tok.isdigit() and 0 <= int(tok) <= 128)
+    if param == "<AS>":
+        return tok.isdigit() and 1 <= int(tok) <= 4294967295
+    if param == "<AREA>":
+        return tok.isdigit() or _is_ipv4(tok)
+    if param == "<IFNAME>":
+        return bool(re.match(r"^(GE|GigabitEthernet|LoopBack|Vlanif|Tunnel|ge)[0-9/.]*$", tok, re.I))
+    return bool(tok)
+
+
+def param_help(param: str) -> str:
+    m = RANGE_RE.match(param)
+    if m:
+        return f"整数 {m.group(1)}-{m.group(2)}"
+    return PARAM_HELP.get(param, "参数")
+
+
+# ----------------------------------------------------------------------
+# 命令模式 -> 前缀树
+
+
+def _expand(pattern: str) -> list[list[str]]:
+    """展开 [ ... ] 可选段与 { a | b } 多选一（可嵌套）为多条线性模式"""
+    toks = (pattern.replace("[", " [ ").replace("]", " ] ")
+            .replace("{", " { ").replace("}", " } ").replace("|", " | ").split())
+
+    def seq(i: int, stop: set[str]) -> tuple[list[list[str]], int]:
+        # 解析到 stop 中任一符号为止，返回所有展开结果
+        results: list[list[str]] = [[]]
+        while i < len(toks) and toks[i] not in stop:
+            t = toks[i]
+            if t == "[":
+                inner, i = seq(i + 1, {"]"})
+                results = [r + e for r in results for e in ([],) + tuple(inner)]
+                i += 1
+            elif t == "{":
+                alts: list[list[str]] = []
+                i += 1
+                while True:
+                    part, i = seq(i, {"|", "}"})
+                    alts.extend(part)
+                    if toks[i] == "}":
+                        break
+                    i += 1
+                results = [r + a for r in results for a in alts]
+                i += 1
+            else:
+                results = [r + [t] for r in results]
+                i += 1
+        return results, i
+
+    out, _ = seq(0, set())
+    return out
+
+
+@dataclass
+class Node:
+    children: dict[str, "Node"] = field(default_factory=dict)
+    terminal: bool = False
+
+
+def _build(patterns: list[str]) -> Node:
+    root = Node()
+    for pat in patterns:
+        for seq in _expand(pat):
+            node = root
+            for tok in seq:
+                node = node.children.setdefault(tok, Node())
+            node.terminal = True
+    return root
+
+
+# 各视图都能用的命令
+COMMON = [
+    "quit",
+    "return",
+    "display version",
+    "display current-configuration [ interface <IFNAME> ]",
+    "display saved-configuration",
+    "display this",
+    "display device",
+    "display clock",
+    "display ip routing-table [ protocol { ospf | bgp | isis | static | direct | rip } ]",
+    "display ip routing-table <A.B.C.D>",
+    "display ip routing-table statistics",
+    "display ipv6 routing-table [ protocol { ospf | bgp | isis | static | direct } ]",
+    "display ip fib",
+    "display ip interface brief",
+    "display ipv6 interface brief",
+    "display interface [ brief ]",
+    "display interface <IFNAME>",
+    "display ospf peer [ brief ]",
+    "display ospf lsdb",
+    "display ospf interface",
+    "display ospf routing",
+    "display bgp peer",
+    "display bgp routing-table",
+    "display bgp ipv6 peer",
+    "display isis peer",
+    "display isis lsdb",
+    "display isis route",
+    "display bfd session [ all ]",
+    "display arp [ all ]",
+    "display ipv6 neighbors",
+    "display acl all",
+    "display srv6 local-sid",
+    "display segment-routing ipv6 local-sid",
+    "display ip vpn-instance",
+    "display vlan",
+    "display evpn",
+    "display l2vpn",
+    "display qos car",
+    "display apn",
+    "display ifit",
+    "display ipsec sa",
+    "display nat66",
+    "display nat64",
+    "display ztna",
+    "display ips",
+    "display security engine",
+    "display security modules",
+    "display module",
+    "display logbuffer",
+    "display audit",
+    "display alarm [ active ]",
+    "display trapbuffer",
+    "display cpu-usage",
+    "display memory-usage",
+    "display users",
+    "display cpbridge",
+    "display dataplane",
+]
+
+USER = [
+    "system-view",
+    "save",
+    "screen-length 0 [ temporary ]",
+    "ping [ -a <A.B.C.D> ] [ -c <1-4294967295> ] <IPADDR>",
+    "diagnose apn inject <STRING>",
+    "diagnose ifit flow <STRING> [ count <1-1000> ]",
+    "diagnose ipsec <STRING>",
+    "diagnose acl <STRING>",
+    "diagnose nat66 src <X:X::X:X> dst <X:X::X:X>",
+    "diagnose ztna <STRING> <0-100> [ <STRING> ]",
+    "diagnose alg <STRING>",
+    "diagnose ips [ <TEXT> ]",
+]
+
+SYSTEM = [
+    "sysname <STRING>",
+    "interface <IFNAME>",
+    "ip route-static <A.B.C.D> <MASK> <A.B.C.D> [ preference <1-255> ]",
+    "ip route-static <A.B.C.D> <MASK> <IFNAME> [ <A.B.C.D> ] [ preference <1-255> ]",
+    "ipv6 route-static <X:X::X:X> <0-128> <X:X::X:X> [ preference <1-255> ]",
+    "undo ip route-static <A.B.C.D> <MASK> <A.B.C.D>",
+    "undo ipv6 route-static <X:X::X:X> <0-128> <X:X::X:X>",
+    "ospf <1-65535> router-id <A.B.C.D>",
+    "ospf <1-65535>",
+    "undo ospf <1-65535>",
+    "ospfv3 <1-65535>",
+    "bgp <AS>",
+    "undo bgp <AS>",
+    "isis <1-65535>",
+    "undo isis <1-65535>",
+    "rip [ <1-65535> ]",
+    "vlan <1-4094>",
+    "ip vpn-instance <STRING>",
+    "acl [ number ] <2000-3999>",
+    "acl name <STRING>",
+    "evpn vni <1-16777215> rd <RD> rt <RD> mac <STRING> interface <IFNAME>",
+    "segment-routing ipv6",
+    "segment-routing",
+    "bfd",
+    "apn instance <STRING> [ id <1-65535> ]",
+    "ifit instance <STRING>",
+    "telemetry sample-interval <1-3600000>",
+    "snmp-agent community { read | write } <STRING>",
+    "info-center loghost <IPADDR>",
+    "ntp-service unicast-server <IPADDR>",
+    "netconf",
+    "dns resolve",
+    "dns server <IPADDR>",
+    "dhcp enable",
+    "ip pool <STRING>",
+    "ipsec proposal <STRING>",
+    "ipsec policy <STRING> <1-10000> isakmp",
+    "ike proposal <STRING>",
+    "nat66 static local <X:X::X:X> external <X:X::X:X>",
+    "nat64 prefix <X:X::X:X> [ <0-128> ]",
+    "nat64 pool <A.B.C.D> <A.B.C.D>",
+    "firewall zone <STRING>",
+    "time-range <STRING> from <STRING> to <STRING>",
+    "security-policy",
+    "ztna policy <STRING>",
+    "ips enable",
+    "alg enable",
+    "srv6 ti-lfa enable",
+    "tilfa",
+]
+
+INTERFACE = [
+    "description <TEXT>",
+    "undo description",
+    "ip address <A.B.C.D> <MASK>",
+    "ip address dhcp-alloc",
+    "undo ip address",
+    "ipv6 enable",
+    "ipv6 address <PREFIX>",
+    "ipv6 address <X:X::X:X> <0-128>",
+    "shutdown",
+    "undo shutdown",
+    "mtu <46-9600>",
+    "speed { 10 | 100 | 1000 | 10000 | auto }",
+    "duplex { full | half | auto }",
+    "dot1q termination vid <1-4094>",
+    "qos car cir <8-100000000> [ pir <8-100000000> ]",
+    "bandwidth <1-100000000>",
+    "isis enable <1-65535>",
+    "isis cost <1-16777215>",
+    "isis circuit-type p2p",
+    "ospf cost <1-65535>",
+    "ospf network-type { p2p | broadcast }",
+    "ospf timer hello <1-65535>",
+    "ospf timer dead <1-235926000>",
+    "ipsec policy <STRING>",
+    "dhcp select { global | interface }",
+]
+
+OSPF = [
+    "area <AREA>",
+    "router-id <A.B.C.D>",
+    "import-route { direct | static | bgp | isis | rip }",
+    "undo import-route { direct | static | bgp | isis | rip }",
+    "silent-interface <IFNAME>",
+]
+
+OSPF_AREA = [
+    "network <A.B.C.D> <WILDCARD>",
+    "undo network <A.B.C.D> <WILDCARD>",
+]
+
+BGP = [
+    "router-id <A.B.C.D>",
+    "peer <IPADDR> as-number <AS>",
+    "undo peer <IPADDR>",
+    "peer <IPADDR> description <TEXT>",
+    "peer <IPADDR> connect-interface <IFNAME>",
+    "peer <IPADDR> ebgp-max-hop [ <1-255> ]",
+    "peer <IPADDR> timer keepalive <0-21845> hold <0-65535>",
+    "peer <IPADDR> password cipher <STRING>",
+    "ipv4-family unicast",
+    "ipv6-family unicast",
+    "ipv4-family vpn-instance <STRING>",
+]
+
+BGP_AF = [
+    "network <A.B.C.D> [ <MASK> ]",
+    "network <X:X::X:X> <0-128>",
+    "undo network <A.B.C.D> [ <MASK> ]",
+    "import-route { direct | static | ospf | isis | rip } [ <1-65535> ]",
+    "undo import-route { direct | static | ospf | isis | rip } [ <1-65535> ]",
+    "peer <IPADDR> enable",
+]
+
+ISIS = [
+    "network-entity <NET>",
+    "is-level { level-1 | level-2 | level-1-2 }",
+    "cost-style wide",
+    "import-route { direct | static | ospf | bgp | rip }",
+    "undo import-route { direct | static | ospf | bgp | rip }",
+]
+
+VIEWS: dict[str, list[str]] = {
+    "user": USER,
+    "system": SYSTEM,
+    "interface": INTERFACE,
+    "ospf": OSPF,
+    "ospf-area": OSPF_AREA,
+    "bgp": BGP,
+    "bgp-af": BGP_AF,
+    "isis": ISIS,
+    "vlan": ["description <TEXT>"],
+    "vpn": ["route-distinguisher <RD>", "ipv4-family", "ipv6-family", "vpn-target <RD> [ { import-extcommunity | export-extcommunity | both } ]"],
+    "vpn-af": ["route-distinguisher <RD>", "vpn-target <RD> [ { import-extcommunity | export-extcommunity | both } ]"],
+    "acl": [
+        "rule <0-4294967294> { permit | deny } [ { ip | tcp | udp | icmp } ] [ source <IPADDR> [ <WILDCARD> ] ] "
+        "[ destination <IPADDR> [ <WILDCARD> ] ] [ destination-port eq <0-65535> ]",
+        "rule <0-4294967294> { permit | deny } <TEXT>",
+    ],
+    "srv6": [
+        "locator <STRING>",
+        "policy <STRING> endpoint <X:X::X:X> color <0-4294967295> binding-sid <X:X::X:X> next <X:X::X:X>",
+        "steer l3 <PREFIX> policy <STRING>",
+    ],
+    "locator": [
+        "prefix <X:X::X:X> [ <0-128> ]",
+        "opcode <SID> { end | end-x | end-dt4 | end-dt6 } [ vpn-instance <STRING> ]",
+    ],
+    "bfd": ["session <STRING> peer <IPADDR> interface <IFNAME>"],
+    "bfd-sess": [
+        "min-tx-interval <3-1000>",
+        "min-rx-interval <3-1000>",
+        "detect-multiplier <3-50>",
+    ],
+    "apn": ["match <TEXT>"],
+    "ifit": ["period { 1 | 10 | 30 | 60 }", "flow <TEXT>"],
+    "pool": ["network <A.B.C.D> mask <MASK>", "gateway-list <A.B.C.D>"],
+    "ipsec-proposal": [
+        "transform { esp | ah | ah-esp }",
+        "encapsulation-mode { tunnel | transport }",
+        "esp encryption-algorithm <STRING>",
+        "esp authentication-algorithm <STRING>",
+        "tunnel local <IPADDR>",
+        "tunnel remote <IPADDR>",
+    ],
+    "ike": ["encryption-algorithm <STRING>", "authentication-algorithm <STRING>", "<TEXT>"],
+    "ipsec-policy": ["proposal <STRING>"],
+    "zone": ["add interface <IFNAME>"],
+    "secpolicy": ["rule name <STRING>"],
+    "sec-rule": [
+        "source-zone <STRING>",
+        "destination-zone <STRING>",
+        "source-address <TEXT>",
+        "destination-address <TEXT>",
+        "source-ipv6 <TEXT>",
+        "destination-ipv6 <TEXT>",
+        "service <STRING>",
+        "application <STRING>",
+        "time-range <STRING>",
+        "mac-address <STRING>",
+        "action { permit | deny }",
+    ],
+    "ztna": ["user <STRING>", "min-score <0-100>", "action { permit | deny }"],
+}
+
+_TREES: dict[str, Node] = {}
+
+
+def tree(view: str) -> Node:
+    if view not in _TREES:
+        _TREES[view] = _build(VIEWS.get(view, []) + COMMON)
+    return _TREES[view]
+
+
+# ----------------------------------------------------------------------
+# 匹配
+
+
+@dataclass
+class Match:
+    ok: bool
+    expanded: list[str]
+    node: Node | None
+    error_pos: int = -1  # 出错的词序号
+    ambiguous: bool = False
+
+
+def _kw_children(node: Node) -> list[str]:
+    return [k for k in node.children if not k.startswith("<")]
+
+
+def _param_children(node: Node) -> list[str]:
+    return [k for k in node.children if k.startswith("<")]
+
+
+def walk(view: str, tokens: list[str]) -> Match:
+    """沿命令树匹配，关键字按唯一前缀展开；<TEXT> 吃掉剩余全部"""
+    node = tree(view)
+    out: list[str] = []
+    for i, tok in enumerate(tokens):
+        if "<TEXT>" in node.children and not any(k == tok for k in node.children):
+            out.extend(tokens[i:])
+            return Match(True, out, node.children["<TEXT>"])
+        kws = _kw_children(node)
+        exact = [k for k in kws if k == tok]
+        if exact:
+            out.append(tok)
+            node = node.children[tok]
+            continue
+        pref = [k for k in kws if k.startswith(tok.lower())]
+        params = [p for p in _param_children(node) if p != "<TEXT>" and param_ok(p, tok)]
+        if params:
+            out.append(tok)
+            node = node.children[params[0]]
+            continue
+        if len(pref) == 1:
+            out.append(pref[0])
+            node = node.children[pref[0]]
+            continue
+        if len(pref) > 1:
+            return Match(False, out, node, i, ambiguous=True)
+        return Match(False, out, node, i)
+    return Match(True, out, node)
+
+
+def help_lines(view: str, line: str) -> list[tuple[str, str]]:
+    """line 以 ? 结尾。返回 (词, 说明) 列表"""
+    body = line[:-1] if line.endswith("?") else line
+    partial = not body.endswith(" ") and body != ""
+    tokens = body.split()
+    if partial:
+        head, frag = tokens[:-1], tokens[-1]
+    else:
+        head, frag = tokens, ""
+    m = walk(view, head)
+    if not m.ok or m.node is None:
+        return []
+    node = m.node
+    out: list[tuple[str, str]] = []
+    if partial:
+        for k in sorted(_kw_children(node)):
+            if k.startswith(frag.lower()):
+                out.append((k, KW_HELP.get(k, "")))
+        return out
+    for k in sorted(_kw_children(node)):
+        out.append((k, KW_HELP.get(k, "")))
+    for p in sorted(_param_children(node)):
+        out.append((p, param_help(p)))
+    if node.terminal:
+        out.append(("<cr>", ""))
+    return out
+
+
+def complete(view: str, line: str) -> list[str]:
+    """Tab：返回可补全的候选整行"""
+    tokens = line.split()
+    if not tokens:
+        return [k + " " for k in sorted(_kw_children(tree(view)))]
+    if line.endswith(" "):
+        m = walk(view, tokens)
+        if not m.ok or m.node is None:
+            return []
+        return [" ".join(m.expanded) + " " + k + " " for k in sorted(_kw_children(m.node))]
+    m = walk(view, tokens[:-1])
+    if not m.ok or m.node is None:
+        return []
+    frag = tokens[-1].lower()
+    cands = [k for k in _kw_children(m.node) if k.startswith(frag)]
+    prefix = " ".join(m.expanded)
+    return [(prefix + " " if prefix else "") + k + " " for k in sorted(cands)]
+
+
+def expand(view: str, line: str) -> tuple[str, str]:
+    """把缩写展开成全称。返回 (展开后的行, 错误信息)；未定义到命令树的命令原样返回"""
+    tokens = line.split()
+    if not tokens:
+        return line, ""
+    m = walk(view, tokens)
+    if m.ok:
+        return " ".join(m.expanded), ""
+    if m.ambiguous:
+        return line, _caret(line, tokens, m.error_pos, "Error: Ambiguous command found at '^' position.")
+    if m.error_pos == 0:
+        return line, _caret(line, tokens, 0, "Error: Unrecognized command found at '^' position.")
+    # 首词可识别、后面不在命令树里：交给原有解析（兼容老命令写法），已识别部分仍展开
+    rest = tokens[len(m.expanded):]
+    return " ".join(m.expanded + rest), ""
+
+
+def _caret(line: str, tokens: list[str], pos: int, msg: str) -> str:
+    col = 0
+    idx = 0
+    for i, t in enumerate(tokens):
+        idx = line.find(t, col)
+        if i == pos:
+            break
+        col = idx + len(t)
+    return " " * idx + "^\n" + msg
+
+
+def format_help(items: list[tuple[str, str]]) -> str:
+    if not items:
+        return "Error: Unrecognized command found at '^' position."
+    width = max(len(w) for w, _ in items)
+    width = max(width, 16)
+    return "\n".join(f"  {w:<{width}}  {h}".rstrip() for w, h in items)

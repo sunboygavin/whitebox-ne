@@ -82,6 +82,11 @@ class Node:
         self.engine = DataEngine(profile.is_security)
         self.log: list[str] = []
 
+    @property
+    def cpbridge(self) -> bool:
+        """FRR+VPP 合一模式：地址、路由、接口状态只配 FRR，由 zebra 经 VPP API 下发。"""
+        return getattr(self.backend, "datapath", "legacy") == "cpbridge"
+
     # ----- persistence -----
     def save(self) -> None:
         payload = {
@@ -264,6 +269,9 @@ class Node:
         linux = spec["linux"]
         if kind == "ge" and not spec.get("vlan"):
             return
+        if self.cpbridge:
+            self._materialize_vpp(spec)
+            return
         if spec.get("vlan") and kind == "ge":
             parent = spec["linux_parent"]
             peer = linux.replace(".", "v") + "p"
@@ -291,6 +299,26 @@ class Node:
             self.backend.ip("link", "set", peer, "up")
         self.backend.ip("link", "set", linux, "up")
 
+    def _materialize_vpp(self, spec: dict) -> None:
+        """合一模式：只在 VPP 里建接口。cpbridge 插件发现后上报 zebra，
+        zebra 以 VPP tag（= spec['linux']）为接口名生成 FRR 接口。"""
+        kind = spec["kind"]
+        linux = spec["linux"]
+        if kind == "ge" and spec.get("vlan"):
+            self.backend.vpp_ok(f"create sub-interfaces {spec['vpp_parent']} {spec['vlan']}")
+            # 子接口 VPP 名 host-geXXX.V，去掉 host- 就是控制面名，不需要 tag
+            self.backend.vpp_ok(f"set interface state {spec['vpp']} up")
+            return
+        if kind in ("loopback", "vlanif", "tunnel"):
+            created = self.backend.vpp("create loopback interface").strip().split()
+            vpp = created[-1] if created else ""
+            if not vpp or "unknown" in vpp.lower():
+                raise CommandError(f"VPP 无法创建 {spec['huawei']}")
+            self.backend.vpp_ok(f"set interface tag {vpp} {linux}")
+            self.backend.vpp_ok(f"set interface state {vpp} up")
+            self.ifs[spec["huawei"]]["vpp"] = vpp
+            spec["vpp"] = vpp
+
     def set_description(self, spec: dict, text: str) -> None:
         self.ifs[spec["huawei"]]["description"] = text
         self.backend.frr_set(f"interface {spec['linux']}", f"description {text}", "exit")
@@ -298,11 +326,19 @@ class Node:
     def set_admin(self, spec: dict, up: bool) -> None:
         self.ifs[spec["huawei"]]["admin_up"] = up
         state = "up" if up else "down"
+        if self.cpbridge:
+            # zebra 的 shutdown 经 zebra_if_admin_flags 钩子改 VPP 接口状态
+            self.backend.frr_set(f"interface {spec['linux']}", "no shutdown" if up else "shutdown", "exit")
+            return
         self.backend.ip("link", "set", spec["linux"], state)
         self.backend.vpp_ok(f"set interface state {spec['vpp']} {state}")
 
     def set_mtu(self, spec: dict, mtu: int) -> None:
         self.ifs[spec["huawei"]]["mtu"] = mtu
+        if self.cpbridge:
+            # MTU 以 VPP 为准，cpbridge 上报后 zebra 同步
+            self.backend.vpp_ok(f"set interface mtu {mtu} {spec['vpp']}")
+            return
         self.backend.ip("link", "set", spec["linux"], "mtu", str(mtu))
         self.backend.vpp(f"set interface mtu {mtu} {spec['vpp']}")
 
@@ -317,6 +353,10 @@ class Node:
         plen = prefix_len(mask)
         cidr = f"{addr}/{plen}"
         self.ifs[spec["huawei"]]["ipv4"] = cidr
+        if self.cpbridge:
+            self.backend.frr_set(f"interface {spec['linux']}", f"ip address {cidr}", "exit")
+            self.note(f"set {spec['huawei']} ipv4 {cidr}")
+            return
         self.backend.ip("addr", "replace", cidr, "dev", spec["linux"])
         self.backend.vpp_ok(f"set interface state {spec['vpp']} up")
         self.backend.vpp_ok(f"set interface ip address {spec['vpp']} {cidr}")
@@ -327,6 +367,11 @@ class Node:
         self.require("ipv6")
         cidr = f"{addr}/{plen}"
         self.ifs[spec["huawei"]]["ipv6"] = cidr
+        if self.cpbridge:
+            self.backend.vpp_ok(f"enable ip6 interface {spec['vpp']}")
+            self.backend.frr_set(f"interface {spec['linux']}", f"ipv6 address {cidr}", "exit")
+            self.note(f"set {spec['huawei']} ipv6 {cidr}")
+            return
         self.backend.ip("-6", "addr", "replace", cidr, "dev", spec["linux"])
         self.backend.vpp_ok(f"set interface state {spec['vpp']} up")
         self.backend.vpp_ok(f"set interface ip address {spec['vpp']} {cidr}")
@@ -377,13 +422,33 @@ class Node:
         item = {"family": family, "cidr": cidr, "nh": nh, "preference": preference, "dev": dev}
         self.routes = [r for r in self.routes if not (r["cidr"] == cidr and r["nh"] == nh)]
         self.routes.append(item)
-        if family == "ipv6":
+        if self.cpbridge:
+            # 只进 FRR：zebra 选路后经 VPP API 下发，动态路由同一条路径
+            kw = "ipv6 route" if family == "ipv6" else "ip route"
+            self.backend.frr_set(f"{kw} {cidr} {nh} {preference}")
+        elif family == "ipv6":
             self.backend.frr_set(f"ipv6 route {cidr} {nh} {dev} {preference}")
             self.backend.vpp_ok(f"ip route add {cidr} via {nh} {self._vpp_if(dev)}")
         else:
             self.backend.frr_set(f"ip route {cidr} {nh} {dev} {preference}")
             self.backend.vpp_ok(f"ip route add {cidr} via {nh} {self._vpp_if(dev)}")
         self.note(f"route {cidr} via {nh}")
+
+    def add_route_if(self, family: str, dest: str, mask: str, spec: dict, gw: str, preference: int = 60) -> None:
+        """ip route-static 网段 掩码 出接口 [下一跳]"""
+        self.require("ipv6_static" if family == "ipv6" else "static")
+        cidr = dest if "/" in dest else f"{dest}/{prefix_len(mask)}"
+        item = {"family": family, "cidr": cidr, "nh": gw or spec["huawei"], "preference": preference,
+                "dev": spec["linux"]}
+        self.routes = [r for r in self.routes if not (r["cidr"] == cidr and r["nh"] == item["nh"])]
+        self.routes.append(item)
+        kw = "ipv6 route" if family == "ipv6" else "ip route"
+        target = f"{gw} {spec['linux']}" if gw else spec["linux"]
+        self.backend.frr_set(f"{kw} {cidr} {target} {preference}")
+        if not self.cpbridge:
+            via = f"via {gw} {spec['vpp']}" if gw else f"via {spec['vpp']}"
+            self.backend.vpp_ok(f"ip route add {cidr} {via}")
+        self.note(f"route {cidr} via {item['nh']}")
 
     def undo_route(self, family: str, cidr: str, nh: str) -> None:
         self.routes = [r for r in self.routes if not (r["cidr"] == cidr and r["nh"] == nh)]
@@ -455,6 +520,103 @@ class Node:
             "exit",
         )
 
+    def bgp_network(self, cidr: str) -> None:
+        self.require("bgp")
+        if self.bgp is None:
+            raise ValueError("先配置 bgp <as>")
+        af = "ipv6" if ":" in cidr else "ipv4"
+        nets = self.bgp.setdefault("networks", [])
+        if cidr not in nets:
+            nets.append(cidr)
+        self.backend.frr_set(
+            f"router bgp {self.bgp['asn']}",
+            f"address-family {af} unicast",
+            f"network {cidr}",
+            "exit-address-family",
+            "exit",
+        )
+
+    def bgp_import(self, proto: str, pid: str = "", af: str = "ipv4", undo: bool = False) -> None:
+        """import-route direct|static|ospf <id>|isis <id>|rip <id>"""
+        self.require("bgp")
+        if self.bgp is None:
+            raise ValueError("先配置 bgp <as>")
+        frr = {"direct": "connected", "static": "static", "ospf": "ospf",
+               "isis": "isis", "rip": "rip"}.get(proto)
+        if not frr:
+            raise ValueError(f"不支持引入 {proto}")
+        imports = self.bgp.setdefault("imports", [])
+        key = f"{af}:{proto}"
+        if undo:
+            if key in imports:
+                imports.remove(key)
+        elif key not in imports:
+            imports.append(key)
+        self.backend.frr_set(
+            f"router bgp {self.bgp['asn']}",
+            f"address-family {af} unicast",
+            ("no " if undo else "") + f"redistribute {frr}",
+            "exit-address-family",
+            "exit",
+        )
+
+    def undo_bgp_peer(self, ip: str) -> None:
+        if self.bgp is None:
+            return
+        self.bgp["peers"] = [p for p in self.bgp["peers"] if p["ip"] != ip]
+        self.backend.frr_set(f"router bgp {self.bgp['asn']}", f"no neighbor {ip}", "exit")
+
+    def bgp_peer_attr(self, ip: str, line: str) -> None:
+        """peer 的附属属性，直接映射到 FRR neighbor 子命令"""
+        if self.bgp is None:
+            raise ValueError("先配置 bgp <as>")
+        for p in self.bgp["peers"]:
+            if p["ip"] == ip:
+                p.setdefault("attrs", [])
+                if line not in p["attrs"]:
+                    p["attrs"].append(line)
+        self.backend.frr_set(f"router bgp {self.bgp['asn']}", f"neighbor {ip} {line}", "exit")
+
+    def ospf_import(self, proto: str, undo: bool = False) -> None:
+        self.require("ospf")
+        if self.ospf is None:
+            raise ValueError("先配置 ospf")
+        frr = {"direct": "connected", "static": "static", "bgp": "bgp",
+               "isis": "isis", "rip": "rip"}.get(proto)
+        if not frr:
+            raise ValueError(f"不支持引入 {proto}")
+        self.backend.frr_set("router ospf", ("no " if undo else "") + f"redistribute {frr}", "exit")
+
+    def ospf_if(self, spec: dict, line: str) -> None:
+        """接口下 ospf cost / network-type / timer 等，映射到 FRR ip ospf ..."""
+        self.require("ospf")
+        self.backend.frr_set(f"interface {spec['linux']}", f"ip ospf {line}", "exit")
+
+    def isis_if(self, spec: dict, line: str) -> None:
+        self.require("isis")
+        self.backend.frr_set(f"interface {spec['linux']}", f"isis {line}", "exit")
+
+    def isis_import(self, proto: str, undo: bool = False) -> None:
+        self.require("isis")
+        if self.isis is None:
+            raise ValueError("先配置 isis")
+        frr = {"direct": "connected", "static": "static", "bgp": "bgp",
+               "ospf": "ospf", "rip": "rip"}.get(proto)
+        if not frr:
+            raise ValueError(f"不支持引入 {proto}")
+        level = "level-2" if "2" in str(self.isis.get("level", "2")) else "level-1"
+        self.backend.frr_set(f"router isis {self.isis['id']}",
+                             ("no " if undo else "") + f"redistribute ipv4 {frr} {level}", "exit")
+
+    def undo_ipv4(self, spec: dict) -> None:
+        cidr = self.ifs[spec["huawei"]].get("ipv4")
+        if not cidr:
+            return
+        self.ifs[spec["huawei"]]["ipv4"] = ""
+        self.backend.frr_set(f"interface {spec['linux']}", f"no ip address {cidr}", "exit")
+        if not self.cpbridge:
+            self.backend.ip("addr", "del", cidr, "dev", spec["linux"])
+
     def set_isis(self, pid: str, net: str, level: str) -> None:
         self.require("isis")
         is_type = "level-2-only" if "2" in level else "level-1"
@@ -522,6 +684,9 @@ class Node:
             "exit",
             "exit",
         )
+        if self.cpbridge:
+            # bfdd 报文经 VPP punt 收发，会话状态在 FRR
+            return
         # VPP BFD 间隔单位是微秒。
         self.backend.vpp(
             f"bfd udp session add interface {spec['vpp']} local-addr {self._local_on(spec)} "
@@ -853,6 +1018,12 @@ class Node:
             lines.append(f" router-id {self.bgp['router_id']}")
             for peer in self.bgp["peers"]:
                 lines.append(f" peer {peer['ip']} as-number {peer['asn']}")
+            if self.bgp.get("networks") or self.bgp.get("imports"):
+                lines.append(" ipv4-family unicast")
+                for cidr in self.bgp.get("networks") or []:
+                    lines.append(f"  network {cidr}")
+                for imp in self.bgp.get("imports") or []:
+                    lines.append(f"  import-route {imp.split(':', 1)[1]}")
         if self.isis:
             lines.append(f"isis {self.isis['id']}")
             lines.append(f" network-entity {self.isis['net']}")

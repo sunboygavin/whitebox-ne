@@ -434,3 +434,99 @@ class CliDryTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class CpbridgeNodeTest(unittest.TestCase):
+    """FRR+VPP 合一模式：地址、路由、接口状态只配 FRR，由 zebra 经 VPP API 下发。"""
+
+    def _shell(self):
+        tmp = tempfile.mkdtemp()
+        backend = DryBackend(datapath="cpbridge")
+        node = Node(load_profile("routing"), backend, tmp)
+        return Shell(node), backend
+
+    def test_address_and_route_go_only_to_frr(self):
+        sh, be = self._shell()
+        for ln in ["system-view", "interface GE0/0/0", "ip address 10.0.0.1 255.255.255.0",
+                   "shutdown", "undo shutdown", "quit",
+                   "ip route-static 10.9.0.0 255.255.255.0 10.0.0.2"]:
+            self.assertFalse(sh.execute(ln).startswith("Error"), ln)
+        kinds = {c[0] for c in be.calls}
+        self.assertNotIn("ip", kinds, "合一模式不应再配内核接口")
+        vpp_lines = [c[1] for c in be.calls if c[0] == "vpp"]
+        self.assertFalse(any("ip route add" in v or "ip address" in v for v in vpp_lines))
+        frr = [" ".join(c[1]) for c in be.calls if c[0] == "frr"]
+        self.assertTrue(any("ip address 10.0.0.1/24" in f for f in frr))
+        self.assertTrue(any("shutdown" in f and "no shutdown" not in f for f in frr))
+        self.assertTrue(any("ip route 10.9.0.0/24 10.0.0.2" in f for f in frr))
+
+    def test_loopback_created_in_vpp_with_tag(self):
+        sh, be = self._shell()
+        sh.execute("system-view")
+        sh.execute("interface LoopBack0")
+        vpp_lines = [c[1] for c in be.calls if c[0] == "vpp"]
+        self.assertIn("create loopback interface", vpp_lines)
+        self.assertTrue(any(v.startswith("set interface tag loop0 loopb0") for v in vpp_lines))
+
+    def test_subinterface_created_in_vpp(self):
+        sh, be = self._shell()
+        sh.execute("system-view")
+        sh.execute("interface GE0/0/0.100")
+        vpp_lines = [c[1] for c in be.calls if c[0] == "vpp"]
+        self.assertIn("create sub-interfaces host-ge000 100", vpp_lines)
+
+    def test_bgp_address_family_commands(self):
+        sh, be = self._shell()
+        for ln in ["system-view", "bgp 65001", "router-id 1.1.1.1", "peer 10.0.0.2 as-number 65002",
+                   "ipv4-family unicast", "network 192.168.1.0 255.255.255.0", "import-route direct",
+                   "quit", "bgp 65001"]:
+            self.assertEqual(sh.execute(ln), "", ln)
+        frr = [" ".join(c[1]) for c in be.calls if c[0] == "frr"]
+        self.assertTrue(any("network 192.168.1.0/24" in f for f in frr))
+        self.assertTrue(any("redistribute connected" in f for f in frr))
+        self.assertEqual(sh.node.bgp["router_id"], "1.1.1.1", "再次进入 bgp 视图不应改 router-id")
+
+
+class VrpCliHelpTest(unittest.TestCase):
+    def setUp(self):
+        self.sh = Shell(Node(load_profile("routing"), DryBackend(), tempfile.mkdtemp()))
+
+    def test_question_mark_lists_keywords(self):
+        out = self.sh.execute("display ?")
+        for kw in ("version", "ip", "ospf", "bgp", "interface", "current-configuration"):
+            self.assertIn(kw, out)
+
+    def test_partial_word_question_mark(self):
+        out = self.sh.execute("dis?")
+        self.assertIn("display", out)
+        self.assertNotIn("system-view", out)
+
+    def test_cr_and_params(self):
+        out = self.sh.execute("display ip routing-table ?")
+        self.assertIn("<cr>", out)
+        self.assertIn("protocol", out)
+        self.assertIn("<A.B.C.D>", out)
+
+    def test_abbreviation_and_unknown(self):
+        self.assertEqual(self.sh.execute("sys"), "")
+        self.assertEqual(self.sh.view, "system")
+        self.assertEqual(self.sh.execute("int GE0/0/0"), "")
+        self.assertEqual(self.sh.execute("ip add 10.1.1.1 24"), "")
+        self.assertIn("Unrecognized command", self.sh.execute("foo bar"))
+
+    def test_parent_view_command_from_interface(self):
+        self.sh.execute("system-view")
+        self.sh.execute("interface GE0/0/0")
+        # VRP：接口视图里直接敲系统视图命令，自动退到系统视图执行
+        self.assertEqual(self.sh.execute("interface GE0/0/1"), "")
+        self.assertEqual(self.sh.ctx["if"], "GE0/0/1")
+
+    def test_tab_completion(self):
+        self.assertEqual(self.sh.complete("dis ip rou"), ["display ip routing-table "])
+
+    def test_all_bootstrap_lines_are_in_command_tree(self):
+        for prof in ("routing", "security"):
+            sh = Shell(Node(load_profile(prof), DryBackend(), tempfile.mkdtemp()))
+            for ln in lines(prof):
+                out = sh.execute(ln)
+                self.assertNotIn("Unrecognized command", out or "", f"{prof}: {ln}")

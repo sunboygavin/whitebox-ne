@@ -1,4 +1,5 @@
 #!/bin/bash
+# 跨机 L3VPN over SRv6 依赖内核 SRv6/VRF，默认按 legacy 数据面运行（见 docs/开发说明-FRR与VPP合一.md 当前边界）
 # 在一台 Docker 主机（含约 1.6G 的阿里云跳板）上起两个路由版实例，做三层 EVPN/L3VPN over SRv6。
 # 每实例 VPP 堆 64M。管理口 A=8787，B=18081，不使用 8081。
 set -euo pipefail
@@ -18,7 +19,7 @@ up_one() {
   docker run -d --name "$name" \
     --cap-add NET_ADMIN --cap-add NET_RAW --cap-add SYS_ADMIN --cap-add IPC_LOCK \
     --device /dev/net/tun \
-    -e NE_PROFILE=routing -e NE_NAME="$name" -e NE_IN_CONTAINER=1 \
+    -e NE_PROFILE=routing -e NE_NAME="$name" -e NE_IN_CONTAINER=1 -e NE_DATAPATH="${NE_DATAPATH:-legacy}" \
     -e NE_VPP_HEAP=64M -e NE_VPP_PLUGINS=core -e NE_FRR_MINIMAL=1 -e NE_PORT_COUNT=2 \
     -p "${web}:8080/tcp" -p "${bgp}:179/tcp" \
     whitebox-cpe:latest

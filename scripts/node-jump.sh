@@ -1,4 +1,5 @@
 #!/bin/bash
+# 跨机 L3VPN over SRv6 依赖内核 SRv6/VRF，默认按 legacy 数据面运行（见 docs/开发说明-FRR与VPP合一.md 当前边界）
 # 阿里云跳板：物理内存约 1.6G，只启动一个路由版实例。
 # 真机通过的组合：VPP 堆 64M、core 插件（af_packet + policer）、FRR 只起 zebra/staticd/bgpd、
 # --network host，这样 FRR 能绑到宿主机 wg0。管理 HTTPS 落在宿主机 8080。不要占用 8081。
@@ -33,7 +34,7 @@ docker run -d --name "$NAME" --network host --restart unless-stopped \
   --cap-add NET_ADMIN --cap-add NET_RAW --cap-add SYS_ADMIN --cap-add IPC_LOCK \
   --device /dev/net/tun \
   -v /var/lib/whitebox:/var/lib/whitebox \
-  -e NE_PROFILE=routing -e NE_NAME="$NAME" -e NE_IN_CONTAINER=1 \
+  -e NE_PROFILE=routing -e NE_NAME="$NAME" -e NE_IN_CONTAINER=1 -e NE_DATAPATH="${NE_DATAPATH:-legacy}" \
   -e NE_VPP_HEAP="${NE_VPP_HEAP:-64M}" \
   -e NE_VPP_PLUGINS=core \
   -e NE_FRR_MINIMAL=1 \

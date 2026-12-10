@@ -14,6 +14,15 @@ if [[ "$(id -u)" -ne 0 ]]; then
   exec sudo -E NE_PROFILE="$PROFILE" NE_NAME="$NAME" PYTHONPATH="$PYTHONPATH" "$0" "$PROFILE" "$NAME"
 fi
 ip netns add "$NAME" 2>/dev/null || true
+# 给宿主机自己的网络命名空间起个名字，网元把 GE 口的宿主机侧 veth 放回这里
+HOST_NS=""
+if ip netns attach whitebox-host $$ 2>/dev/null || ip netns list | grep -qw whitebox-host; then
+  HOST_NS=whitebox-host
+fi
+# 合一模式下 FRR 放在独立的控制面 netns，里面没有数据口；必须在宿主机命名空间里创建才对外可见
+if [[ "${NE_DATAPATH:-cpbridge}" != "legacy" ]]; then
+  ip netns add "${NAME}-cp" 2>/dev/null || true
+fi
 mkdir -p /var/lib/whitebox /var/log/whitebox /run/vpp /var/run/frr
 # 安全版 full 插件在 256M 堆上建 L2FIB 会 OOM。默认 512M。路由版冒烟仍用 256M full。
 if [[ "$PROFILE" == "security" ]]; then
@@ -25,5 +34,7 @@ exec ip netns exec "$NAME" env \
   NE_INSIDE=1 NE_PROFILE="$PROFILE" NE_NAME="$NAME" PYTHONPATH="$PYTHONPATH" \
   NE_VPP_HEAP="${NE_VPP_HEAP:-$DEFAULT_HEAP}" NE_VPP_PLUGINS="${NE_VPP_PLUGINS:-full}" \
   NE_FRR_MINIMAL="${NE_FRR_MINIMAL:-}" NE_PORT_COUNT="${NE_PORT_COUNT:-}" \
-  NE_FACTORY_RESET="${NE_FACTORY_RESET:-}" \
+  NE_FACTORY_RESET="${NE_FACTORY_RESET:-}" NE_DATAPATH="${NE_DATAPATH:-}" \
+  NE_BOOTSTRAP="${NE_BOOTSTRAP:-}" NE_PORT_PEER_TAG="${NE_PORT_PEER_TAG:-}" \
+  NE_PORT_ATTACH="${NE_PORT_ATTACH:-}" NE_HOST_NETNS="${HOST_NS}" \
   python3 -m ge_ne.startup start --profile "$PROFILE" --name "$NAME" --foreground

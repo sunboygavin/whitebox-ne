@@ -16,11 +16,27 @@ def _sudo(argv: list[str]) -> list[str]:
     return ["sudo", *argv]
 
 
+# 数据面模式：
+#   cpbridge（默认）：FRR 与 VPP 合一。接口由 VPP 上报给 zebra，表项由 zebra 经 VPP API
+#                    下发，协议报文经 VPP punt + unix socket 收发，不经过内核。
+#   legacy          ：旧路径，FRR 走内核，管理面再往 VPP 补一遍。只给尚未迁移的
+#                    EVPN/SRv6 VPN 实验脚本用。
+DATAPATH_CPBRIDGE = "cpbridge"
+DATAPATH_LEGACY = "legacy"
+
+
+def default_datapath() -> str:
+    value = (os.environ.get("NE_DATAPATH") or DATAPATH_CPBRIDGE).strip().lower()
+    return DATAPATH_LEGACY if value == DATAPATH_LEGACY else DATAPATH_CPBRIDGE
+
+
 class LiveBackend:
-    def __init__(self, netns: str | None, frr_instance: str, vpp_sock: str):
+    def __init__(self, netns: str | None, frr_instance: str, vpp_sock: str,
+                 datapath: str | None = None):
         self.netns = netns
         self.frr_instance = frr_instance
         self.vpp_sock = vpp_sock
+        self.datapath = datapath or default_datapath()
 
     def run(self, argv: list[str], check: bool = False) -> subprocess.CompletedProcess:
         proc = subprocess.run(
@@ -83,7 +99,8 @@ class LiveBackend:
 class DryBackend:
     """单测用：记录将要下发的命令，不接触守护进程。"""
 
-    def __init__(self):
+    def __init__(self, datapath: str = DATAPATH_LEGACY):
+        self.datapath = datapath
         self.netns = None
         self.frr_instance = "dry"
         self.vpp_sock = "/dry.sock"
@@ -116,7 +133,8 @@ class DryBackend:
         if line.startswith("create gre"):
             return "gre0"
         if line.startswith("create loopback"):
-            return "loop0"
+            self._loops = getattr(self, "_loops", -1) + 1
+            return f"loop{self._loops}"
         return ""
 
     def vpp_ok(self, line: str) -> str:

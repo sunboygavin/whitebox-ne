@@ -9,6 +9,13 @@ def lines(profile: str) -> list[str]:
     # NE_FRR_MINIMAL=1 只起 zebra/staticd/bgpd。ospf/isis/bfd/rip 没有守护进程，
     # 下发会让启动配置失败。静态路由、BGP、VRF、SRv6 仍在。
     minimal = os.environ.get("NE_FRR_MINIMAL") == "1"
+    if os.environ.get("NE_BOOTSTRAP") == "empty":
+        # 只设设备名，其余由使用者下发（联调脚本、批量开局用）
+        return [
+            "system-view",
+            f"sysname {'CPE-SEC' if profile == 'security' else 'CPE-RT'}",
+            "return",
+        ]
     cmds = [
         "system-view",
         f"sysname {'CPE-SEC' if profile == 'security' else 'CPE-RT'}",

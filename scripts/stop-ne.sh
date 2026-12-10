@@ -13,4 +13,5 @@ if [[ -f "/var/lib/whitebox/${NAME}/supervisor.pid" ]]; then
 fi
 python3 -m ge_ne.startup stop --name "$NAME" || true
 ip netns del "$NAME" 2>/dev/null || true
+ip netns del "${NAME}-cp" 2>/dev/null || true
 echo "stopped ${NAME}"

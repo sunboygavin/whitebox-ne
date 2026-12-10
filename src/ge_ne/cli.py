@@ -9,6 +9,7 @@ import shlex
 import sys
 from pathlib import Path
 
+from . import cmdtree
 from .backend import CommandError, LiveBackend
 from .node import Node, prefix_len
 from .profile import FeatureDisabled, load_profile
@@ -39,6 +40,8 @@ class Shell:
             return f"[{name}-ospf-{self.ctx.get('ospf', '1')}-area-{self.ctx.get('area')}]"
         if v == "bgp":
             return f"[{name}-bgp]"
+        if v == "bgp-af":
+            return f"[{name}-bgp-af-{self.ctx.get('bgp_af', 'ipv4')}]"
         if v == "isis":
             return f"[{name}-isis-{self.ctx.get('isis')}]"
         if v == "acl":
@@ -86,9 +89,37 @@ class Shell:
         self.node.applied_cli.append(line)
         self.node.save()
 
+    # ----- VRP 在线帮助 / 补全 / 缩写 -----
+    def help(self, line: str) -> str:
+        """line 以 ? 结尾：dis? 列关键字，display ? 列下一级"""
+        return cmdtree.format_help(cmdtree.help_lines(self.view, line))
+
+    def complete(self, line: str) -> list[str]:
+        return cmdtree.complete(self.view, line)
+
+    def _resolve(self, line: str) -> tuple[str, str]:
+        """在当前视图展开缩写；当前视图不认识时按 VRP 习惯到上级视图找，找到就退回那一级执行。"""
+        text, err = cmdtree.expand(self.view, line)
+        if not err:
+            return text, ""
+        if self.view in ("user",):
+            return line, err
+        for depth in range(len(self.stack) - 2, 0, -1):
+            parent = self.stack[depth]
+            ptext, perr = cmdtree.expand(parent, line)
+            if not perr:
+                self.stack = self.stack[: depth + 1]
+                return ptext, ""
+        return line, err
+
     def _execute(self, line: str) -> str:
-        if line in ("?", "help"):
+        if line in ("help",):
             return self._help()
+        if line.endswith("?"):
+            return self.help(line)
+        line, err = self._resolve(line)
+        if err:
+            return err
         if line == "save":
             self.node.write_startup()
             return "Info: 当前配置已写入启动配置，重启后按此恢复"
@@ -109,6 +140,8 @@ class Shell:
             return ""
         if line.startswith("display "):
             return self._display(line[len("display ") :].strip())
+        if line.startswith("ping ") and self.view == "user":
+            return self._ping(shlex.split(line)[1:])
         if line.startswith("diagnose"):
             return self._diagnose(line)
         if self.view == "user":
@@ -136,7 +169,16 @@ class Shell:
             pref = 60
             if "preference" in parts:
                 pref = int(parts[parts.index("preference") + 1])
-            self.node.add_route("ipv4", parts[2], parts[3], parts[4], pref)
+            nh = parts[4]
+            if not nh[0].isdigit():
+                # ip route-static 网段 掩码 出接口 [下一跳]
+                spec = self.node.ensure_if(nh)
+                rest = [x for x in parts[5:] if x != "preference" and not x.isdigit() or "." in x]
+                gw = rest[0] if rest else ""
+                self.node.add_route_if("ipv4", parts[2], parts[3], spec, gw, pref)
+                self.node.save()
+                return ""
+            self.node.add_route("ipv4", parts[2], parts[3], nh, pref)
             self.node.save()
             return ""
         if parts[:2] == ["ipv6", "route-static"] and len(parts) >= 5:
@@ -146,6 +188,71 @@ class Shell:
         if parts[:3] == ["undo", "ip", "route-static"] and len(parts) >= 6:
             cidr = parts[3] if "/" in parts[3] else f"{parts[3]}/{prefix_len(parts[4])}"
             self.node.undo_route("ipv4", cidr, parts[5])
+            self.node.save()
+            return ""
+        if parts[0] == "ospf" and len(parts) == 2 and self.view == "system":
+            if self.node.ospf is None:
+                self.node.set_ospf(parts[1], "0.0.0.0")
+            self.ctx["ospf"] = parts[1]
+            self.stack.append("ospf")
+            return ""
+        if parts[0] == "undo" and len(parts) >= 3 and parts[1] in ("ospf", "bgp", "isis"):
+            return self._undo_proto(parts[1], parts[2])
+        if parts[:3] == ["undo", "ipv6", "route-static"] and len(parts) >= 6:
+            self.node.undo_route("ipv6", f"{parts[3]}/{parts[4]}", parts[5])
+            self.node.save()
+            return ""
+        if self.view == "ospf" and parts[0] == "router-id":
+            self.node.set_ospf(self.ctx.get("ospf", "1"), parts[1])
+            self.node.save()
+            return ""
+        if self.view == "ospf" and parts[0] == "import-route":
+            self.node.ospf_import(parts[1])
+            self.node.save()
+            return ""
+        if self.view == "ospf" and parts[:2] == ["undo", "import-route"]:
+            self.node.ospf_import(parts[2], undo=True)
+            self.node.save()
+            return ""
+        if self.view == "ospf" and parts[0] == "silent-interface":
+            spec = self.node.ensure_if(parts[1])
+            self.node.backend.frr_set("router ospf", f"passive-interface {spec['linux']}", "exit")
+            self.node.save()
+            return ""
+        if self.view == "ospf-area" and parts[:2] == ["undo", "network"]:
+            from .node import wildcard_to_cidr
+            cidr = wildcard_to_cidr(parts[2], parts[3])
+            area = self.ctx.get("area", "0.0.0.0")
+            if self.node.ospf:
+                self.node.ospf["networks"] = [n for n in self.node.ospf["networks"] if n["cidr"] != cidr]
+            self.node.backend.frr_set("router ospf", f"no network {cidr} area {area}", "exit")
+            self.node.save()
+            return ""
+        if self.view == "bgp" and parts[:2] in (["ipv4-family", "unicast"], ["ipv6-family", "unicast"]):
+            self.ctx["bgp_af"] = "ipv6" if parts[0] == "ipv6-family" else "ipv4"
+            self.stack.append("bgp-af")
+            return ""
+        if self.view == "bgp" and parts[:2] == ["ipv4-family", "vpn-instance"]:
+            self.ctx["bgp_af"] = "vpn-" + parts[2]
+            self.stack.append("bgp-af")
+            return ""
+        if self.view == "bgp" and parts[:2] == ["undo", "peer"]:
+            self.node.undo_bgp_peer(parts[2])
+            self.node.save()
+            return ""
+        if self.view == "bgp" and parts[0] == "peer" and len(parts) >= 3 and parts[2] != "as-number":
+            return self._bgp_peer_attr(parts)
+        if self.view == "bgp-af":
+            return self._bgp_af(parts)
+        if self.view == "isis" and parts[:2] == ["cost-style", "wide"]:
+            self.node.backend.frr_set(f"router isis {self.ctx['isis']}", "metric-style wide", "exit")
+            return ""
+        if self.view == "isis" and parts[0] == "import-route":
+            self.node.isis_import(parts[1])
+            self.node.save()
+            return ""
+        if self.view == "isis" and parts[:2] == ["undo", "import-route"]:
+            self.node.isis_import(parts[2], undo=True)
             self.node.save()
             return ""
         if parts[0] == "ospf" and len(parts) >= 4 and parts[2] == "router-id":
@@ -166,6 +273,11 @@ class Shell:
             self.node.save()
             return ""
         if parts[0] == "bgp" and len(parts) >= 2 and parts[1].isdigit():
+            if self.node.bgp and self.node.bgp.get("asn") == parts[1]:
+                # 再次进入 BGP 视图不改已有 router-id
+                self.ctx["bgp"] = parts[1]
+                self.stack.append("bgp")
+                return ""
             rid = "10.0.0.1"
             self.node.set_bgp(parts[1], rid)
             self.ctx["bgp"] = parts[1]
@@ -583,6 +695,29 @@ class Shell:
             else:
                 addr, plen = token, parts[3]
             self.node.set_ipv6(spec, addr, int(plen))
+        elif parts[:3] == ["undo", "ip", "address"]:
+            self.node.undo_ipv4(spec)
+        elif parts == ["undo", "description"]:
+            self.node.set_description(spec, "")
+        elif parts == ["ipv6", "enable"]:
+            self.node.require("ipv6")
+            self.node.backend.vpp_ok(f"enable ip6 interface {spec['vpp']}")
+        elif parts[0] == "ospf" and len(parts) >= 3:
+            sub = parts[1:]
+            if sub[0] == "network-type":
+                self.node.ospf_if(spec, "network " + ("point-to-point" if sub[1] == "p2p" else "broadcast"))
+            elif sub[:2] == ["timer", "hello"]:
+                self.node.ospf_if(spec, f"hello-interval {sub[2]}")
+            elif sub[:2] == ["timer", "dead"]:
+                self.node.ospf_if(spec, f"dead-interval {sub[2]}")
+            elif sub[0] == "cost":
+                self.node.ospf_if(spec, f"cost {sub[1]}")
+            else:
+                return f"Error: 接口视图无法识别: {' '.join(parts)}"
+        elif parts[:2] == ["isis", "cost"]:
+            self.node.isis_if(spec, f"metric {parts[2]}")
+        elif parts[:3] == ["isis", "circuit-type", "p2p"]:
+            self.node.isis_if(spec, "network point-to-point")
         elif parts == ["shutdown"]:
             self.node.set_admin(spec, False)
         elif parts == ["undo", "shutdown"]:
@@ -615,6 +750,99 @@ class Shell:
             return f"Error: 接口视图无法识别: {' '.join(parts)}"
         self.node.save()
         return ""
+
+    def _undo_proto(self, proto: str, ident: str) -> str:
+        n = self.node
+        if proto == "ospf":
+            n.ospf = None
+            n.backend.frr_set("no router ospf")
+        elif proto == "bgp":
+            n.bgp = None
+            n.backend.frr_set(f"no router bgp {ident}")
+        elif proto == "isis":
+            n.isis = None
+            n.backend.frr_set(f"no router isis {ident}")
+        n.save()
+        return ""
+
+    def _bgp_peer_attr(self, parts: list[str]) -> str:
+        ip, what = parts[1], parts[2]
+        n = self.node
+        if what == "description":
+            n.bgp_peer_attr(ip, "description " + " ".join(parts[3:]).strip('"'))
+        elif what == "connect-interface":
+            spec = n.ensure_if(parts[3])
+            n.bgp_peer_attr(ip, f"update-source {spec['linux']}")
+        elif what == "ebgp-max-hop":
+            n.bgp_peer_attr(ip, "ebgp-multihop" + (f" {parts[3]}" if len(parts) > 3 else ""))
+        elif what == "timer" and "keepalive" in parts and "hold" in parts:
+            ka = parts[parts.index("keepalive") + 1]
+            hold = parts[parts.index("hold") + 1]
+            n.bgp_peer_attr(ip, f"timers {ka} {hold}")
+        elif what == "password" and len(parts) >= 5:
+            n.bgp_peer_attr(ip, f"password {parts[4]}")
+        else:
+            return f"Error: 无法识别的 peer 属性: {' '.join(parts)}"
+        n.save()
+        return ""
+
+    def _bgp_af(self, parts: list[str]) -> str:
+        n = self.node
+        af = self.ctx.get("bgp_af", "ipv4")
+        undo = parts[0] == "undo"
+        body = parts[1:] if undo else parts
+        if body[0] == "network":
+            net = body[1]
+            if ":" in net:
+                cidr = f"{net}/{body[2]}" if len(body) > 2 else net
+            elif len(body) > 2:
+                cidr = f"{net}/{prefix_len(body[2])}"
+            else:
+                cidr = f"{net}/32" if net.count(".") == 3 else net
+            if undo:
+                if n.bgp:
+                    n.bgp["networks"] = [c for c in n.bgp.get("networks", []) if c != cidr]
+                famname = "ipv6" if ":" in cidr else "ipv4"
+                n.backend.frr_set(f"router bgp {n.bgp['asn']}", f"address-family {famname} unicast",
+                                  f"no network {cidr}", "exit-address-family", "exit")
+            else:
+                n.bgp_network(cidr)
+        elif body[0] == "import-route":
+            n.bgp_import(body[1], body[2] if len(body) > 2 else "", "ipv6" if af == "ipv6" else "ipv4", undo)
+        elif body[0] == "peer" and body[-1] == "enable":
+            famname = "ipv6" if af == "ipv6" else "ipv4"
+            n.backend.frr_set(f"router bgp {n.bgp['asn']}", f"address-family {famname} unicast",
+                              ("no " if undo else "") + f"neighbor {body[1]} activate",
+                              "exit-address-family", "exit")
+        else:
+            return f"Error: 地址族视图无法识别: {' '.join(parts)}"
+        n.save()
+        return ""
+
+    def _ping(self, args: list[str]) -> str:
+        src = ""
+        count = 5
+        target = ""
+        i = 0
+        while i < len(args):
+            if args[i] == "-a":
+                src = args[i + 1]
+                i += 2
+            elif args[i] == "-c":
+                count = int(args[i + 1])
+                i += 2
+            else:
+                target = args[i]
+                i += 1
+        if not target:
+            return "Error: Incomplete command found at '^' position."
+        line = f"ping {target} repeat {count}"
+        if src:
+            line += f" source {src}" if not src[0].isdigit() else ""
+        out = self.node.backend.vpp(line)
+        if "unknown input" in out.lower():
+            return "Error: 数据面未加载 ping 插件"
+        return out
 
     def _acl_rule(self, parts: list[str]) -> str:
         # rule 5 permit tcp source 10.1.1.0 0.0.0.255 destination 10.9.0.0 0.0.0.255 destination-port eq 80
@@ -664,6 +892,9 @@ class Shell:
     def _display(self, what: str) -> str:
         n = self.node
         b = n.backend
+        out = self._display_routing(what)
+        if out is not None:
+            return out
         if what in ("version", "version"):
             frr = b.vtysh("show version") if not isinstance(b, type(n.backend)) else ""
             # always try; dry returns empty
@@ -718,7 +949,7 @@ class Shell:
         if what.startswith("isis"):
             return b.vtysh("show isis neighbor") + "\n" + b.vtysh("show isis summary")
         if what.startswith("bfd"):
-            return b.vtysh("show bfd peers") + "\n" + b.vpp("show bfd sessions")
+            return b.vtysh("show bfd peers") + ("" if n.cpbridge else "\n" + b.vpp("show bfd sessions"))
         if what.startswith("acl"):
             lines = []
             for acl, rules in n.engine.acls.items():
@@ -823,6 +1054,70 @@ class Shell:
             return "User-intf  Delay  Type  User\n+ 0        00:00  CLI   console"
         return f"Error: 不支持的 display {what}"
 
+    def _display_routing(self, what: str) -> str | None:
+        """路由协议、接口、数据面相关的 display，直接取 FRR / VPP 的真实状态"""
+        n = self.node
+        b = n.backend
+        proto_map = {"ospf": "ospf", "bgp": "bgp", "isis": "isis", "static": "static",
+                     "direct": "connected", "rip": "rip"}
+        w = what.split()
+        if w[:2] == ["ip", "routing-table"] and len(w) >= 4 and w[2] == "protocol":
+            return b.vtysh(f"show ip route {proto_map.get(w[3], w[3])}")
+        if w[:2] == ["ip", "routing-table"] and len(w) == 3 and w[2] == "statistics":
+            return b.vtysh("show ip route summary")
+        if w[:2] == ["ip", "routing-table"] and len(w) == 3:
+            return b.vtysh(f"show ip route {w[2]}")
+        if w[:2] == ["ipv6", "routing-table"] and len(w) >= 4 and w[2] == "protocol":
+            return b.vtysh(f"show ipv6 route {proto_map.get(w[3], w[3])}")
+        if w == ["ipv6", "interface", "brief"]:
+            rows = ["Interface                         IPv6 Address                  Physical"]
+            for st in n.ifs.values():
+                rows.append(f"{st['huawei']:<33} {(st.get('ipv6') or 'unassigned'):<29} "
+                            f"{'up' if st.get('admin_up') else 'down'}")
+            return "\n".join(rows)
+        if w[:1] == ["interface"] and len(w) == 2 and w[1] != "brief":
+            spec = n.ensure_if(w[1])
+            return b.vtysh(f"show interface {spec['linux']}") + "\n---- VPP ----\n" + \
+                b.vpp(f"show interface {spec['vpp']}")
+        if w[:2] == ["ospf", "peer"]:
+            return b.vtysh("show ip ospf neighbor" + ("" if "brief" in w else " detail"))
+        if w[:2] == ["ospf", "lsdb"]:
+            return b.vtysh("show ip ospf database")
+        if w[:2] == ["ospf", "interface"]:
+            return b.vtysh("show ip ospf interface")
+        if w[:2] == ["ospf", "routing"]:
+            return b.vtysh("show ip ospf route")
+        if w[:2] == ["bgp", "peer"]:
+            return b.vtysh("show bgp ipv4 unicast summary")
+        if w[:3] == ["bgp", "ipv6", "peer"]:
+            return b.vtysh("show bgp ipv6 unicast summary")
+        if w[:2] == ["bgp", "routing-table"]:
+            return b.vtysh("show bgp ipv4 unicast")
+        if w[:2] == ["isis", "peer"]:
+            return b.vtysh("show isis neighbor")
+        if w[:2] == ["isis", "lsdb"]:
+            return b.vtysh("show isis database")
+        if w[:2] == ["isis", "route"]:
+            return b.vtysh("show isis route")
+        if w[:2] == ["bfd", "session"]:
+            text = b.vtysh("show bfd peers brief")
+            if not n.cpbridge:
+                text += "\n" + b.vpp("show bfd sessions")
+            return text
+        if w[:1] == ["arp"]:
+            return b.vpp("show ip neighbors")
+        if w == ["ipv6", "neighbors"]:
+            return b.vpp("show ip6 neighbors")
+        if w in (["cpbridge"], ["dataplane"]):
+            if not n.cpbridge:
+                return "Info: 当前为 legacy 数据面模式（FRR 经内核），未启用 cpbridge"
+            return b.vpp("show cpbridge")
+        if w == ["cpu-usage"]:
+            return b.vpp("show runtime") or "CPU: virtualized, see host"
+        if w == ["memory-usage"]:
+            return b.vtysh("show memory") + "\n---- VPP ----\n" + b.vpp("show memory main-heap")
+        return None
+
     def _diagnose(self, line: str) -> str:
         parts = shlex.split(line)
         n = self.node
@@ -885,10 +1180,7 @@ class Shell:
         return "Error: diagnose 用法见文档"
 
     def _help(self) -> str:
-        return (
-            "system-view | interface GE0/0/x | ip route-static | ipv6 route-static | "
-            "ospf | bgp | isis | acl | segment-routing ipv6 | bfd | display ..."
-        )
+        return self.help("?")
 
 
 def attach(name: str) -> Shell:
@@ -898,10 +1190,94 @@ def attach(name: str) -> Shell:
     inside = os.environ.get("NE_INSIDE") == "1" or os.environ.get("NE_IN_CONTAINER") == "1"
     netns = None if inside else runtime.get("netns")
     profile = load_profile(runtime["profile"])
-    backend = LiveBackend(netns, runtime["frr"], runtime["vpp_sock"])
+    backend = LiveBackend(netns, runtime["frr"], runtime["vpp_sock"], runtime.get("datapath", "legacy"))
     node = Node(profile, backend, str(root))
     node.load()
     return Shell(node)
+
+
+class VrpLineEditor:
+    """终端里的 VRP 体验：输入 ? 立即显示帮助（不用回车），Tab 补全，上下键翻历史。"""
+
+    def __init__(self, shell: "Shell"):
+        self.shell = shell
+        self.history: list[str] = []
+
+    def _redraw(self, prompt: str, buf: str) -> None:
+        sys.stdout.write("\r\x1b[K" + prompt + buf)
+        sys.stdout.flush()
+
+    def read(self, prompt: str) -> str:
+        import termios
+        import tty
+
+        fd = sys.stdin.fileno()
+        old = termios.tcgetattr(fd)
+        buf = ""
+        hist_pos = len(self.history)
+        sys.stdout.write(prompt)
+        sys.stdout.flush()
+        try:
+            tty.setraw(fd)
+            while True:
+                ch = os.read(fd, 1).decode("utf-8", "ignore")
+                if ch in ("\r", "\n"):
+                    sys.stdout.write("\r\n")
+                    if buf.strip():
+                        self.history.append(buf)
+                    return buf
+                if ch == "\x03":  # Ctrl-C 清空当前行
+                    sys.stdout.write("^C\r\n")
+                    buf = ""
+                    self._redraw(prompt, buf)
+                    continue
+                if ch == "\x04":  # Ctrl-D
+                    if not buf:
+                        raise EOFError
+                    continue
+                if ch in ("\x7f", "\x08"):
+                    buf = buf[:-1]
+                    self._redraw(prompt, buf)
+                    continue
+                if ch == "\x15":  # Ctrl-U
+                    buf = ""
+                    self._redraw(prompt, buf)
+                    continue
+                if ch == "\x1b":
+                    seq = os.read(fd, 2).decode("utf-8", "ignore")
+                    if seq == "[A" and self.history:
+                        hist_pos = max(0, hist_pos - 1)
+                        buf = self.history[hist_pos]
+                    elif seq == "[B" and self.history:
+                        hist_pos = min(len(self.history), hist_pos + 1)
+                        buf = self.history[hist_pos] if hist_pos < len(self.history) else ""
+                    self._redraw(prompt, buf)
+                    continue
+                if ch == "?":
+                    sys.stdout.write("?\r\n")
+                    text = self.shell.help(buf + "?")
+                    sys.stdout.write(text.replace("\n", "\r\n") + "\r\n\r\n")
+                    self._redraw(prompt, buf)
+                    continue
+                if ch == "\t":
+                    cands = self.shell.complete(buf)
+                    if len(cands) == 1:
+                        buf = cands[0]
+                    elif cands:
+                        common = os.path.commonprefix(cands)
+                        if len(common) > len(buf):
+                            buf = common
+                        else:
+                            words = [c.split()[-1] for c in cands]
+                            sys.stdout.write("\r\n" + "  ".join(words) + "\r\n")
+                    self._redraw(prompt, buf)
+                    continue
+                if ch.isprintable():
+                    buf += ch
+                    sys.stdout.write(ch)
+                    sys.stdout.flush()
+        finally:
+            termios.tcsetattr(fd, termios.TCSADRAIN, old)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -921,10 +1297,11 @@ def main(argv: list[str] | None = None) -> int:
             print(text)
         return 0
     if sys.stdin.isatty():
-        print("WhiteBox CPE. Enter system-view to configure. quit to leave.")
+        print("WhiteBox CPE. Enter system-view to configure. quit to leave. ? 查看帮助，Tab 补全。")
+        editor = VrpLineEditor(shell)
         while True:
             try:
-                line = input(shell.prompt() + " ")
+                line = editor.read(shell.prompt())
             except EOFError:
                 print()
                 return 0

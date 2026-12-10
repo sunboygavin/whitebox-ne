@@ -16,7 +16,7 @@ import time
 from pathlib import Path
 
 from . import __version__
-from .backend import LiveBackend
+from .backend import DATAPATH_CPBRIDGE, LiveBackend, default_datapath
 from .bootstrap import lines as bootstrap_lines
 from .cli import Shell
 from .node import Node
@@ -38,7 +38,28 @@ def _run(argv: list[str], check: bool = False) -> subprocess.CompletedProcess:
     return subprocess.run(argv, capture_output=True, text=True, check=check)
 
 
-def _write_vpp_startup(root: Path, sock: str, prefix: str) -> Path:
+SHIM_LIB = "/usr/lib/frr/libcpb_shim.so"
+VCL_LIB = "/usr/lib/x86_64-linux-gnu/libvcl_ldpreload.so"
+# 合一模式下协议进程的报文走 cpbridge；bgpd 的 TCP 走 VPP host stack（VCL）
+SHIM_DAEMONS = {"ospfd", "ospf6d", "isisd", "bfdd", "ripd", "ripngd"}
+
+
+def cp_netns(name: str) -> str:
+    """控制面 netns：只放 FRR，里面没有任何数据口。"""
+    return f"{name}-cp"[:30]
+
+
+def cp_paths(name: str) -> dict:
+    return {
+        "cpb": f"/run/vpp/{name}-cpb.sock",
+        "api": f"/run/vpp/{name}-api.sock",
+        "runtime": f"/run/vpp/{name}",
+        "app_ns": f"/run/vpp/{name}/app_ns_sockets/default",
+    }
+
+
+def _write_vpp_startup(root: Path, sock: str, prefix: str, name: str = "",
+                       datapath: str = "legacy") -> Path:
     log = root / "vpp.log"
     conf = root / "startup.conf"
     # 约 1.6G 内存：堆 64M/128M 走 core。不能把插件目录指到空路径，
@@ -49,6 +70,7 @@ def _write_vpp_startup(root: Path, sock: str, prefix: str) -> Path:
     if not plugins_mode:
         digits = "".join(ch for ch in heap if ch.isdigit()) or "128"
         plugins_mode = "core" if int(digits) <= 128 else "full"
+    cpb = datapath == DATAPATH_CPBRIDGE
     if plugins_mode == "core":
         plugin_lines = [
             "plugins {",
@@ -56,9 +78,24 @@ def _write_vpp_startup(root: Path, sock: str, prefix: str) -> Path:
             "  plugin dpdk_plugin.so { disable }",
             "  plugin af_packet_plugin.so { enable }",
             "  plugin policer_plugin.so { enable }",
+            "  plugin ping_plugin.so { enable }",
+            *(["  plugin cpbridge_plugin.so { enable }"] if cpb else []),
             "}",
         ]
         stat_size = "8M"
+    elif cpb:
+        # 合一模式不要 linux-cp / linux-nl：它们是"内核镜像"思路，与 cpbridge 冲突。
+        # osi 插件会抢占 LLC 0xFE，IS-IS 由 cpbridge 上送给 isisd。
+        plugin_lines = [
+            "plugins {",
+            "  plugin dpdk_plugin.so { disable }",
+            "  plugin linux_cp_plugin.so { disable }",
+            "  plugin linux_nl_plugin.so { disable }",
+            "  plugin osi_plugin.so { disable }",
+            "  plugin cpbridge_plugin.so { enable }",
+            "}",
+        ]
+        stat_size = "32M"
     else:
         plugin_lines = [
             "plugins {",
@@ -68,10 +105,29 @@ def _write_vpp_startup(root: Path, sock: str, prefix: str) -> Path:
             "}",
         ]
         stat_size = "32M"
+    extra_unix: list[str] = []
+    extra: list[str] = []
+    if cpb:
+        paths = cp_paths(name or prefix)
+        Path(paths["runtime"]).mkdir(parents=True, exist_ok=True)
+        extra_unix = [f"  runtime-dir {paths['runtime']}"]
+        extra = [
+            "socksvr {",
+            f"  socket-name {paths['api']}",
+            "}",
+            "session {",
+            "  enable",
+            "  use-app-socket-api",
+            "}",
+            "cpbridge {",
+            f"  socket-name {paths['cpb']}",
+            "}",
+        ]
     conf.write_text(
         "\n".join(
             [
                 "unix {",
+                *extra_unix,
                 "  nodaemon",
                 f"  log {log}",
                 "  full-coredump",
@@ -90,6 +146,7 @@ def _write_vpp_startup(root: Path, sock: str, prefix: str) -> Path:
                 f"  size {stat_size}",
                 f"  socket-name /run/vpp/{prefix}-stats.sock",
                 "}",
+                *extra,
                 "",
             ]
         ),
@@ -142,6 +199,85 @@ def _start_frr(name: str, log_dir: Path) -> list[int]:
     return pids
 
 
+def _write_vcl_conf(log_dir: Path, name: str) -> Path:
+    conf = log_dir / "vcl.conf"
+    # 只用全局作用域：本地作用域会把对端地址的 179 端口匹配到本机自己的
+    # 监听（cut-through），BGP 连到了自己。
+    conf.write_text(
+        "vcl {\n"
+        "  rx-fifo-size 4000000\n"
+        "  tx-fifo-size 4000000\n"
+        f"  app-socket-api {cp_paths(name)['app_ns']}\n"
+        "  app-scope-global\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    return conf
+
+
+def _start_frr_cpbridge(name: str, log_dir: Path) -> list[int]:
+    """合一模式：FRR 全部进程放进控制面 netns，以前台方式由本进程托管。
+
+    zebra 加载 VPP 数据面模块；ospfd/isisd/bfdd/ripd 预加载 cpbridge shim；
+    bgpd 预加载 shim + VCL，TCP 会话建在 VPP host stack 上。
+    """
+    ns = cp_netns(name)
+    subprocess.run(["ip", "netns", "add", ns], capture_output=True)
+    subprocess.run(["ip", "netns", "exec", ns, "ip", "link", "set", "lo", "up"], check=False)
+    run_dir = Path(f"/var/run/frr/{name}")
+    run_dir.mkdir(parents=True, exist_ok=True)
+    os.chown(run_dir, 0, 0)
+    paths = cp_paths(name)
+    vcl = _write_vcl_conf(log_dir, name)
+    base_env = dict(os.environ)
+    base_env.update({"CPB_SOCKET": paths["cpb"], "VPP_API_SOCKET": paths["api"]})
+    pids = []
+    for daemon in _frr_daemons():
+        if daemon == "vrrpd":
+            # vrrpd 依赖内核 macvlan 承载虚地址，合一模式下由 VPP vrrp 插件承担，暂不启动
+            continue
+        env = dict(base_env)
+        argv = [f"/usr/lib/frr/{daemon}", "-N", name, "-u", "root", "-g", "root",
+                "--log", f"file:{log_dir / (daemon + '.log')}", "--log-level", "info"]
+        if daemon == "zebra":
+            argv += ["-M", "vpp"]
+        elif daemon == "bgpd":
+            argv += ["-P", "0", "-l", "0.0.0.0"]
+            env.update({
+                "LD_PRELOAD": f"{SHIM_LIB} {VCL_LIB}",
+                "VCL_CONFIG": str(vcl),
+                "LDP_SID_BIT": "12",
+                "CPB_SHIM_PPOLL_TO_POLL": "1",
+                "CPB_SHIM_TCP_SOFTOPTS": "1",
+            })
+        elif daemon in SHIM_DAEMONS:
+            env["LD_PRELOAD"] = SHIM_LIB
+        out = open(log_dir / f"{daemon}.stdout", "w", encoding="utf-8")
+        proc = subprocess.Popen(
+            ["ip", "netns", "exec", ns, *argv],
+            stdout=out,
+            stderr=subprocess.STDOUT,
+            env=env,
+            start_new_session=True,
+        )
+        pids.append(proc.pid)
+        time.sleep(0.3 if daemon == "zebra" else 0.15)
+    return pids
+
+
+def _wait_zebra_ports(name: str, count: int, timeout: float = 20) -> None:
+    """等 zebra 收到 VPP 上报的 GE 口，后面的配置才落得到接口上。"""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        proc = subprocess.run(["vtysh", "-N", name, "-c", "show interface brief"],
+                              capture_output=True, text=True)
+        seen = sum(1 for ln in (proc.stdout or "").splitlines() if ln.startswith("ge"))
+        if seen >= count:
+            return
+        time.sleep(0.3)
+    raise SystemExit(f"zebra 没有收到 VPP 上报的接口（期望 {count} 个 GE 口），检查 cpbridge 插件与 zebra -M vpp")
+
+
 def _wait_vtysh(name: str, timeout: float = 20) -> None:
     deadline = time.time() + timeout
     last = ""
@@ -191,31 +327,45 @@ def _uplink() -> str | None:
     return None
 
 
+def _port_count() -> int:
+    raw = (os.environ.get("NE_PORT_COUNT") or "18").strip()
+    return int(raw)
+
+
 def _create_ports(backend: LiveBackend) -> str:
     """把每个 GE 口接到外部网络。
 
     宿主机 netns：veth 一端留在 init 网络命名空间，另一端放进网元。
     容器：在容器出口网卡上做 ipvlan，报文从 eth0 出去。
     """
-    mode = "ipvlan" if _same_netns_as_pid1() else "veth-host-peer"
+    mode = os.environ.get("NE_PORT_ATTACH") or (
+        "ipvlan" if _same_netns_as_pid1() else "veth-host-peer"
+    )
     uplink = _uplink()
-    raw_count = (os.environ.get("NE_PORT_COUNT") or "18").strip()
-    limit = int(raw_count)
+    limit = _port_count()
+    # 宿主机上同时跑多个网元时，各网元宿主机侧的 veth 名要错开：NE_PORT_PEER_TAG=a → ge000a
+    tag = (os.environ.get("NE_PORT_PEER_TAG") or "p").strip()[:4] or "p"
     for spec in all_ge_ports()[:limit]:
         linux = spec["linux"]
-        peer = linux + "p"
+        peer = linux + tag
         if mode == "veth-host-peer":
             try:
                 backend.ip("link", "add", linux, "type", "veth", "peer", "name", peer)
             except Exception as exc:
                 if "File exists" not in str(exc):
                     raise
-            move = subprocess.run(["ip", "link", "set", peer, "netns", "1"], capture_output=True, text=True)
+            # 宿主机侧命名空间默认取 PID 1；start-ne.sh 会把自己的 PID 传进来（容器/沙箱里 PID 1 不一定可见）
+            # 宿主机侧命名空间：start-ne.sh 用 ip netns attach 给宿主机命名空间起名 whitebox-host；
+            # 没有时退回 PID 1（容器/沙箱里 PID 1 不一定可见）
+            host_ns = os.environ.get("NE_HOST_NETNS") or ""
+            target = host_ns or "1"
+            move = subprocess.run(["ip", "link", "set", peer, "netns", target], capture_output=True, text=True)
             err = move.stderr or ""
             if move.returncode != 0 and "File exists" not in err and "same name exists" not in err:
                 raise SystemExit(f"无法把 {peer} 移到宿主机网络命名空间: {err}")
             up = subprocess.run(
-                ["nsenter", "-t", "1", "-n", "ip", "link", "set", peer, "up"],
+                (["ip", "netns", "exec", host_ns] if host_ns else ["nsenter", "-t", "1", "-n"])
+                + ["ip", "link", "set", peer, "up"],
                 capture_output=True,
                 text=True,
             )
@@ -243,6 +393,9 @@ def _create_ports(backend: LiveBackend) -> str:
         created = backend.vpp(f"create host-interface name {linux}").strip()
         if created and "unknown" in created.lower():
             raise SystemExit(f"VPP 无法挂接 {linux}: {created}")
+        if getattr(backend, "datapath", "") == DATAPATH_CPBRIDGE:
+            # af_packet 默认上报 9000，与 veth 实际 MTU 不符会让 OSPF DBD 协商失败
+            backend.vpp_ok(f"set interface mtu 1500 {spec['vpp']}")
         backend.vpp_ok(f"set interface state {spec['vpp']} up")
     return mode
 
@@ -263,7 +416,8 @@ def start(profile_name: str, name: str, foreground: bool) -> None:
 
     sock = f"/run/vpp/{name}.sock"
     prefix = "".join(ch for ch in name if ch.isalnum())[:16] or "cpe"
-    conf = _write_vpp_startup(log_dir, sock, prefix)
+    datapath = default_datapath()
+    conf = _write_vpp_startup(log_dir, sock, prefix, name, datapath)
     vpp_log = open(log_dir / "vpp.stdout", "w", encoding="utf-8")
     vpp = subprocess.Popen(["vpp", "-c", str(conf)], stdout=vpp_log, stderr=subprocess.STDOUT)
     try:
@@ -275,11 +429,16 @@ def start(profile_name: str, name: str, foreground: bool) -> None:
         raise SystemExit(f"VPP 启动失败\n{tail}")
 
     # 进程已经在目标 netns 内，backend 不再套一层 ip netns。
-    backend = LiveBackend(None, name, sock)
+    backend = LiveBackend(None, name, sock, datapath)
     port_mode = _create_ports(backend)
     _prepare_frr(name)
-    frr_pids = _start_frr(name, log_dir)
-    _wait_vtysh(name)
+    if datapath == DATAPATH_CPBRIDGE:
+        frr_pids = _start_frr_cpbridge(name, log_dir)
+        _wait_vtysh(name)
+        _wait_zebra_ports(name, _port_count())
+    else:
+        frr_pids = _start_frr(name, log_dir)
+        _wait_vtysh(name)
 
     # 宿主机上的 necli 需要知道 netns 名字才能改接口。容器内为空。
     netns = None if os.environ.get("NE_IN_CONTAINER") == "1" else os.environ.get("NE_NETNS", name)
@@ -293,6 +452,9 @@ def start(profile_name: str, name: str, foreground: bool) -> None:
         "vpp_sock": sock,
         "frr": name,
         "vpp_pid": vpp.pid,
+        "frr_pids": frr_pids,
+        "datapath": datapath,
+        "cp_netns": cp_netns(name) if datapath == DATAPATH_CPBRIDGE else None,
         "supervisor_pid": os.getpid(),
         "port_attach": port_mode,
     }
@@ -348,6 +510,11 @@ def stop(name: str) -> None:
         pid = runtime.get("vpp_pid")
         if pid:
             subprocess.run(["kill", str(pid)], check=False)
+        for fpid in runtime.get("frr_pids") or []:
+            subprocess.run(["kill", str(fpid)], check=False)
+        if runtime.get("cp_netns"):
+            subprocess.run(["pkill", "-f", f"-N {name} "], check=False)
+            subprocess.run(["ip", "netns", "del", runtime["cp_netns"]], check=False)
         sup = runtime.get("supervisor_pid")
         if sup and sup != os.getpid():
             subprocess.run(["kill", str(sup)], check=False)

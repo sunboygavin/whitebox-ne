@@ -1,0 +1,58 @@
+diff --git a/zebra/ioctl.c b/zebra/ioctl.c
+index 6311400..cce7f2e 100644
+--- a/zebra/ioctl.c
++++ b/zebra/ioctl.c
+@@ -36,6 +36,10 @@
+ #include "zebra/zebra_errors.h"
+ #include "zebra/debug.h"
+ 
++/* 外部数据面（如 VPP）接管接口管理状态时，返回 1 表示已处理，不再走内核 ioctl。 */
++DEFINE_HOOK(zebra_if_admin_flags, (struct interface *ifp, uint64_t flags, bool set),
++	    (ifp, flags, set));
++
+ #ifdef HAVE_BSD_LINK_DETECT
+ #include <net/if_media.h>
+ #endif /* HAVE_BSD_LINK_DETECT*/
+@@ -505,6 +509,9 @@ int if_set_flags(struct interface *ifp, uint64_t flags)
+ 	int ret;
+ 	struct ifreq ifreq;
+ 
++	if (hook_call(zebra_if_admin_flags, ifp, flags, true) > 0)
++		return 0;
++
+ 	memset(&ifreq, 0, sizeof(ifreq));
+ 	ifreq_set_name(&ifreq, ifp);
+ 
+@@ -527,6 +534,9 @@ int if_unset_flags(struct interface *ifp, uint64_t flags)
+ 	int ret;
+ 	struct ifreq ifreq;
+ 
++	if (hook_call(zebra_if_admin_flags, ifp, flags, false) > 0)
++		return 0;
++
+ 	memset(&ifreq, 0, sizeof(ifreq));
+ 	ifreq_set_name(&ifreq, ifp);
+ 
+diff --git a/zebra/ioctl.h b/zebra/ioctl.h
+index debe5ba..e64a3c4 100644
+--- a/zebra/ioctl.h
++++ b/zebra/ioctl.h
+@@ -22,6 +22,8 @@
+ #ifndef _ZEBRA_IOCTL_H
+ #define _ZEBRA_IOCTL_H
+ 
++#include "hook.h"
++
+ #ifdef __cplusplus
+ extern "C" {
+ #endif
+@@ -31,6 +33,9 @@ extern void ifreq_set_name(struct ifreq *, struct interface *);
+ extern int if_ioctl(unsigned long, caddr_t);
+ extern int vrf_if_ioctl(unsigned long request, caddr_t buffer, vrf_id_t vrf_id);
+ 
++DECLARE_HOOK(zebra_if_admin_flags, (struct interface *ifp, uint64_t flags, bool set),
++	     (ifp, flags, set));
++
+ extern int if_set_flags(struct interface *, uint64_t);
+ extern int if_unset_flags(struct interface *, uint64_t);
+ extern void if_get_flags(struct interface *);
