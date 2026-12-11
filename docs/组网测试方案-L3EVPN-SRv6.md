@@ -128,10 +128,10 @@ SNMP（v2c/v3）、Trap、Syslog、NTP、VPN 内 ping/tracert。所有工具都�
 ```bash
 cd /opt/whitebox-ne
 sudo ./scripts/srv6-evpn-lab.sh --keep 2>&1 | tail -3 | tee /root/mgmt-lab.log
-export PYTHONPATH=/opt/whitebox-ne/src
-sudo -E python3 tests/live_mgmt.py --name pe1 2>&1 | tee /root/mgmt-A.log
-sudo -E python3 tests/live_oam.py --name pe1 2>&1 | tee /root/oam-A.log
-sudo -E python3 tools/audit_cli.py --name pe1 --out /root/audit-A.md 2>&1 | tail -5 | tee -a /root/oam-A.log
+
+sudo python3 tests/live_mgmt.py --name pe1 2>&1 | tee /root/mgmt-A.log
+sudo python3 tests/live_oam.py --name pe1 2>&1 | tee /root/oam-A.log
+sudo python3 tools/audit_cli.py --name pe1 --out /root/audit-A.md 2>&1 | tail -5 | tee -a /root/oam-A.log
 sudo necli --name pe1 -c "ping -vpn-instance vpn1 -c 5 10.20.1.10" -c "tracert -vpn-instance vpn1 10.20.1.10" \
   -c "display ip routing-table vpn-instance vpn1" -c "display bgp evpn all routing-table prefix-route" \
   -c "display interface brief" -c "display netconf session" 2>&1 | tee /root/display-A.log
