@@ -398,7 +398,7 @@ class CliDryTest(unittest.TestCase):
         root = tempfile.mkdtemp(prefix="wb-dry-")
         node = Node(profile, DryBackend(), root)
         shell = Shell(node)
-        text = shell.run_lines(lines("routing"))
+        text = shell.run_lines(lines("routing", "legacy"))
         self.assertNotIn("Error:", text, text)
         self.assertIn("system-view", node.applied_cli)
         self.assertIn("10.9.0.0/24", node.running_config())
@@ -487,6 +487,101 @@ class CpbridgeNodeTest(unittest.TestCase):
         self.assertEqual(sh.node.bgp["router_id"], "1.1.1.1", "再次进入 bgp 视图不应改 router-id")
 
 
+class Srv6EvpnCliTest(unittest.TestCase):
+    """L3EVPN over SRv6 华为命令：生成 zebra_vpp.conf 与 FRR 配置。"""
+
+    def _shell(self):
+        tmp = tempfile.mkdtemp()
+        backend = DryBackend(datapath="cpbridge")
+        node = Node(load_profile("routing"), backend, tmp)
+        return Shell(node), backend, node
+
+    def test_pe_be_te_config(self):
+        sh, be, node = self._shell()
+        lines = [
+            "system-view",
+            "interface LoopBack0", "ip address 1.1.1.1 255.255.255.255", "ipv6 address 2001:db8:ff::1 128", "quit",
+            "isis 1", "network-entity 49.0001.0000.0000.0001.00", "is-level level-2", "quit",
+            "segment-routing ipv6", "encapsulation source-address 2001:db8:ff::1",
+            "locator MAIN ipv6-prefix 2001:db8:a:: 64 static 16", "quit",
+            "segment-list SL1", "index 10 sid ipv6 2001:db8:c::1", "quit",
+            "srv6-te policy P1 endpoint 2001:db8:ff::3 color 101",
+            "candidate-path preference 100", "segment-list SL1", "quit", "quit", "quit",
+            "isis 1", "segment-routing ipv6 locator MAIN", "quit",
+            "route-policy C101 permit node 10", "apply extcommunity color 0:101", "quit",
+            "ip vpn-instance vpn1", "ipv4-family", "route-distinguisher 1.1.1.1:1",
+            "vpn-target 100:1 both evpn", "import route-policy C101 evpn", "quit", "quit",
+            "interface GE0/0/1", "ip binding vpn-instance vpn1", "ip address 10.10.1.1 255.255.255.0", "quit",
+            "bgp 100", "router-id 1.1.1.1", "peer 3.3.3.3 as-number 100",
+            "peer 3.3.3.3 connect-interface LoopBack0",
+            "l2vpn-family evpn", "peer 3.3.3.3 enable", "quit",
+            "ipv4-family vpn-instance vpn1", "import-route direct", "advertise l2vpn evpn",
+            "segment-routing ipv6 locator MAIN evpn", "segment-routing ipv6 best-effort evpn",
+            "segment-routing ipv6 traffic-engineer evpn", "quit",
+        ]
+        for ln in lines:
+            out = sh.execute(ln)
+            self.assertFalse((out or "").startswith("Error"), f"{ln}: {out}")
+        conf = (Path(node.root) / "zebra_vpp.conf").read_text()
+        self.assertIn("encap-source 2001:db8:ff::1", conf)
+        self.assertIn("vrf vpn1 table 1001 mode te-be color 101", conf)
+        self.assertIn("policy P1 color 101 endpoint 2001:db8:ff::3", conf)
+        self.assertIn("candidate P1 preference 100 segments 2001:db8:c::1 weight 1", conf)
+        frr = "\n".join(" | ".join(c[1]) for c in be.calls if c[0] == "frr")
+        self.assertIn("router bgp 100 vrf vpn1", frr)
+        self.assertIn("sid vpn export auto", frr)
+        self.assertIn("nexthop vpn export 2001:db8:ff::1", frr)
+        self.assertIn("encapsulation srv6", frr)
+        self.assertIn("route-target import 100:1", frr)
+        self.assertIn("neighbor 3.3.3.3 update-source 1.1.1.1", frr)
+        self.assertIn("redistribute ipv6 static level-2 route-map SRV6-LOCATORS", frr)
+        self.assertIn("set sr-te color 101", frr)
+        vpp = [c[1] for c in be.calls if c[0] == "vpp"]
+        self.assertIn("set interface ip table host-ge001 1001", vpp)
+        self.assertIn("interface ge001 vrf vpn1 | ip address 10.10.1.1/24", frr)
+        cfg = node.running_config()
+        self.assertIn("srv6-te policy P1 endpoint 2001:db8:ff::3 color 101", cfg)
+        self.assertIn(" ip binding vpn-instance vpn1", cfg)
+
+    def test_p_end_sid(self):
+        sh, be, node = self._shell()
+        for ln in ["system-view", "segment-routing ipv6",
+                   "locator P ipv6-prefix 2001:db8:c:: 64 static 16", "opcode ::1 end"]:
+            self.assertFalse((sh.execute(ln) or "").startswith("Error"), ln)
+        conf = (Path(node.root) / "zebra_vpp.conf").read_text()
+        self.assertIn("local-sid 2001:db8:c::1 end", conf)
+
+
+class FrrMapTest(unittest.TestCase):
+    """FRR 全量命令的华为写法：? 合并显示、执行时还原成 FRR 命令。"""
+
+    def _shell(self):
+        backend = DryBackend(datapath="cpbridge")
+        node = Node(load_profile("routing"), backend, tempfile.mkdtemp())
+        return Shell(node), backend
+
+    def test_generated_commands_render_to_frr(self):
+        sh, be = self._shell()
+        for ln in ["system-view", "ip ip-prefix PL seq 5 permit 10.0.0.0/8 le 24",
+                   "bgp 100", "peer 3.3.3.3 as-number 100", "peer 3.3.3.3 route-limit 1000",
+                   "l2vpn-family evpn", "peer 3.3.3.3 route-policy RP import"]:
+            out = sh.execute(ln)
+            self.assertFalse((out or "").startswith("Error"), f"{ln}: {out}")
+        frr = [" | ".join(c[1]) for c in be.calls if c[0] == "frr"]
+        self.assertTrue(any(f.endswith("ip prefix-list PL seq 5 permit 10.0.0.0/8 le 24") for f in frr), frr)
+        self.assertTrue(any("router bgp 100 | neighbor 3.3.3.3 maximum-prefix 1000" in f for f in frr))
+        self.assertTrue(any("address-family l2vpn evpn | neighbor 3.3.3.3 route-map RP in" in f for f in frr))
+
+    def test_help_merges_native_and_generated(self):
+        sh, _ = self._shell()
+        sh.execute("system-view")
+        sh.execute("bgp 100")
+        text = sh.help("peer 3.3.3.3 ?")
+        for kw in ("as-number", "connect-interface", "route-limit", "keep-all-routes", "reflect-client"):
+            self.assertIn(kw, text)
+        self.assertIn("display bgp l2vpn evpn ", sh.complete("dis bgp l2vpn ev"))
+
+
 class VrpCliHelpTest(unittest.TestCase):
     def setUp(self):
         self.sh = Shell(Node(load_profile("routing"), DryBackend(), tempfile.mkdtemp()))
@@ -522,11 +617,12 @@ class VrpCliHelpTest(unittest.TestCase):
         self.assertEqual(self.sh.ctx["if"], "GE0/0/1")
 
     def test_tab_completion(self):
-        self.assertEqual(self.sh.complete("dis ip rou"), ["display ip routing-table "])
+        self.assertEqual(self.sh.complete("dis ip routi"), ["display ip routing-table "])
+        self.assertIn("display ip router-id ", self.sh.complete("dis ip rou"))
 
     def test_all_bootstrap_lines_are_in_command_tree(self):
         for prof in ("routing", "security"):
             sh = Shell(Node(load_profile(prof), DryBackend(), tempfile.mkdtemp()))
-            for ln in lines(prof):
+            for ln in lines(prof, "legacy") + lines(prof, "cpbridge"):
                 out = sh.execute(ln)
                 self.assertNotIn("Unrecognized command", out or "", f"{prof}: {ln}")
