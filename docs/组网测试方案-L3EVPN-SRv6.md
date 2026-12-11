@@ -118,6 +118,41 @@ tail -30 /var/log/whitebox/pe1/vpp.log /var/log/whitebox/pe1/zebra.log
 
 ---
 
+## 3A. 管理面与运维面验收（只在【A】做，约 5 分钟）
+
+第 3 步结束后网元已被清掉。这一步重新起三网元并**保留**，然后检查：华为命令行全量审计、SSH 登录命令行、NETCONF、
+SNMP（v2c/v3）、Trap、Syslog、NTP、VPN 内 ping/tracert。所有工具都在离线包里，不需要外网。
+
+【A】执行（一条一条照抄）：
+
+```bash
+cd /opt/whitebox-ne
+sudo ./scripts/srv6-evpn-lab.sh --keep 2>&1 | tail -3 | tee /root/mgmt-lab.log
+export PYTHONPATH=/opt/whitebox-ne/src
+sudo -E python3 tests/live_mgmt.py --name pe1 2>&1 | tee /root/mgmt-A.log
+sudo -E python3 tests/live_oam.py --name pe1 2>&1 | tee /root/oam-A.log
+sudo -E python3 tools/audit_cli.py --name pe1 --out /root/audit-A.md 2>&1 | tail -5 | tee -a /root/oam-A.log
+sudo necli --name pe1 -c "ping -vpn-instance vpn1 -c 5 10.20.1.10" -c "tracert -vpn-instance vpn1 10.20.1.10" \
+  -c "display ip routing-table vpn-instance vpn1" -c "display bgp evpn all routing-table prefix-route" \
+  -c "display interface brief" -c "display netconf session" 2>&1 | tee /root/display-A.log
+sudo ./scripts/srv6-evpn-lab.sh --clean
+```
+
+应看到：
+- `mgmt-lab.log` 里 `PASS 34 FAIL 0`；
+- `mgmt-A.log` 最后一行 `===== 管理面结果：PASS 41 FAIL 0 =====`；
+- `oam-A.log` 里 `===== 运维面结果：PASS 16 FAIL 0 =====`，以及审计汇总 `{'OK': 107, ... 'ERR': 2}` 左右；
+- `display-A.log` 里 ping `5 packet(s) received`。
+
+注意：
+- 这一步会在宿主机上监听 TCP 2201（SSH 命令行）、8301（NETCONF）、UDP 16101（SNMP）、16201/15514（本机收 Trap/Syslog），
+  端口被占用会失败，把输出交回即可。
+- `live_oam.py` 会把 PE1 的 GE0/0/1 关掉 8 秒再打开（为了触发 Trap），期间 CE 业务中断属正常。
+- `live_oam.py` 需要 `127.0.0.2:123`（本机起一个模拟 NTP 服务器），一般 Linux 都可用。
+- 有 FAIL 不要改任何东西，把下面第 7 节新增的文件交回。
+
+---
+
 ## 4. 两台虚机组网
 
 拓扑（与单机自测相同，只是把 PE2 放到了虚机 B）：
@@ -260,6 +295,9 @@ sudo necli --name pe1
 | BE 数据面 | be.log ping 20/20，vpp-*.txt localsid 计数 | 0% 丢包，End.DT4 Good traffic 增加 |
 | TE 数据面 | test-te.log，te-link1.pcap/txt | 0% 丢包，P End SID 计数增加 ≥ 20，抓包外层目的 = 2001:db8:c::1 且带 SRH（RT6 … segleft=1） |
 | TE 回退 | test-te.log | 撤 P locator 后回退 BE 不断流，恢复后回到 TE |
+| 管理面 | mgmt-A.log | PASS 41 FAIL 0（AAA、SSH 命令行、NETCONF 读写/candidate/锁/错误处理、权限级别） |
+| 运维面 | oam-A.log | PASS 16 FAIL 0（SNMP v2c/v3 读 IF-MIB、Trap、Syslog、NTP） |
+| 命令审计 | audit-A.md | 汇总里 ERR 只有 lldp、traffic policy 两条 |
 | 进程健康 | 证据包里的 proc-*.txt | 每个网元 zebra/bgpd/isisd/bfdd/staticd 都在；`grep -l "Received signal"` 一行文件名都没有（有就是守护进程崩过） |
 
 ---
@@ -275,6 +313,7 @@ sudo necli --name pe1
    - `/opt/whitebox-ne/build/evidence-2vm-vm-a-*.tar.gz`（A）
    - `/opt/whitebox-ne/build/evidence-2vm-vm-b-*.tar.gz`（B）
 6. 第 4.2 步交叉核对的两段 display 输出。
+7. 第 3A 步：`/root/mgmt-lab.log`、`/root/mgmt-A.log`、`/root/oam-A.log`、`/root/audit-A.md`、`/root/display-A.log`。
 
 ---
 

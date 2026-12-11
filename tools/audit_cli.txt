@@ -1,0 +1,110 @@
+# 华为路由器日常运维命令清单（用户视图可执行的查询/诊断类）。tools/audit_cli.py 逐条在活网元上执行。
+display version
+display device
+display clock
+display cpu-usage
+display memory-usage
+display current-configuration
+display current-configuration interface
+display current-configuration configuration bgp
+display current-configuration | include isis
+display saved-configuration
+display startup
+display users
+display history-command
+display interface
+display interface brief
+display interface GE0/0/0
+display interface LoopBack0
+display ip interface brief
+display ipv6 interface brief
+display ip interface GE0/0/0
+display ip routing-table
+display ip routing-table 10.20.1.0
+display ip routing-table protocol isis
+display ip routing-table statistics
+display ip routing-table vpn-instance vpn1
+display ip routing-table vpn-instance vpn1 10.20.1.10
+display ipv6 routing-table
+display ipv6 routing-table protocol isis
+display fib
+display arp
+display arp all
+display arp vpn-instance vpn1
+display ipv6 neighbors
+display ip vpn-instance
+display ip vpn-instance verbose
+display ip vpn-instance vpn1
+display bgp peer
+display bgp evpn peer
+display bgp evpn all routing-table
+display bgp evpn all routing-table prefix-route
+display bgp routing-table
+display bgp vpnv4 all routing-table
+display isis peer
+display isis interface
+display isis lsdb
+display isis route
+display ospf peer
+display ospf peer brief
+display ospf interface
+display ospf lsdb
+display segment-routing ipv6 locator
+display segment-routing ipv6 local-sid
+display segment-routing ipv6 local-sid end-dt4
+display srv6-te policy
+display srv6-te policy status
+display bfd session all
+display bfd session
+display ip ip-prefix
+display route-policy
+display acl all
+display vlan
+display lldp neighbor brief
+display ntp-service status
+display ntp-service sessions
+display snmp-agent sys-info
+display snmp-agent community
+display info-center
+display logbuffer
+display trapbuffer
+display alarm active
+display netconf session
+display netconf capability
+display ssh server status
+display ssh user-information
+display local-user
+display aaa configuration
+display user-interface
+display vrrp
+display dhcp server statistics
+display nat session all
+display qos policy
+display traffic policy
+display mpls ldp session
+display diagnostic-information
+display license
+display patch-information
+display startup
+display ip statistics
+display icmp statistics
+display tcp statistics
+display elabel
+display esn
+display health
+display power
+display fan
+display temperature all
+ping 10.0.12.2
+ping -c 3 -s 200 10.0.12.2
+ping -a 1.1.1.1 -c 3 3.3.3.3
+ping -vpn-instance vpn1 -c 3 10.20.1.10
+ping -vpn-instance vpn1 -a 10.10.1.1 -c 3 10.20.1.10
+ping ipv6 2001:db8:12::2
+ping ipv6 -c 3 2001:db8:ff::3
+tracert 3.3.3.3
+tracert -vpn-instance vpn1 10.20.1.10
+tracert ipv6 2001:db8:ff::3
+reset counters interface
+reset arp dynamic
+reset bgp all

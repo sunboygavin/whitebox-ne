@@ -401,7 +401,7 @@ class CliDryTest(unittest.TestCase):
         text = shell.run_lines(lines("routing", "legacy"))
         self.assertNotIn("Error:", text, text)
         self.assertIn("system-view", node.applied_cli)
-        self.assertIn("10.9.0.0/24", node.running_config())
+        self.assertIn("ip route-static 10.9.0.0 255.255.255.0 10.1.1.2", node.running_config())
         saved = shell.execute("save")
         self.assertIn("启动配置", saved)
         self.assertTrue((Path(root) / "startup-config.json").exists())
@@ -626,3 +626,146 @@ class VrpCliHelpTest(unittest.TestCase):
             for ln in lines(prof, "legacy") + lines(prof, "cpbridge"):
                 out = sh.execute(ln)
                 self.assertNotIn("Unrecognized command", out or "", f"{prof}: {ln}")
+
+
+class MgmtPlaneTest(unittest.TestCase):
+    """AAA、NETCONF 模型、ping/tracert 参数、静态路由、运维面配置（离线，不需要网元）。"""
+
+    def _shell(self):
+        tmp = tempfile.mkdtemp()
+        node = Node(load_profile("routing"), DryBackend(datapath="cpbridge"), tmp)
+        return Shell(node), node
+
+    def test_aaa_password_hash_and_policy(self):
+        from ge_ne import aaa
+
+        h = aaa.hash_password("Abc@12345")
+        self.assertTrue(aaa.is_hash(h))
+        self.assertTrue(aaa.verify_password("Abc@12345", h))
+        self.assertFalse(aaa.verify_password("abc@12345", h))
+        self.assertTrue(aaa.password_policy("short"))
+        self.assertTrue(aaa.password_policy("alllowercase"))
+        self.assertTrue(aaa.password_policy("Admin@123", "admin"))
+        self.assertEqual(aaa.password_policy("Good@Pass1", "ops"), "")
+        self.assertTrue(aaa.level_allows(1, "display version", "user"))
+        self.assertFalse(aaa.level_allows(1, "system-view", "user"))
+        self.assertTrue(aaa.level_allows(2, "system-view", "user"))
+        self.assertFalse(aaa.level_allows(2, "aaa", "system"))
+        self.assertTrue(aaa.level_allows(0, "ping 1.1.1.1", "user"))
+
+    def test_local_user_stored_as_cipher(self):
+        sh, node = self._shell()
+        out = sh.run_lines(["system-view", "aaa", "local-user op1 password irreversible-cipher Op@123456",
+                            "local-user op1 service-type ssh", "local-user op1 privilege level 3"])
+        self.assertNotIn("Error", out)
+        rc = node.running_config()
+        self.assertIn("local-user op1 password irreversible-cipher $1w$", rc)
+        self.assertNotIn("Op@123456", rc)
+        self.assertNotIn("Op@123456", " ".join(node.applied_cli))
+        audit = (node.root / "audit.log").read_text(encoding="utf-8")
+        self.assertNotIn("Op@123456", audit)
+
+    def test_ping_tracert_parse(self):
+        from ge_ne import diag
+
+        o = diag.parse_ping(["-vpn-instance", "vpn1", "-a", "10.1.1.1", "-c", "3", "-s", "200", "-h", "9", "-f", "10.2.2.2"])
+        self.assertEqual((o["vpn"], o["src"], o["count"], o["size"], o["ttl"], o.get("df")), ("vpn1", "10.1.1.1", 3, 200, 9, True))
+        self.assertTrue(diag.parse_ping(["ipv6", "2001:db8::1"])["ipv6"])
+        with self.assertRaises(diag.DiagError):
+            diag.parse_ping(["-c", "0", "1.1.1.1"])
+        with self.assertRaises(diag.DiagError):
+            diag.parse_ping(["-x", "1.1.1.1"])
+        t = diag.parse_tracert(["-f", "2", "-m", "5", "-w", "100", "3.3.3.3"])
+        self.assertEqual((t["first"], t["max"], t["timeout"]), (2, 5, 100))
+
+    def test_cmdtree_option_sets(self):
+        from ge_ne import cmdtree
+
+        for line in ("ping -vpn-instance vpn1 -a 10.1.1.1 -c 3 10.2.2.2", "ping ipv6 -c 2 2001:db8::1",
+                     "tracert -m 5 -w 1000 3.3.3.3", "ip route-static vpn-instance v 10.0.0.0 8 10.1.1.1 preference 70 tag 3",
+                     "ip route-static 0.0.0.0 0 NULL0"):
+            view = "system" if line.startswith("ip ") else "user"
+            m = cmdtree.walk(view, line.split())
+            self.assertTrue(m.ok and m.node.terminal, line)
+        self.assertFalse(cmdtree.walk("user", "ping -c 3".split()).node.terminal)
+
+    def test_static_route_vpn_and_format(self):
+        sh, node = self._shell()
+        out = sh.run_lines(["system-view", "ip vpn-instance v1", "ipv4-family", "route-distinguisher 1:1", "quit", "quit",
+                            "ip route-static vpn-instance v1 192.168.0.0 255.255.0.0 10.10.1.10 preference 70 description to-ce",
+                            "ip route-static 0.0.0.0 0 10.0.0.1", "ip route-static 10.9.0.0 24 NULL0"])
+        self.assertNotIn("Error", out)
+        rc = node.running_config()
+        self.assertIn("ip route-static vpn-instance v1 192.168.0.0 255.255.0.0 10.10.1.10 preference 70 description to-ce", rc)
+        self.assertIn("ip route-static 0.0.0.0 0.0.0.0 10.0.0.1", rc)
+        self.assertIn("ip route-static 10.9.0.0 255.255.255.0 NULL0", rc)
+        frr = repr(node.backend.calls)
+        self.assertIn("ip route 192.168.0.0/16 10.10.1.10 70 vrf v1", frr)
+        self.assertIn("ip route 10.9.0.0/24 blackhole 60", frr)
+        out = sh.run_lines(["undo ip route-static 10.9.0.0 24"])
+        self.assertNotIn("NULL0", node.running_config())
+
+    def test_netconf_model_diff_and_filter(self):
+        import xml.etree.ElementTree as ET
+        from ge_ne import netconf as nc
+
+        state = {"sysname": "R1", "ifs": {"GE0/0/0": {"ipv4": "10.0.0.1/24", "admin_up": True}},
+                 "routes": [{"family": "ipv4", "cidr": "1.1.1.0/24", "nh": "10.0.0.2"}]}
+        m = nc.model_from_state(state)
+        cfg = ET.fromstring(
+            f'<config xmlns="{nc.NS_BASE}"><system xmlns="{nc.NS_SYS}"><hostname>R2</hostname></system>'
+            f'<interfaces xmlns="{nc.NS_IF}"><interface><name>LoopBack5</name><description>x</description>'
+            f'<ipv4 xmlns="{nc.NS_IP}"><address><ip>5.5.5.5</ip><prefix-length>32</prefix-length></address></ipv4>'
+            f'</interface></interfaces></config>')
+        new = nc.apply_config(m, cfg, "merge")
+        cmds = nc.diff_to_cli(m, new)
+        self.assertEqual(cmds[0], "sysname R2")
+        self.assertIn("ip address 5.5.5.5 255.255.255.255", cmds)
+        bad = ET.fromstring(f'<config xmlns="{nc.NS_BASE}"><interfaces xmlns="{nc.NS_IF}"><interface><name>GE0/0/0</name>'
+                            f'<ipv4 xmlns="{nc.NS_IP}"><address><ip>999.1.1.1</ip><prefix-length>24</prefix-length>'
+                            f'</address></ipv4></interface></interfaces></config>')
+        with self.assertRaises(nc.RpcError) as cm:
+            nc.apply_config(m, bad, "merge")
+        self.assertEqual(cm.exception.tag, "invalid-value")
+        data = ET.Element("data")
+        nc.model_to_xml(new, data)
+        flt = ET.fromstring(f'<filter><interfaces xmlns="{nc.NS_IF}"><interface><name>LoopBack5</name></interface></interfaces></filter>')
+        res = ET.tostring(nc.subtree_filter(data, flt), encoding="unicode")
+        self.assertIn("LoopBack5", res)
+        self.assertNotIn("GE0/0/0", res)
+        self.assertNotIn("hostname", res)
+
+    def test_oam_snmp_cipher_and_display(self):
+        sh, node = self._shell()
+        out = sh.run_lines(["system-view", "snmp-agent community read public"])
+        self.assertIn("Error", out)
+        out = sh.run_lines(["snmp-agent sys-info version v2c v3", "snmp-agent community read WbRead@2026",
+                            "snmp-agent usm-user v3 u1 authentication-mode sha Auth@12345",
+                            "info-center loghost 192.0.2.1 facility local5 level warning",
+                            "ntp-service unicast-server 192.0.2.2"])
+        self.assertNotIn("Error", out)
+        rc = node.running_config()
+        self.assertIn("snmp-agent community read cipher %^%#", rc)
+        self.assertNotIn("WbRead@2026", rc)
+        self.assertNotIn("WbRead@2026", " ".join(node.applied_cli))
+        self.assertIn("info-center loghost 192.0.2.1 facility local5 level warning", rc)
+        self.assertIn("ntp-service unicast-server 192.0.2.2", rc)
+        # 回放密文配置仍能还原明文
+        from ge_ne import oam
+
+        line = next(l for l in node.applied_cli if l.startswith("snmp-agent community"))
+        self.assertEqual(oam.decrypt(node.root, line.split()[-1]), "WbRead@2026")
+
+    def test_display_pipe_and_sections(self):
+        sh, node = self._shell()
+        sh.run_lines(["system-view", "interface LoopBack0", "ip address 1.1.1.1 32", "quit", "isis 1",
+                      "network-entity 49.0001.0000.0000.0001.00", "cost-style wide", "quit",
+                      "interface LoopBack0", "isis enable 1", "isis cost 20", "return"])
+        out = sh.execute("display current-configuration | include ^isis")
+        self.assertEqual(out.strip(), "isis 1")
+        out = sh.execute("display current-configuration interface LoopBack0")
+        self.assertIn("isis cost 20", out)
+        self.assertIn("isis enable 1", out)
+        out = sh.execute("display current-configuration configuration isis")
+        self.assertIn("cost-style wide", out)
+        self.assertTrue(sh.execute("display current-configuration | count").startswith("Total lines:"))
