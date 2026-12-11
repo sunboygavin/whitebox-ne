@@ -68,6 +68,10 @@ cp -a src/ge_ne "$PKG/app/src/"
 find "$PKG/app/src" -name __pycache__ -prune -exec rm -rf {} +
 cp -a scripts/. "$PKG/app/scripts/"
 cp -a docs/. "$PKG/app/docs/"
+# 现场验收工具：管理面/运维面活网元测试、命令审计
+mkdir -p "$PKG/app/tests" "$PKG/app/tools"
+cp tests/live_mgmt.py tests/live_oam.py "$PKG/app/tests/"
+cp tools/audit_cli.py tools/audit_cli.txt "$PKG/app/tools/"
 cp docker/entrypoint-cpe.sh "$PKG/app/docker/"
 cp docker-compose.cpe.yml docker-compose.dual.yml README.md "$PKG/app/" 2>/dev/null || true
 chmod +x "$PKG/install.sh" "$PKG/app/scripts/"*.sh "$PKG/app/scripts/necli"

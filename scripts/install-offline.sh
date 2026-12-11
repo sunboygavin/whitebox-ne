@@ -60,6 +60,8 @@ host() {
     dpkg -r frr-pythontools frr >/dev/null 2>&1 || true
   fi
   systemctl disable --now vpp 2>/dev/null || true   # 网元自己起 VPP，不用系统服务
+  # 网元按自己的 SNMP 配置在管理命名空间里起 snmpd；系统自带的 snmpd 服务会抢 161 端口
+  systemctl disable --now snmpd 2>/dev/null || true
   getent group frrvty >/dev/null || groupadd -r frrvty
   getent group frr >/dev/null || groupadd -r frr
   id frr >/dev/null 2>&1 || useradd -r -g frr -G frrvty -s /usr/sbin/nologin -d /var/run/frr frr
