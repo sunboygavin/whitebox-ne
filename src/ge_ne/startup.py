@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import argparse
+import glob
 import json
 import os
 import shutil
@@ -39,7 +40,10 @@ def _run(argv: list[str], check: bool = False) -> subprocess.CompletedProcess:
 
 
 SHIM_LIB = "/usr/lib/frr/libcpb_shim.so"
-VCL_LIB = "/usr/lib/x86_64-linux-gnu/libvcl_ldpreload.so"
+# VCL 库位于多架构目录（amd64: x86_64-linux-gnu，arm64: aarch64-linux-gnu），
+# 运行时探测，避免把 x86_64 路径硬编码后在 arm64 上 preload 失败
+_vcl_hits = sorted(glob.glob("/usr/lib/*/libvcl_ldpreload.so"))
+VCL_LIB = _vcl_hits[0] if _vcl_hits else "/usr/lib/x86_64-linux-gnu/libvcl_ldpreload.so"
 # 合一模式下协议进程的报文走 cpbridge；bgpd 的 TCP 走 VPP host stack（VCL）
 SHIM_DAEMONS = {"ospfd", "ospf6d", "isisd", "bfdd", "ripd", "ripngd"}
 
@@ -248,7 +252,9 @@ def _start_frr_cpbridge(name: str, log_dir: Path) -> list[int]:
         if daemon == "zebra":
             argv += ["-M", "vpp"]
         elif daemon == "bgpd":
-            argv += ["-P", "0", "-l", "0.0.0.0"]
+            # FRR 默认按 ulimit -n 估算可用 FD，VCL 下 bgpd 打开的 FD 会超出该估算并触发
+            # lib/thread.c 断言（SIGABRT）。显式放宽到 32768，不依赖宿主机 ulimit。
+            argv += ["--limit-fds", "32768", "-l", "0.0.0.0"]
             env.update({
                 "LD_PRELOAD": f"{SHIM_LIB} {VCL_LIB}",
                 "VCL_CONFIG": str(vcl),

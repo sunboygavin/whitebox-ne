@@ -63,6 +63,9 @@ host() {
   getent group frrvty >/dev/null || groupadd -r frrvty
   getent group frr >/dev/null || groupadd -r frr
   id frr >/dev/null 2>&1 || useradd -r -g frr -G frrvty -s /usr/sbin/nologin -d /var/run/frr frr
+  # FRR daemon 以 -u root -g root 启动，vty 组校验要求 root 属于 frrvty，
+  # 否则 privs_init 失败、所有 daemon 退出（ARM64 双机实测阻塞点）
+  getent group frrvty >/dev/null && usermod -a -G frrvty root || true
   tar -C / -xzf "$HERE/host/frr-cpbridge-root.tar.gz"
   ldconfig
   mkdir -p /var/run/frr /var/log/frr /etc/frr /var/lib/whitebox /var/log/whitebox
