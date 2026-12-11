@@ -150,6 +150,11 @@ collect() {
     snap "vpp-$n.txt" vppctl -s "/run/vpp/$n.sock" show interface addr
     snap "vpp-$n.txt" vppctl -s "/run/vpp/$n.sock" show cpbridge
     snap "vpp-$n.txt" vppctl -s "/run/vpp/$n.sock" show errors
+    # 进程是否齐全、有没有守护进程崩溃过（核查时看这两项）
+    snap "proc-$n.txt" pgrep -a -f " -N $n "
+    snap "proc-$n.txt" grep -l "Received signal" /var/log/whitebox/"$n"/*.log
+    # 守护进程日志原文一并带走（脚本结束清理时会删 /var/log/whitebox/<网元>）
+    mkdir -p "$EVID/logs-$n" && cp /var/log/whitebox/"$n"/*.log "$EVID/logs-$n/" 2>/dev/null
   done
 }
 
@@ -176,7 +181,7 @@ evidence_pack() {
     echo "frr:  $(/usr/lib/frr/zebra -v 2>/dev/null | head -1)"
     echo "result: PASS $PASS FAIL $FAIL"
   } > "$EVID/env.txt"
-  (cd "$EVID" && sha256sum ./* > SHA256SUMS 2>/dev/null)
+  (cd "$EVID" && find . -type f ! -name SHA256SUMS -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS 2>/dev/null)
   out="${ROOT}/build/evidence-${tag}-$(hostname)-$(date +%Y%m%d-%H%M%S).tar.gz"
   tar -C "$(dirname "$EVID")" -czf "$out" "$(basename "$EVID")"
   log "证据包：$out"

@@ -33,7 +33,7 @@ if [[ "$ROLE" == vm-a ]]; then NES="pe1 p1"; CE=ce1; else NES="pe2"; CE=ce2; fi
 BR2="lbr2${ROLE#vm-}"   # 两个角色用不同网桥名，便于在一台机上模拟（LINK2_MODE=nic + veth）
 
 clean() {
-  for n in $NES; do "$ROOT/scripts/stop-ne.sh" "$n" >/dev/null 2>&1; rm -rf "/var/lib/whitebox/$n"; done
+  for n in $NES; do "$ROOT/scripts/stop-ne.sh" "$n" >/dev/null 2>&1; rm -rf "/var/lib/whitebox/$n" "/var/log/whitebox/$n"; done
   ip netns del "$CE" 2>/dev/null
   [[ "$ROLE" == vm-a ]] && ip link del lbr1 2>/dev/null
   ip link del "$BR2" 2>/dev/null; ip link del "l2tun${ROLE#vm-}" 2>/dev/null

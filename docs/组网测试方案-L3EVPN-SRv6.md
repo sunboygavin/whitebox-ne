@@ -260,6 +260,7 @@ sudo necli --name pe1
 | BE 数据面 | be.log ping 20/20，vpp-*.txt localsid 计数 | 0% 丢包，End.DT4 Good traffic 增加 |
 | TE 数据面 | test-te.log，te-link1.pcap/txt | 0% 丢包，P End SID 计数增加 ≥ 20，抓包外层目的 = 2001:db8:c::1 且带 SRH（RT6 … segleft=1） |
 | TE 回退 | test-te.log | 撤 P locator 后回退 BE 不断流，恢复后回到 TE |
+| 进程健康 | 证据包里的 proc-*.txt | 每个网元 zebra/bgpd/isisd/bfdd/staticd 都在；`grep -l "Received signal"` 一行文件名都没有（有就是守护进程崩过） |
 
 ---
 

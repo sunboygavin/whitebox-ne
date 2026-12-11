@@ -16,7 +16,7 @@ mkdir -p "$EVID"
 source "$ROOT/scripts/lib-srv6-evpn.sh"
 
 cleanup() {
-  for n in pe1 p1 pe2; do "$ROOT/scripts/stop-ne.sh" "$n" >/dev/null 2>&1; rm -rf "/var/lib/whitebox/$n"; done
+  for n in pe1 p1 pe2; do "$ROOT/scripts/stop-ne.sh" "$n" >/dev/null 2>&1; rm -rf "/var/lib/whitebox/$n" "/var/log/whitebox/$n"; done
   ip netns del ce1 2>/dev/null; ip netns del ce2 2>/dev/null
   ip link del lbr1 2>/dev/null; ip link del lbr2 2>/dev/null
 }
