@@ -55,6 +55,9 @@ def cp_paths(name: str) -> dict:
         "api": f"/run/vpp/{name}-api.sock",
         "runtime": f"/run/vpp/{name}",
         "app_ns": f"/run/vpp/{name}/app_ns_sockets/default",
+        # zebra_vpp 的 VRF/SRv6 配置（管理面生成）与状态（display 读取）
+        "zvpp_conf": f"/var/run/frr/{name}/zebra_vpp.conf",
+        "zvpp_status": f"/var/run/frr/{name}/zebra_vpp.status.json",
     }
 
 
@@ -230,7 +233,10 @@ def _start_frr_cpbridge(name: str, log_dir: Path) -> list[int]:
     paths = cp_paths(name)
     vcl = _write_vcl_conf(log_dir, name)
     base_env = dict(os.environ)
-    base_env.update({"CPB_SOCKET": paths["cpb"], "VPP_API_SOCKET": paths["api"]})
+    base_env.update({"CPB_SOCKET": paths["cpb"], "VPP_API_SOCKET": paths["api"],
+                     "ZVPP_CONF": paths["zvpp_conf"], "ZVPP_STATUS": paths["zvpp_status"]})
+    if not Path(paths["zvpp_conf"]).exists():
+        Path(paths["zvpp_conf"]).write_text("# zebra_vpp: VRF / SRv6（由管理面生成）\n", encoding="utf-8")
     pids = []
     for daemon in _frr_daemons():
         if daemon == "vrrpd":
@@ -465,7 +471,7 @@ def start(profile_name: str, name: str, foreground: bool) -> None:
     shell = Shell(node)
     startup_file = root / "startup-config.json"
     restored = False
-    cmds = bootstrap_lines(profile.name)
+    cmds = bootstrap_lines(profile.name, datapath)
     if os.environ.get("NE_FACTORY_RESET") != "1" and startup_file.exists():
         saved = json.loads(startup_file.read_text(encoding="utf-8"))
         if saved.get("profile") == profile.name and saved.get("applied_cli"):
@@ -502,6 +508,24 @@ def start(profile_name: str, name: str, foreground: bool) -> None:
         stop(name)
 
 
+def _ne_pids(name: str) -> list[int]:
+    proc = subprocess.run(["ps", "-eo", "pid,cmd"], capture_output=True, text=True)
+    out = []
+    for line in (proc.stdout or "").splitlines():
+        f = line.split()
+        if len(f) < 2 or not f[0].isdigit() or int(f[0]) == os.getpid():
+            continue
+        prog = os.path.basename(f[1])
+        args = " " + " ".join(f[1:]) + " "
+        # 只认网元自己的进程：FRR 守护进程（-N 名称）与 VPP（本网元的配置/套接字）
+        if f[1].startswith("/usr/lib/frr/") and f" -N {name} " in args:
+            out.append(int(f[0]))
+        elif prog == "vpp" and (f"/run/vpp/{name}.sock" in args
+                                or f"/var/log/whitebox/{name}/startup.conf" in args):
+            out.append(int(f[0]))
+    return out
+
+
 def stop(name: str) -> None:
     root = Path("/var/lib/whitebox") / name
     runtime_path = root / "runtime.json"
@@ -513,23 +537,22 @@ def stop(name: str) -> None:
         for fpid in runtime.get("frr_pids") or []:
             subprocess.run(["kill", str(fpid)], check=False)
         if runtime.get("cp_netns"):
-            subprocess.run(["pkill", "-f", f"-N {name} "], check=False)
+            subprocess.run(["pkill", "-f", f"^/usr/lib/frr/[a-z0-9]+ -N {name} "], check=False)
             subprocess.run(["ip", "netns", "del", runtime["cp_netns"]], check=False)
         sup = runtime.get("supervisor_pid")
         if sup and sup != os.getpid():
             subprocess.run(["kill", str(sup)], check=False)
-    subprocess.run(["pkill", "-f", f"/usr/lib/frr/.* -N {name}"], check=False)
-    # pkill -f 正则不一定按上面工作，再按命令行精确扫一次。
-    proc = subprocess.run(["ps", "-eo", "pid,cmd"], capture_output=True, text=True)
-    for line in (proc.stdout or "").splitlines():
-        if (
-            f"-N {name}" in line
-            or f"/run/vpp/{name}.sock" in line
-            or f"/var/log/whitebox/{name}/startup.conf" in line
-        ):
-            pid = line.split()[0]
-            if pid.isdigit() and int(pid) != os.getpid():
-                subprocess.run(["kill", pid], check=False)
+    subprocess.run(["pkill", "-f", f"^/usr/lib/frr/[a-z0-9]+ -N {name} "], check=False)
+    # pkill -f 正则不一定按上面工作，再按命令行精确扫一次；
+    # 等进程真正退出（否则紧接着重启会撞 pid 文件锁），超时后 SIGKILL。
+    for attempt in range(20):
+        pids = _ne_pids(name)
+        if not pids:
+            break
+        sig = "-KILL" if attempt >= 16 else "-TERM"
+        for pid in pids:
+            subprocess.run(["kill", sig, str(pid)], check=False, capture_output=True)
+        time.sleep(0.5)
     sock = Path(f"/run/vpp/{name}.sock")
     if sock.exists():
         sock.unlink()

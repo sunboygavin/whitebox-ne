@@ -4,7 +4,7 @@
 FRR_SRC ?= /usr/src/frr
 MODULEDIR ?= /usr/lib/frr/modules
 CFLAGS ?= -O2 -g
-CFLAGS += -fPIC -Wall -I../include
+override CFLAGS += -fPIC -Wall -I../include
 FRR_CFLAGS = -DHAVE_CONFIG_H -I$(FRR_SRC) -I$(FRR_SRC)/lib -I$(FRR_SRC)/include
 
 all: zebra_vpp.so
@@ -12,11 +12,14 @@ all: zebra_vpp.so
 vppapi.o: vppapi.c vppapi.h
 	$(CC) $(CFLAGS) -c $< -o $@
 
-zebra_vpp.o: zebra_vpp.c vppapi.h ../include/cpbridge_proto.h
+zebra_vpp.o: zebra_vpp.c zebra_vpp.h vppapi.h ../include/cpbridge_proto.h
 	$(CC) $(CFLAGS) $(FRR_CFLAGS) -c $< -o $@
 
-zebra_vpp.so: zebra_vpp.o vppapi.o
-	$(CC) -shared -o $@ $^ -lvapiclient -lvppinfra -lpthread
+zebra_vpp_srv6.o: zebra_vpp_srv6.c zebra_vpp.h vppapi.h ../include/cpbridge_proto.h
+	$(CC) $(CFLAGS) $(FRR_CFLAGS) -c $< -o $@
+
+zebra_vpp.so: zebra_vpp.o zebra_vpp_srv6.o vppapi.o
+	$(CC) -shared -o $@ $^ $(LDFLAGS) -lvapiclient -lvppinfra -lpthread
 
 install: zebra_vpp.so
 	install -D -m 0644 zebra_vpp.so $(DESTDIR)$(MODULEDIR)/zebra_vpp.so

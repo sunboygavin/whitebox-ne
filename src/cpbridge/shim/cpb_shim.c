@@ -105,6 +105,7 @@ static int (*real_connect)(int, const struct sockaddr *, socklen_t);
 static int (*real_setsockopt)(int, int, int, const void *, socklen_t);
 static int (*real_getsockopt)(int, int, int, void *, socklen_t *);
 static int (*real_getsockname)(int, struct sockaddr *, socklen_t *);
+static int (*real_getpeername)(int, struct sockaddr *, socklen_t *);
 static ssize_t (*real_recv)(int, void *, size_t, int);
 static ssize_t (*real_send)(int, const void *, size_t, int);
 
@@ -132,6 +133,7 @@ static void resolve(void)
 	real_setsockopt = dlsym(RTLD_NEXT, "setsockopt");
 	real_getsockopt = dlsym(RTLD_NEXT, "getsockopt");
 	real_getsockname = dlsym(RTLD_NEXT, "getsockname");
+	real_getpeername = dlsym(RTLD_NEXT, "getpeername");
 	real_recv = dlsym(RTLD_NEXT, "recv");
 	real_send = dlsym(RTLD_NEXT, "send");
 }
@@ -506,13 +508,50 @@ SHIM_EXPORT int bind(int fd, const struct sockaddr *sa, socklen_t len)
 	return 0;
 }
 
+/*
+ * VCL（VPP 会话层）上的 TCP：非阻塞 connect 之后，VPP 的"已连接"事件可能晚于
+ * 应用的第一次读到达，这时 read 返回 ENOTCONN，bgpd 会当作致命错误重建会话
+ * （日志 "bgp_read_packet error: Transport endpoint is not connected"）。
+ * connect 后短时间内的 ENOTCONN 改报 EAGAIN，让应用按"暂无数据"重新等待。
+ */
+#define SHIM_MAX_TRACK_FD 65536
+static uint32_t conn_sec[SHIM_MAX_TRACK_FD];
+
+static uint32_t now_sec(void)
+{
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (uint32_t)ts.tv_sec + 1;
+}
+
+static void note_connect(int fd)
+{
+	if (fd >= 0 && fd < SHIM_MAX_TRACK_FD)
+		conn_sec[fd] = now_sec();
+}
+
+static ssize_t fix_notconn(int fd, ssize_t rv)
+{
+	if (rv < 0 && errno == ENOTCONN && fd >= 0 && fd < SHIM_MAX_TRACK_FD &&
+	    conn_sec[fd] && now_sec() - conn_sec[fd] <= 10 &&
+	    getenv("CPB_SHIM_TCP_SOFTOPTS")) {
+		errno = EAGAIN;
+		usleep(1000);
+	}
+	return rv;
+}
+
 SHIM_EXPORT int connect(int fd, const struct sockaddr *sa, socklen_t len)
 {
 	struct shim_sock *s;
 	resolve();
 	s = get(fd);
-	if (!s)
-		return real_connect(fd, sa, len);
+	if (!s) {
+		int rv = real_connect(fd, sa, len);
+		if (rv == 0 || errno == EINPROGRESS)
+			note_connect(fd);
+		return rv;
+	}
 	if (sa->sa_family == AF_INET) {
 		const struct sockaddr_in *in = (const void *)sa;
 		memset(s->raddr, 0, 16);
@@ -637,21 +676,19 @@ SHIM_EXPORT int getsockopt(int fd, int level, int name, void *val,
 		if (rv == 0 && level == SOL_SOCKET && name == SO_ERROR && val &&
 		    *(int *)val == 0 && getenv("CPB_SHIM_TCP_SOFTOPTS")) {
 			int i;
+			/* 以对端地址可取（连接真正建立）为准；绑了源地址
+			 * （update-source）时本端地址一开始就有，不能作依据 */
 			for (i = 0; i < 300; i++) {
 				struct sockaddr_storage ss;
 				socklen_t sl = sizeof(ss);
+
 				memset(&ss, 0, sizeof(ss));
-				if (real_getsockname(fd, (void *)&ss, &sl) < 0)
+				if (real_getpeername(fd, (void *)&ss, &sl) == 0 &&
+				    (ss.ss_family == AF_INET ||
+				     ss.ss_family == AF_INET6))
 					break;
-				if (ss.ss_family == AF_INET &&
-				    ((struct sockaddr_in *)&ss)->sin_addr.s_addr)
-					break;
-				if (ss.ss_family == AF_INET6 &&
-				    !IN6_IS_ADDR_UNSPECIFIED(
-					    &((struct sockaddr_in6 *)&ss)->sin6_addr))
-					break;
-				if (ss.ss_family != AF_INET &&
-				    ss.ss_family != AF_INET6)
+				if (errno != ENOTCONN && errno != EINPROGRESS &&
+				    errno != EAGAIN)
 					break;
 				usleep(10000);
 			}
@@ -1096,7 +1133,7 @@ SHIM_EXPORT ssize_t recv(int fd, void *buf, size_t len, int flags)
 	struct shim_sock *s = get(fd);
 	resolve();
 	if (!s)
-		return real_recv(fd, buf, len, flags);
+		return fix_notconn(fd, real_recv(fd, buf, len, flags));
 	return recvfrom(fd, buf, len, flags, NULL, NULL);
 }
 
@@ -1157,11 +1194,17 @@ SHIM_EXPORT int ppoll(struct pollfd *fds, nfds_t nfds,
  * 不接管这个符号，bgpd 对 VPP host stack 会话的读会落到 libc 上失败（EBADF）。
  * 这里转回 read()，由后面的 VCL 处理。
  */
+static ssize_t (*next_read)(int, void *, size_t);
+
+SHIM_EXPORT ssize_t read(int fd, void *buf, size_t nbytes)
+{
+	if (!next_read)
+		next_read = dlsym(RTLD_NEXT, "read");
+	return fix_notconn(fd, next_read(fd, buf, nbytes));
+}
+
 SHIM_EXPORT ssize_t __read_chk(int fd, void *buf, size_t nbytes, size_t buflen)
 {
-	static ssize_t (*real_read)(int, void *, size_t);
 	(void)buflen;
-	if (!real_read)
-		real_read = dlsym(RTLD_NEXT, "read");
-	return real_read(fd, buf, nbytes);
+	return read(fd, buf, nbytes);
 }

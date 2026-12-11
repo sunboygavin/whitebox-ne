@@ -9,7 +9,7 @@ import shlex
 import sys
 from pathlib import Path
 
-from . import cmdtree
+from . import cmdtree, frrmap
 from .backend import CommandError, LiveBackend
 from .node import Node, prefix_len
 from .profile import FeatureDisabled, load_profile
@@ -50,6 +50,20 @@ class Shell:
             return f"[{name}-segment-routing-ipv6]"
         if v == "locator":
             return f"[{name}-locator-{self.ctx.get('locator')}]"
+        if v == "vpn":
+            return f"[{name}-vpn-instance-{self.ctx.get('vrf')}]"
+        if v == "vpn-af":
+            return f"[{name}-vpn-instance-{self.ctx.get('vrf')}-af-ipv4]"
+        if v == "sr-sl":
+            return f"[{name}-segment-routing-ipv6-segment-list-{self.ctx.get('sl')}]"
+        if v == "te-policy":
+            return f"[{name}-segment-routing-ipv6-policy-{self.ctx.get('te')}]"
+        if v == "te-cp":
+            return f"[{name}-segment-routing-ipv6-policy-{self.ctx.get('te')}-path]"
+        if v == "bgp-evpn":
+            return f"[{name}-bgp-af-evpn]"
+        if v == "route-policy":
+            return f"[{name}-route-policy]"
         if v == "bfd":
             return f"[{name}-bfd]"
         if v == "bfd-sess":
@@ -90,23 +104,26 @@ class Shell:
         self.node.save()
 
     # ----- VRP 在线帮助 / 补全 / 缩写 -----
+    def gview(self, view: str | None = None) -> str | None:
+        return frrmap.gen_view(view or self.view, self.ctx)
+
     def help(self, line: str) -> str:
         """line 以 ? 结尾：dis? 列关键字，display ? 列下一级"""
-        return cmdtree.format_help(cmdtree.help_lines(self.view, line))
+        return cmdtree.format_help(cmdtree.help_lines(self.view, line, self.gview()))
 
     def complete(self, line: str) -> list[str]:
-        return cmdtree.complete(self.view, line)
+        return cmdtree.complete(self.view, line, self.gview())
 
     def _resolve(self, line: str) -> tuple[str, str]:
         """在当前视图展开缩写；当前视图不认识时按 VRP 习惯到上级视图找，找到就退回那一级执行。"""
-        text, err = cmdtree.expand(self.view, line)
+        text, err = cmdtree.expand(self.view, line, self.gview())
         if not err:
             return text, ""
         if self.view in ("user",):
             return line, err
         for depth in range(len(self.stack) - 2, 0, -1):
             parent = self.stack[depth]
-            ptext, perr = cmdtree.expand(parent, line)
+            ptext, perr = cmdtree.expand(parent, line, self.gview(parent))
             if not perr:
                 self.stack = self.stack[: depth + 1]
                 return ptext, ""
@@ -120,6 +137,9 @@ class Shell:
         line, err = self._resolve(line)
         if err:
             return err
+        gen = self._gen_exec(line)
+        if gen is not None:
+            return gen
         if line == "save":
             self.node.write_startup()
             return "Info: 当前配置已写入启动配置，重启后按此恢复"
@@ -152,6 +172,11 @@ class Shell:
         parts = shlex.split(line)
         if not parts:
             return ""
+        handled = self._srv6_evpn(parts)
+        if handled is not None:
+            if not handled.startswith("Error:"):
+                self.node.save()
+            return handled
         if parts[0] == "sysname" and len(parts) >= 2:
             self.node.sysname = parts[1]
             self.node.save()
@@ -786,6 +811,190 @@ class Shell:
         n.save()
         return ""
 
+    def _gen_exec(self, line: str) -> str | None:
+        """原生命令树没有、由 FRR 命令生成的华为命令：还原成 FRR 命令经 vtysh 执行"""
+        tokens = line.split()
+        m = cmdtree.walk(self.view, tokens, self.gview())
+        node = m.node
+        if not m.ok or node is None or not node.terminal or node.native or not node.gen:
+            return None
+        idx, hw = node.gen[0]
+        frr_cmd = frrmap.render(idx, hw, m.expanded, area=self.ctx.get("area", ""))
+        b = self.node.backend
+        if frrmap.is_show(idx):
+            return frrmap.translate_error(b.vtysh(frr_cmd), line)
+        if self.view == "user":
+            return "Error: 请先进入 system-view"
+        ctx_lines = frrmap.frr_context(self.node, self.view, self.ctx)
+        try:
+            out = b.frr_set(*ctx_lines, frr_cmd)
+        except CommandError as exc:
+            return frrmap.translate_error(str(exc), line)
+        new_view = frrmap.entering(self.view, line)
+        if new_view:
+            if new_view == "keychain":
+                self.ctx["keychain"] = tokens[-1]
+            elif new_view == "keychain-key":
+                self.ctx["key"] = tokens[-1]
+            elif new_view == "nexthop-group":
+                self.ctx["nhg"] = tokens[-1]
+            elif new_view == "bfd-profile":
+                self.ctx["bfd_profile"] = tokens[-1]
+            self.stack.append(new_view)
+        self.node.gen_lines.append({"ctx": ctx_lines, "frr": frr_cmd, "hw": line})
+        self.node.save()
+        return frrmap.translate_error(out, line) if out.strip().startswith("%") else ""
+
+    def _srv6_evpn(self, parts: list[str]) -> str | None:
+        """L3EVPN/L3VPN over SRv6（BE/TE）相关华为命令。不是这些命令返回 None。"""
+        n = self.node
+        v = self.view
+        undo = parts[0] == "undo"
+        b = parts[1:] if undo else parts
+        if not b:
+            return None
+
+        def arg(key: str, default: str = "") -> str:
+            return b[b.index(key) + 1] if key in b and b.index(key) + 1 < len(b) else default
+
+        # ---- VPN 实例
+        if v == "system" and b[:2] == ["ip", "vpn-instance"] and len(b) >= 3 and not undo:
+            n.vpn_instance(b[2])
+            self.ctx["vrf"] = b[2]
+            self.stack.append("vpn")
+            return ""
+        if v in ("vpn", "vpn-af") and b[0] == "ipv4-family" and not undo:
+            self.stack.append("vpn-af")
+            return ""
+        if v in ("vpn", "vpn-af") and b[0] == "route-distinguisher" and len(b) >= 2:
+            n.vpn_rd(self.ctx["vrf"], "" if undo else b[1])
+            return ""
+        if v in ("vpn", "vpn-af") and b[0] == "vpn-target" and len(b) >= 2:
+            rts = [x for x in b[1:] if ":" in x]
+            direction = next((x for x in b[1:] if x in ("both", "export-extcommunity", "import-extcommunity")), "both")
+            n.vpn_target(self.ctx["vrf"], rts, direction, evpn="evpn" in b)
+            return ""
+        if v == "vpn-af" and b[:2] == ["import", "route-policy"] and len(b) >= 3:
+            n.vpn_import_policy(self.ctx["vrf"], "" if undo else b[2])
+            return ""
+        # ---- 接口
+        if v == "interface" and b[:3] == ["ip", "binding", "vpn-instance"] and len(b) >= 4:
+            n.bind_vpn(self.ctx["spec"], b[3])
+            return "Info: 接口绑定 VPN 后原 IP 地址已删除，请重新配置"
+        if v == "interface" and b[:3] == ["isis", "ipv6", "enable"]:
+            pid = b[3] if len(b) > 3 else (n.isis or {}).get("id", "1")
+            n.isis_ipv6_if(self.ctx["spec"], pid)
+            return ""
+        # ---- segment-routing ipv6
+        if v == "srv6" and b[:2] == ["encapsulation", "source-address"] and len(b) >= 3:
+            n.srv6_encap_source(b[2])
+            return ""
+        if v == "srv6" and b[0] == "locator" and "ipv6-prefix" in b and not undo:
+            pfx = arg("ipv6-prefix")
+            plen = int(b[b.index("ipv6-prefix") + 2]) if len(b) > b.index("ipv6-prefix") + 2 else 64
+            n.srv6_locator(b[1], pfx, plen, int(arg("static", "0") or 0))
+            self.ctx["locator"] = b[1]
+            self.stack.append("locator")
+            return ""
+        if v == "locator" and b[0] == "opcode" and len(b) >= 3 and \
+                self.ctx.get("locator") in n._sx()["locators"]:
+            n.srv6_opcode(self.ctx["locator"], b[1], b[2], arg("vpn-instance"), psp="psp" in b)
+            return ""
+        if v == "srv6" and b[0] == "segment-list" and len(b) >= 2 and not undo:
+            n.srv6_segment_list(b[1])
+            self.ctx["sl"] = b[1]
+            self.stack.append("sr-sl")
+            return ""
+        if v == "sr-sl" and b[0] == "index" and len(b) >= 2:
+            n.srv6_sl_index(self.ctx["sl"], int(b[1]), arg("ipv6") or "::", undo=undo)
+            return ""
+        if v == "srv6" and b[:2] == ["srv6-te", "policy"] and len(b) >= 3:
+            if undo:
+                n.undo_te_policy(b[2])
+                return ""
+            n.srv6_te_policy(b[2], arg("endpoint"), int(arg("color", "0")))
+            self.ctx["te"] = b[2]
+            self.stack.append("te-policy")
+            return ""
+        if v == "te-policy" and b[0] == "binding-sid" and len(b) >= 2:
+            n.srv6_te_bsid(self.ctx["te"], b[1])
+            return ""
+        if v == "te-policy" and b[:2] == ["candidate-path", "preference"] and len(b) >= 3:
+            if undo:
+                n.srv6_te_candidate(self.ctx["te"], int(b[2]), undo=True)
+                return ""
+            n.srv6_te_candidate(self.ctx["te"], int(b[2]))
+            self.ctx["te_pref"] = int(b[2])
+            self.stack.append("te-cp")
+            return ""
+        if v == "te-cp" and b[0] == "segment-list" and len(b) >= 2:
+            n.srv6_te_candidate(self.ctx["te"], self.ctx["te_pref"], b[1], int(arg("weight", "1")), undo=undo)
+            return ""
+        # ---- IS-IS 发布 locator
+        if v == "isis" and b[:3] == ["segment-routing", "ipv6", "locator"] and len(b) >= 4:
+            n.isis_srv6_locator(b[3], undo=undo)
+            return ""
+        if v == "isis" and b[:2] == ["ipv6", "enable"]:
+            return ""  # 单拓扑：接口上 isis ipv6 enable 即发布 IPv6
+        # ---- BGP
+        if v == "bgp" and b[0] == "peer" and len(b) >= 4 and b[2] == "connect-interface":
+            n.bgp_connect_interface(b[1], b[3])
+            return ""
+        if v == "bgp" and b[:2] == ["l2vpn-family", "evpn"] and not undo:
+            n.require("evpn")
+            self.stack.append("bgp-evpn")
+            return ""
+        if v == "bgp-evpn" and b[0] == "peer" and len(b) >= 3 and b[2] == "enable":
+            n.bgp_evpn_peer(b[1], enable=not undo)
+            return ""
+        if v == "bgp-evpn" and b[0] == "peer" and "advertise" in b and "encap-type" in b:
+            return ""  # SRv6 封装由 VPN 实例的 segment-routing ipv6 ... evpn 决定
+        vrf = (self.ctx.get("bgp_af") or "")[4:] if (self.ctx.get("bgp_af") or "").startswith("vpn-") else ""
+        if v == "bgp-af" and vrf:
+            if b[0] == "import-route" and len(b) >= 2:
+                if undo:
+                    n.bgp_vpn_set(vrf, undo_import=b[1])
+                else:
+                    n.bgp_vpn_set(vrf, imports=[b[1]])
+                return ""
+            if b[:2] == ["advertise", "l2vpn"]:
+                n.bgp_vpn_set(vrf, advertise_evpn=not undo)
+                return ""
+            if b[:3] == ["segment-routing", "ipv6", "locator"] and len(b) >= 4:
+                n.bgp_vpn_set(vrf, locator="" if undo else b[3])
+                return ""
+            if b[:3] == ["segment-routing", "ipv6", "best-effort"]:
+                n.bgp_vpn_set(vrf, be=not undo)
+                return ""
+            if b[:3] == ["segment-routing", "ipv6", "traffic-engineer"]:
+                n.bgp_vpn_set(vrf, te=not undo)
+                return ""
+        # ---- route-policy（颜色）
+        if v == "system" and b[0] == "route-policy" and len(b) >= 4 and not undo:
+            rp = n.route_policies.setdefault(b[1], {"nodes": {}, "color": 0})
+            node_id = b[b.index("node") + 1] if "node" in b else "10"
+            rp["nodes"].setdefault(node_id, {"action": b[2], "apply": [], "match": []})
+            self.ctx["rp"] = b[1]
+            self.ctx["rp_node"] = node_id
+            n.backend.frr_set(f"route-map {b[1]} {b[2]} {node_id}", "exit")
+            self.stack.append("route-policy")
+            return ""
+        if v == "route-policy" and b[:2] == ["apply", "extcommunity"] and "color" in b:
+            raw = arg("color")
+            color = int(raw.split(":")[-1])
+            rp = n.route_policies[self.ctx["rp"]]
+            rp["color"] = 0 if undo else color
+            node = rp["nodes"][self.ctx["rp_node"]]
+            node["apply"] = [a for a in node["apply"] if not a.startswith("color")] + ([] if undo else [f"color {color}"])
+            act = node["action"]
+            n.backend.frr_set(f"route-map {self.ctx['rp']} {act} {self.ctx['rp_node']}",
+                              ("no " if undo else "") + f"set sr-te color {color}", "exit")
+            for name, vv in n.vrfs.items():
+                if vv.get("import_policy") == self.ctx["rp"]:
+                    n.vpn_import_policy(name, self.ctx["rp"])
+            return ""
+        return None
+
     def _bgp_af(self, parts: list[str]) -> str:
         n = self.node
         af = self.ctx.get("bgp_af", "ipv4")
@@ -1061,6 +1270,27 @@ class Shell:
         proto_map = {"ospf": "ospf", "bgp": "bgp", "isis": "isis", "static": "static",
                      "direct": "connected", "rip": "rip"}
         w = what.split()
+        if n.cpbridge and what in ("segment-routing ipv6 local-sid", "srv6 local-sid"):
+            return n.display_local_sids() + "\n---- VPP ----\n" + b.vpp("show sr localsids")
+        if w[:2] == ["srv6-te", "policy"]:
+            return n.display_te_policies(w[2] if len(w) > 2 else "")
+        if w[:2] == ["srv6-te", "steering"]:
+            return n.display_steering() + "\n---- VPP ----\n" + b.vpp("show sr steering-policies")
+        if w[:3] == ["bgp", "evpn", "peer"]:
+            return b.vtysh("show bgp l2vpn evpn summary")
+        if w[:3] == ["bgp", "evpn", "all"]:
+            return b.vtysh("show bgp l2vpn evpn route type prefix")
+        if w[:3] == ["ip", "routing-table", "vpn-instance"] and len(w) >= 4:
+            return b.vtysh(f"show ip route vrf {w[3]}")
+        if w[:2] == ["ip", "vpn-instance"]:
+            rows = [f"{'VPN-Instance':<16}{'RD':<16}{'Table':<8}{'Mode':<8}{'Color':<7}Interfaces"]
+            for name, v in n.vrfs.items():
+                ifs = ",".join(k for k, st in n.ifs.items() if st.get("vrf") == name)
+                rows.append(f"{name:<16}{v.get('rd') or '-':<16}{v.get('table') or '-':<8}"
+                            f"{v.get('mode') or '-':<8}{v.get('color') or '-':<7}{ifs}")
+            if len(w) > 2 and w[2] == "verbose":
+                rows.append(b.vtysh("show vrf"))
+            return "\n".join(rows)
         if w[:2] == ["ip", "routing-table"] and len(w) >= 4 and w[2] == "protocol":
             return b.vtysh(f"show ip route {proto_map.get(w[3], w[3])}")
         if w[:2] == ["ip", "routing-table"] and len(w) == 3 and w[2] == "statistics":

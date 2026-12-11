@@ -1,0 +1,533 @@
+diff --git a/bgpd/bgp_attr.c b/bgpd/bgp_attr.c
+index 250dca7..6b2973f 100644
+--- a/bgpd/bgp_attr.c
++++ b/bgpd/bgp_attr.c
+@@ -4325,7 +4325,8 @@ bgp_size_t bgp_packet_attribute(struct bgp *bgp, struct peer *peer,
+ 	}
+ 
+ 	/* SRv6 Service Information Attribute. */
+-	if ((afi == AFI_IP || afi == AFI_IP6) && safi == SAFI_MPLS_VPN) {
++	if (((afi == AFI_IP || afi == AFI_IP6) && safi == SAFI_MPLS_VPN) ||
++	    (afi == AFI_L2VPN && safi == SAFI_EVPN)) {
+ 		if (attr->srv6_l3vpn) {
+ 			uint8_t subtlv_len =
+ 				BGP_PREFIX_SID_SRV6_L3_SERVICE_SID_STRUCTURE_LENGTH
+diff --git a/bgpd/bgp_evpn.c b/bgpd/bgp_evpn.c
+index 16b7dc3..98fe85b 100644
+--- a/bgpd/bgp_evpn.c
++++ b/bgpd/bgp_evpn.c
+@@ -728,6 +728,30 @@ static void build_evpn_type5_route_extcomm(struct bgp *bgp_vrf,
+ 	struct ecommunity *old_ecom;
+ 	struct list *vrf_export_rtl = NULL;
+ 
++	if (bgp_evpn_vrf_is_srv6(bgp_vrf)) {
++		/* SRv6: the SRv6 L3 Service TLV carries the service; only
++		 * the route targets are attached (no VXLAN encap, no RMAC).
++		 */
++		struct ecommunity *base = NULL;
++
++		old_ecom = bgp_attr_get_ecommunity(attr);
++		if (old_ecom) {
++			base = ecommunity_dup(old_ecom);
++			if (!old_ecom->refcnt)
++				ecommunity_free(&old_ecom);
++		}
++		for (ALL_LIST_ELEMENTS(bgp_vrf->vrf_export_rtl, node, nnode,
++				       ecom)) {
++			if (!base)
++				base = ecommunity_dup(ecom);
++			else
++				base = ecommunity_merge(base, ecom);
++		}
++		if (base)
++			bgp_attr_set_ecommunity(attr, base);
++		return;
++	}
++
+ 	/* Encap */
+ 	tnl_type = BGP_ENCAP_TYPE_VXLAN;
+ 	memset(&ecom_encap, 0, sizeof(ecom_encap));
+@@ -1206,6 +1230,31 @@ static struct bgp_path_info *bgp_evpn_route_get_local_path(
+ 	return local_pi;
+ }
+ 
++static int delete_evpn_type5_route(struct bgp *bgp_vrf,
++				   struct prefix_evpn *evp);
++
++/* afi of the IP prefix carried in a type-5 route */
++static afi_t evpn_type5_ip_afi(const struct prefix_evpn *evp)
++{
++	return is_evpn_prefix_ipaddr_v4(evp) ? AFI_IP : AFI_IP6;
++}
++
++/* SRv6 mode: the NLRI label field carries the transposed SID function */
++static mpls_label_t evpn_srv6_type5_label(struct bgp *bgp_vrf,
++					  struct bgp_dest *dest)
++{
++	const struct prefix_evpn *evp =
++		(const struct prefix_evpn *)bgp_dest_get_prefix(dest);
++	afi_t afi = evpn_type5_ip_afi(evp);
++
++	mpls_label_t label = MPLS_INVALID_LABEL;
++
++	/* same encoding as the VPN SAFI (bottom-of-stack set, value << 4) */
++	encode_label(bgp_vrf->vpn_policy[afi].tovpn_sid_transpose_label,
++		     &label);
++	return label;
++}
++
+ static int update_evpn_type5_route_entry(struct bgp *bgp_evpn,
+ 					 struct bgp *bgp_vrf, afi_t afi,
+ 					 safi_t safi, struct bgp_dest *dest,
+@@ -1246,7 +1295,10 @@ static int update_evpn_type5_route_entry(struct bgp *bgp_evpn,
+ 
+ 		/* Type-5 routes advertise the L3-VNI */
+ 		bgp_path_info_extra_get(pi);
+-		vni2label(bgp_vrf->l3vni, &label);
++		if (bgp_evpn_vrf_is_srv6(bgp_vrf))
++			label = evpn_srv6_type5_label(bgp_vrf, dest);
++		else
++			vni2label(bgp_vrf->l3vni, &label);
+ 		memcpy(&pi->extra->label, &label, sizeof(label));
+ 		pi->extra->num_labels = 1;
+ 
+@@ -1255,6 +1307,20 @@ static int update_evpn_type5_route_entry(struct bgp *bgp_evpn,
+ 	} else {
+ 
+ 		tmp_pi = local_pi;
++		if (bgp_evpn_vrf_is_srv6(bgp_vrf)) {
++			/* the SID function (transposed into the label) may
++			 * have been re-allocated
++			 */
++			label = evpn_srv6_type5_label(bgp_vrf, dest);
++			bgp_path_info_extra_get(tmp_pi);
++			if (tmp_pi->extra->label[0] != label) {
++				tmp_pi->extra->label[0] = label;
++				tmp_pi->extra->num_labels = 1;
++				*route_changed = 1;
++				bgp_path_info_set_flag(dest, tmp_pi,
++						       BGP_PATH_ATTR_CHANGED);
++			}
++		}
+ 		if (!attrhash_cmp(tmp_pi->attr, attr)) {
+ 
+ 			/* attribute changed */
+@@ -1305,6 +1371,71 @@ static int update_evpn_type5_route(struct bgp *bgp_vrf, struct prefix_evpn *evp,
+ 		bgp_attr_default_set(&attr, bgp_vrf, BGP_ORIGIN_IGP);
+ 	}
+ 
++	if (bgp_evpn_vrf_is_srv6(bgp_vrf)) {
++		afi_t ip_afi = evpn_type5_ip_afi(evp);
++		struct bgp_attr_srv6_l3vpn *l3;
++		struct prefix *nh = &bgp_vrf->vpn_policy[ip_afi].tovpn_nexthop;
++
++		/* no SID yet (locator chunk not received / sid not
++		 * configured): nothing usable to advertise
++		 */
++		if (!bgp_vrf->vpn_policy[ip_afi].tovpn_sid ||
++		    !bgp_vrf->vpn_policy[ip_afi].tovpn_sid_locator) {
++			if (!src_attr)
++				aspath_unintern(&attr.aspath);
++			delete_evpn_type5_route(bgp_vrf, evp);
++			return 0;
++		}
++
++		attr.nexthop.s_addr = INADDR_ANY;
++		attr.mp_nexthop_global_in.s_addr = INADDR_ANY;
++		memset(&attr.mp_nexthop_global, 0, sizeof(struct in6_addr));
++		if (CHECK_FLAG(bgp_vrf->vpn_policy[ip_afi].flags,
++			       BGP_VPN_POLICY_TOVPN_NEXTHOP_SET) &&
++		    nh->family == AF_INET6)
++			attr.mp_nexthop_global = nh->u.prefix6;
++		attr.mp_nexthop_len = BGP_ATTR_NHLEN_IPV6_GLOBAL;
++		attr.flag &= ~ATTR_FLAG_BIT(BGP_ATTR_NEXT_HOP);
++		memset(&attr.rmac, 0, sizeof(attr.rmac));
++		memset(&attr.evpn_overlay, 0, sizeof(attr.evpn_overlay));
++
++		l3 = XCALLOC(MTYPE_BGP_SRV6_L3VPN,
++			     sizeof(struct bgp_attr_srv6_l3vpn));
++		l3->sid_flags = 0x00;
++		l3->endpoint_behavior = 0xffff;
++		l3->loc_block_len = BGP_PREFIX_SID_SRV6_LOCATOR_BLOCK_LENGTH;
++		l3->loc_node_len = BGP_PREFIX_SID_SRV6_LOCATOR_NODE_LENGTH;
++		l3->func_len = BGP_PREFIX_SID_SRV6_FUNCTION_LENGTH;
++		l3->arg_len = BGP_PREFIX_SID_SRV6_ARGUMENT_LENGTH;
++		l3->transposition_len =
++			BGP_PREFIX_SID_SRV6_TRANSPOSITION_LENGTH;
++		l3->transposition_offset =
++			BGP_PREFIX_SID_SRV6_TRANSPOSITION_OFFSET;
++		memcpy(&l3->sid, bgp_vrf->vpn_policy[ip_afi].tovpn_sid_locator,
++		       sizeof(struct in6_addr));
++		attr.srv6_l3vpn = l3;
++		attr.srv6_vpn = NULL;
++
++		build_evpn_type5_route_extcomm(bgp_vrf, &attr);
++		dest = bgp_global_evpn_node_get(bgp_evpn->rib[afi][safi], afi,
++						safi,
++						(const struct prefix_evpn *)evp,
++						&bgp_vrf->vrf_prd);
++		assert(dest);
++		update_evpn_type5_route_entry(bgp_evpn, bgp_vrf, afi, safi,
++					      dest, &attr, &route_changed);
++		if (route_changed) {
++			bgp_process(bgp_evpn, dest, afi, safi);
++			bgp_dest_unlock_node(dest);
++		}
++		/* free the local copy unless it got interned */
++		if (attr.srv6_l3vpn == l3 && !l3->refcnt)
++			XFREE(MTYPE_BGP_SRV6_L3VPN, l3);
++		if (!src_attr)
++			aspath_unintern(&attr.aspath);
++		return 0;
++	}
++
+ 	/* Advertise Primary IP (PIP) is enabled, send individual
+ 	 * IP (default instance router-id) as nexthop.
+ 	 * PIP is disabled or vrr interface is not present
+@@ -2408,6 +2539,34 @@ bgp_create_evpn_bgp_path_info(struct bgp_path_info *parent_pi,
+ /*
+  * Install route entry into the VRF routing table and invoke route selection.
+  */
++#ifndef ECOMMUNITY_COLOR
++#define ECOMMUNITY_COLOR 0x0b /* RFC 9012 Color sub-type (opaque) */
++#endif
++
++/* Color extended community (RFC 9012) -> SR-TE color, unless a policy
++ * already set one. Used to steer SRv6 services into SRv6-TE policies.
++ */
++static void evpn_srv6_color_from_ecom(struct attr *attr)
++{
++	struct ecommunity *ecom = bgp_attr_get_ecommunity(attr);
++	uint32_t i;
++
++	if (!ecom || CHECK_FLAG(attr->flag, ATTR_FLAG_BIT(BGP_ATTR_SRTE_COLOR)))
++		return;
++	for (i = 0; i < ecom->size; i++) {
++		const uint8_t *p = ecom->val + i * ecom->unit_size;
++
++		if (p[0] == ECOMMUNITY_ENCODE_OPAQUE &&
++		    p[1] == ECOMMUNITY_COLOR) {
++			attr->srte_color = ((uint32_t)p[4] << 24) |
++					   ((uint32_t)p[5] << 16) |
++					   ((uint32_t)p[6] << 8) | p[7];
++			attr->flag |= ATTR_FLAG_BIT(BGP_ATTR_SRTE_COLOR);
++			return;
++		}
++	}
++}
++
+ static int install_evpn_route_entry_in_vrf(struct bgp *bgp_vrf,
+ 					   const struct prefix_evpn *evp,
+ 					   struct bgp_path_info *parent_pi)
+@@ -2424,6 +2583,7 @@ static int install_evpn_route_entry_in_vrf(struct bgp *bgp_vrf,
+ 	bool new_pi = false;
+ 	bool use_l3nhg = false;
+ 	bool is_l3nhg_active = false;
++	bool srv6 = false;
+ 	char buf1[INET6_ADDRSTRLEN];
+ 
+ 	memset(pp, 0, sizeof(struct prefix));
+@@ -2455,7 +2615,18 @@ static int install_evpn_route_entry_in_vrf(struct bgp *bgp_vrf,
+ 	 * make sure to set the flag for next hop attribute.
+ 	 */
+ 	attr = *parent_pi->attr;
+-	if (attr.evpn_overlay.type != OVERLAY_INDEX_GATEWAY_IP) {
++	srv6 = bgp_evpn_vrf_is_srv6(bgp_vrf) && parent_pi->attr->srv6_l3vpn &&
++	       evp->prefix.route_type == BGP_EVPN_IP_PREFIX_ROUTE;
++	if (srv6) {
++		/* SRv6 service: nexthop is the remote PE's IPv6 address,
++		 * resolved in the underlay (default) instance.
++		 */
++		attr.nexthop.s_addr = INADDR_ANY;
++		attr.flag &= ~ATTR_FLAG_BIT(BGP_ATTR_NEXT_HOP);
++		attr.mp_nexthop_len = BGP_ATTR_NHLEN_IPV6_GLOBAL;
++		memset(&attr.rmac, 0, sizeof(attr.rmac));
++		evpn_srv6_color_from_ecom(&attr);
++	} else if (attr.evpn_overlay.type != OVERLAY_INDEX_GATEWAY_IP) {
+ 		if (afi == AFI_IP6)
+ 			evpn_convert_nexthop_to_ipv6(&attr);
+ 		else {
+@@ -2533,8 +2704,35 @@ static int install_evpn_route_entry_in_vrf(struct bgp *bgp_vrf,
+ 		pi->uptime = monotime(NULL);
+ 	}
+ 
++	if (srv6) {
++		struct bgp_path_info_extra *extra = bgp_path_info_extra_get(pi);
++		struct bgp_attr_srv6_l3vpn *l3 = parent_pi->attr->srv6_l3vpn;
++
++		/* SID (+ label carrying the transposed function) */
++		extra->sid[0].sid = l3->sid;
++		extra->sid[0].loc_block_len = l3->loc_block_len;
++		extra->sid[0].loc_node_len = l3->loc_node_len;
++		extra->sid[0].func_len = l3->func_len;
++		extra->sid[0].arg_len = l3->arg_len;
++		extra->sid[0].transposition_len = l3->transposition_len;
++		extra->sid[0].transposition_offset = l3->transposition_offset;
++		extra->num_sids = 1;
++		if (parent_pi->extra) {
++			memcpy(&extra->label, &parent_pi->extra->label,
++			       sizeof(extra->label));
++			extra->num_labels = parent_pi->extra->num_labels;
++			/* the EVPN NLRI label is stored raw, without the
++			 * internal "valid" bit that SID transposition checks
++			 */
++			if (extra->num_labels)
++				bgp_set_valid_label(&extra->label[0]);
++		}
++		/* underlay nexthop lives in the EVPN (default) instance */
++		if (!extra->bgp_orig && bgp_get_evpn())
++			extra->bgp_orig = bgp_lock(bgp_get_evpn());
++		bgp_path_info_set_flag(dest, pi, BGP_PATH_ANNC_NH_SELF);
++	} else if (attr.evpn_overlay.type == OVERLAY_INDEX_GATEWAY_IP) {
+ 	/* Gateway IP nexthop should be resolved */
+-	if (attr.evpn_overlay.type == OVERLAY_INDEX_GATEWAY_IP) {
+ 		if (bgp_find_or_add_nexthop(bgp_vrf, bgp_vrf, afi, safi, pi,
+ 					    NULL, 0, NULL))
+ 			bgp_path_info_set_flag(dest, pi, BGP_PATH_VALID);
+@@ -2554,8 +2752,9 @@ static int install_evpn_route_entry_in_vrf(struct bgp *bgp_vrf,
+ 		bgp_path_info_set_flag(dest, pi, BGP_PATH_ANNC_NH_SELF);
+ 	}
+ 
+-	/* Link path to evpn nexthop */
+-	bgp_evpn_path_nh_add(bgp_vrf, pi);
++	/* Link path to evpn nexthop (VXLAN router-mac handling only) */
++	if (!srv6)
++		bgp_evpn_path_nh_add(bgp_vrf, pi);
+ 
+ 	bgp_aggregate_increment(bgp_vrf, bgp_dest_get_prefix(dest), pi, afi,
+ 				safi);
+@@ -2963,6 +3162,8 @@ static int bgp_evpn_route_rmac_self_check(struct bgp *bgp_vrf,
+ 	 * SVI comes up with MAC and stored in hash, triggers
+ 	 * bgp_mac_rescan_all_evpn_tables.
+ 	 */
++	if (bgp_evpn_vrf_is_srv6(bgp_vrf))
++		return 0;
+ 	if (memcmp(&bgp_vrf->rmac, &pi->attr->rmac, ETH_ALEN) == 0) {
+ 		if (bgp_debug_update(pi->peer, NULL, NULL, 1)) {
+ 			char attr_str[BUFSIZ] = {0};
+@@ -6516,3 +6717,38 @@ void bgp_evpn_handle_resolve_overlay_index_unset(struct hash_bucket *bucket,
+ 
+ 	bgp_evpn_remote_ip_hash_destroy(vpn);
+ }
++
++/*
++ * EVPN type-5 over SRv6 (RFC 9252): enable/disable on a VRF instance that
++ * has no VXLAN L3VNI. The SID comes from "sid vpn export" of the VRF's
++ * ipv4/ipv6 unicast address-family.
++ */
++void bgp_evpn_srv6_vrf_enable(struct bgp *bgp_vrf, bool enable)
++{
++	if (enable) {
++		if (CHECK_FLAG(bgp_vrf->vrf_flags, BGP_VRF_EVPN_SRV6))
++			return;
++		SET_FLAG(bgp_vrf->vrf_flags, BGP_VRF_EVPN_SRV6);
++		if (bgp_vrf->l3vni)
++			return;
++		bgp_evpn_map_vrf_to_its_rts(bgp_vrf);
++		install_routes_for_vrf(bgp_vrf);
++		update_advertise_vrf_routes(bgp_vrf);
++	} else {
++		if (!CHECK_FLAG(bgp_vrf->vrf_flags, BGP_VRF_EVPN_SRV6))
++			return;
++		if (!bgp_vrf->l3vni) {
++			delete_withdraw_vrf_routes(bgp_vrf);
++			uninstall_routes_for_vrf(bgp_vrf);
++			bgp_evpn_unmap_vrf_from_its_rts(bgp_vrf);
++		}
++		UNSET_FLAG(bgp_vrf->vrf_flags, BGP_VRF_EVPN_SRV6);
++	}
++}
++
++/* the VRF's SRv6 SID was (re)allocated: refresh advertised type-5 routes */
++void bgp_evpn_srv6_sid_update(struct bgp *bgp_vrf)
++{
++	if (bgp_evpn_vrf_is_srv6(bgp_vrf))
++		update_advertise_vrf_routes(bgp_vrf);
++}
+diff --git a/bgpd/bgp_evpn.h b/bgpd/bgp_evpn.h
+index 3cbc5af..1320988 100644
+--- a/bgpd/bgp_evpn.h
++++ b/bgpd/bgp_evpn.h
+@@ -60,7 +60,8 @@ static inline vni_t label2vni(mpls_label_t *label)
+ static inline int advertise_type5_routes(struct bgp *bgp_vrf,
+ 					 afi_t afi)
+ {
+-	if (!bgp_vrf->l3vni)
++	if (!bgp_vrf->l3vni &&
++	    !CHECK_FLAG(bgp_vrf->vrf_flags, BGP_VRF_EVPN_SRV6))
+ 		return 0;
+ 
+ 	if ((afi == AFI_IP)
+@@ -173,6 +174,8 @@ extern void bgp_evpn_withdraw_type5_route(struct bgp *bgp_vrf,
+ 					  safi_t safi);
+ extern void bgp_evpn_withdraw_type5_routes(struct bgp *bgp_vrf, afi_t afi,
+ 					   safi_t safi);
++extern void bgp_evpn_srv6_vrf_enable(struct bgp *bgp_vrf, bool enable);
++extern void bgp_evpn_srv6_sid_update(struct bgp *bgp_vrf);
+ extern void bgp_evpn_advertise_type5_routes(struct bgp *bgp_vrf, afi_t afi,
+ 					    safi_t safi);
+ extern void bgp_evpn_vrf_delete(struct bgp *bgp_vrf);
+diff --git a/bgpd/bgp_evpn_private.h b/bgpd/bgp_evpn_private.h
+index 64fdc29..0a30cf1 100644
+--- a/bgpd/bgp_evpn_private.h
++++ b/bgpd/bgp_evpn_private.h
+@@ -292,9 +292,19 @@ static inline int is_vni_live(struct bgpevpn *vpn)
+ 
+ static inline int is_l3vni_live(struct bgp *bgp_vrf)
+ {
++	if (CHECK_FLAG(bgp_vrf->vrf_flags, BGP_VRF_EVPN_SRV6) &&
++	    !bgp_vrf->l3vni)
++		return 1;
+ 	return (bgp_vrf->l3vni && bgp_vrf->l3vni_svi_ifindex);
+ }
+ 
++/* VRF exchanges type-5 routes with SRv6 SIDs instead of a VXLAN L3VNI */
++static inline bool bgp_evpn_vrf_is_srv6(const struct bgp *bgp_vrf)
++{
++	return bgp_vrf && !bgp_vrf->l3vni &&
++	       CHECK_FLAG(bgp_vrf->vrf_flags, BGP_VRF_EVPN_SRV6);
++}
++
+ static inline int is_rd_configured(struct bgpevpn *vpn)
+ {
+ 	return (CHECK_FLAG(vpn->flags, VNI_FLAG_RD_CFGD));
+diff --git a/bgpd/bgp_evpn_vty.c b/bgpd/bgp_evpn_vty.c
+index e4b67e2..02ac788 100644
+--- a/bgpd/bgp_evpn_vty.c
++++ b/bgpd/bgp_evpn_vty.c
+@@ -3978,6 +3978,32 @@ DEFUN (bgp_evpn_advertise_type5,
+ 	return CMD_SUCCESS;
+ }
+ 
++DEFPY (bgp_evpn_encap_srv6,
++       bgp_evpn_encap_srv6_cmd,
++       "[no] encapsulation srv6",
++       NO_STR
++       "Data plane encapsulation for type-5 (IP prefix) routes\n"
++       "SRv6 (RFC 9252): SID from 'sid vpn export' of the VRF unicast address-family\n")
++{
++	struct bgp *bgp_vrf = VTY_GET_CONTEXT(bgp);
++
++	if (!bgp_vrf)
++		return CMD_WARNING;
++	if (bgp_vrf->vrf_id == VRF_DEFAULT ||
++	    bgp_vrf->inst_type == BGP_INSTANCE_TYPE_DEFAULT) {
++		vty_out(vty,
++			"%% encapsulation srv6 is configured in a VRF instance\n");
++		return CMD_WARNING_CONFIG_FAILED;
++	}
++	if (!no && bgp_vrf->l3vni) {
++		vty_out(vty,
++			"%% VRF %s already has L3VNI %u (VXLAN); SRv6 takes effect after it is removed\n",
++			bgp_vrf->name_pretty, bgp_vrf->l3vni);
++	}
++	bgp_evpn_srv6_vrf_enable(bgp_vrf, !no);
++	return CMD_SUCCESS;
++}
++
+ DEFUN (no_bgp_evpn_advertise_type5,
+        no_bgp_evpn_advertise_type5_cmd,
+        "no advertise " BGP_AFI_CMD_STR "" BGP_SAFI_CMD_STR,
+@@ -6345,6 +6371,9 @@ void bgp_config_write_evpn_info(struct vty *vty, struct bgp *bgp, afi_t afi,
+ 	if (bgp->vxlan_flood_ctrl == VXLAN_FLOOD_DISABLED)
+ 		vty_out(vty, "  flooding disable\n");
+ 
++	if (CHECK_FLAG(bgp->vrf_flags, BGP_VRF_EVPN_SRV6))
++		vty_out(vty, "  encapsulation srv6\n");
++
+ 	if (CHECK_FLAG(bgp->af_flags[AFI_L2VPN][SAFI_EVPN],
+ 		       BGP_L2VPN_EVPN_ADV_IPV4_UNICAST)) {
+ 		if (bgp->adv_cmd_rmap[AFI_IP][SAFI_UNICAST].name)
+@@ -6493,6 +6522,7 @@ void bgp_ethernetvpn_init(void)
+ 	install_element(BGP_EVPN_NODE, &no_bgp_evpn_advertise_default_gw_cmd);
+ 	install_element(BGP_EVPN_NODE, &bgp_evpn_advertise_svi_ip_cmd);
+ 	install_element(BGP_EVPN_NODE, &bgp_evpn_advertise_type5_cmd);
++	install_element(BGP_EVPN_NODE, &bgp_evpn_encap_srv6_cmd);
+ 	install_element(BGP_EVPN_NODE, &no_bgp_evpn_advertise_type5_cmd);
+ 	install_element(BGP_EVPN_NODE, &bgp_evpn_default_originate_cmd);
+ 	install_element(BGP_EVPN_NODE, &no_bgp_evpn_default_originate_cmd);
+diff --git a/bgpd/bgp_mplsvpn.h b/bgpd/bgp_mplsvpn.h
+index c5cc7d4..9ed350b 100644
+--- a/bgpd/bgp_mplsvpn.h
++++ b/bgpd/bgp_mplsvpn.h
+@@ -224,6 +224,8 @@ static inline void vpn_leak_prechange(enum vpn_policy_direction direction,
+ 	}
+ }
+ 
++extern void bgp_evpn_srv6_sid_update(struct bgp *bgp_vrf);
++
+ static inline void vpn_leak_postchange(enum vpn_policy_direction direction,
+ 				       afi_t afi, struct bgp *bgp_vpn,
+ 				       struct bgp *bgp_vrf)
+@@ -259,6 +261,7 @@ static inline void vpn_leak_postchange(enum vpn_policy_direction direction,
+ 			     bgp_vrf->vpn_policy[afi]
+ 				     .tovpn_zebra_vrf_sid_last_sent)) {
+ 			vpn_leak_zebra_vrf_sid_update(bgp_vrf, afi);
++			bgp_evpn_srv6_sid_update(bgp_vrf);
+ 		}
+ 
+ 		vpn_leak_from_vrf_update_all(bgp_vpn, bgp_vrf, afi);
+diff --git a/bgpd/bgp_updgrp_packet.c b/bgpd/bgp_updgrp_packet.c
+index 344aea1..a101bad 100644
+--- a/bgpd/bgp_updgrp_packet.c
++++ b/bgpd/bgp_updgrp_packet.c
+@@ -585,6 +585,22 @@ struct stream *bpacket_reformat_for_peer(struct bpacket *pkt,
+ 						 ? " and RD"
+ 						 : ""));
+ 		}
++	} else if (paf->afi == AFI_L2VPN &&
++		   stream_getc_from(s, vec->offset) == IPV6_MAX_BYTELEN) {
++		/* EVPN over SRv6: IPv6 nexthop (RFC 9252) */
++		struct in6_addr v6nh;
++
++		stream_get_from(&v6nh, s, vec->offset + 1, IPV6_MAX_BYTELEN);
++		if (IN6_IS_ADDR_UNSPECIFIED(&v6nh)) {
++			stream_put_in6_addr_at(s, vec->offset + 1,
++					       &peer->nexthop.v6_global);
++			if (bgp_debug_update(peer, NULL, NULL, 0))
++				zlog_debug("u%" PRIu64 ":s%" PRIu64
++					   " %s send UPDATE w/ nexthop %pI6",
++					   PAF_SUBGRP(paf)->update_group->id,
++					   PAF_SUBGRP(paf)->id, peer->host,
++					   &peer->nexthop.v6_global);
++		}
+ 	} else if (paf->afi == AFI_L2VPN) {
+ 		struct in_addr v4nh, *mod_v4nh;
+ 		int nh_modified = 0;
+diff --git a/bgpd/bgp_zebra.c b/bgpd/bgp_zebra.c
+index 57a859c..d12a668 100644
+--- a/bgpd/bgp_zebra.c
++++ b/bgpd/bgp_zebra.c
+@@ -1470,7 +1470,8 @@ void bgp_zebra_announce(struct bgp_dest *dest, const struct prefix *p,
+ 		BGP_ORIGINAL_UPDATE(bgp_orig, mpinfo, bgp);
+ 
+ 		if (nh_family == AF_INET) {
+-			is_evpn = is_route_parent_evpn(mpinfo);
++			is_evpn = is_route_parent_evpn(mpinfo) &&
++				  !(mpinfo->extra && mpinfo->extra->num_sids);
+ 
+ 			nh_updated = update_ipv4nh_for_route_install(
+ 				nh_othervrf, bgp_orig,
+@@ -1483,7 +1484,8 @@ void bgp_zebra_announce(struct bgp_dest *dest, const struct prefix *p,
+ 			nexthop = bgp_path_info_to_ipv6_nexthop(mpinfo_cp,
+ 								&ifindex);
+ 
+-			is_evpn = is_route_parent_evpn(mpinfo);
++			is_evpn = is_route_parent_evpn(mpinfo) &&
++				  !(mpinfo->extra && mpinfo->extra->num_sids);
+ 
+ 			if (!nexthop)
+ 				nh_updated = update_ipv4nh_for_route_install(
+diff --git a/bgpd/bgpd.h b/bgpd/bgpd.h
+index f6162f3..9e7f78e 100644
+--- a/bgpd/bgpd.h
++++ b/bgpd/bgpd.h
+@@ -721,6 +721,8 @@ struct bgp {
+ #define BGP_VRF_EXPORT_RT_CFGD              (1 << 2)
+ #define BGP_VRF_RD_CFGD                     (1 << 3)
+ #define BGP_VRF_L3VNI_PREFIX_ROUTES_ONLY    (1 << 4)
++/* EVPN type-5 over SRv6 (RFC 9252) instead of VXLAN L3VNI */
++#define BGP_VRF_EVPN_SRV6                   (1 << 5)
+ 
+ 	/* unique ID for auto derivation of RD for this vrf */
+ 	uint16_t vrf_rd_id;

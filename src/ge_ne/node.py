@@ -10,6 +10,7 @@ from pathlib import Path
 from .backend import CommandError, DryBackend
 from .engine import AclRule, ApnInstance, DataEngine, IfitInstance, SecurityPolicy
 from .ports import TOTAL_PORTS, parse_interface
+from .srv6evpn import Srv6EvpnMixin
 from .profile import (
     APN_CAPACITY,
     BFD_MAX_DETECT_MS,
@@ -47,7 +48,7 @@ def wildcard_to_cidr(network: str, wild: str) -> str:
     return f"{network}/{prefix_len(mask)}"
 
 
-class Node:
+class Node(Srv6EvpnMixin):
     def __init__(self, profile: Profile, backend, root: str):
         self.profile = profile
         self.backend = backend
@@ -61,6 +62,8 @@ class Node:
         self.isis: dict | None = None
         self.rip: dict | None = None
         self.vrfs: dict[str, dict] = {}
+        self.route_policies: dict[str, dict] = {}
+        self.gen_lines: list[dict] = []
         self.vlans: dict[str, dict] = {}
         self.l2evpn: list[dict] = []
         self.bfd: list[dict] = []
@@ -99,6 +102,8 @@ class Node:
             "isis": self.isis,
             "rip": self.rip,
             "vrfs": self.vrfs,
+            "route_policies": self.route_policies,
+            "gen_lines": self.gen_lines,
             "vlans": self.vlans,
             "l2evpn": self.l2evpn,
             "bfd": self.bfd,
@@ -321,14 +326,14 @@ class Node:
 
     def set_description(self, spec: dict, text: str) -> None:
         self.ifs[spec["huawei"]]["description"] = text
-        self.backend.frr_set(f"interface {spec['linux']}", f"description {text}", "exit")
+        self.backend.frr_set(self.if_frr_ctx(spec), f"description {text}", "exit")
 
     def set_admin(self, spec: dict, up: bool) -> None:
         self.ifs[spec["huawei"]]["admin_up"] = up
         state = "up" if up else "down"
         if self.cpbridge:
             # zebra 的 shutdown 经 zebra_if_admin_flags 钩子改 VPP 接口状态
-            self.backend.frr_set(f"interface {spec['linux']}", "no shutdown" if up else "shutdown", "exit")
+            self.backend.frr_set(self.if_frr_ctx(spec), "no shutdown" if up else "shutdown", "exit")
             return
         self.backend.ip("link", "set", spec["linux"], state)
         self.backend.vpp_ok(f"set interface state {spec['vpp']} {state}")
@@ -354,13 +359,13 @@ class Node:
         cidr = f"{addr}/{plen}"
         self.ifs[spec["huawei"]]["ipv4"] = cidr
         if self.cpbridge:
-            self.backend.frr_set(f"interface {spec['linux']}", f"ip address {cidr}", "exit")
+            self.backend.frr_set(self.if_frr_ctx(spec), f"ip address {cidr}", "exit")
             self.note(f"set {spec['huawei']} ipv4 {cidr}")
             return
         self.backend.ip("addr", "replace", cidr, "dev", spec["linux"])
         self.backend.vpp_ok(f"set interface state {spec['vpp']} up")
         self.backend.vpp_ok(f"set interface ip address {spec['vpp']} {cidr}")
-        self.backend.frr_set(f"interface {spec['linux']}", f"ip address {cidr}", "exit")
+        self.backend.frr_set(self.if_frr_ctx(spec), f"ip address {cidr}", "exit")
         self.note(f"set {spec['huawei']} ipv4 {cidr}")
 
     def set_ipv6(self, spec: dict, addr: str, plen: int) -> None:
@@ -368,14 +373,14 @@ class Node:
         cidr = f"{addr}/{plen}"
         self.ifs[spec["huawei"]]["ipv6"] = cidr
         if self.cpbridge:
-            self.backend.vpp_ok(f"enable ip6 interface {spec['vpp']}")
-            self.backend.frr_set(f"interface {spec['linux']}", f"ipv6 address {cidr}", "exit")
+            # VPP 侧的 IPv6 启用与链路本地地址由 zebra_vpp 在接口上报时完成
+            self.backend.frr_set(self.if_frr_ctx(spec), f"ipv6 address {cidr}", "exit")
             self.note(f"set {spec['huawei']} ipv6 {cidr}")
             return
         self.backend.ip("-6", "addr", "replace", cidr, "dev", spec["linux"])
         self.backend.vpp_ok(f"set interface state {spec['vpp']} up")
         self.backend.vpp_ok(f"set interface ip address {spec['vpp']} {cidr}")
-        self.backend.frr_set(f"interface {spec['linux']}", f"ipv6 address {cidr}", "exit")
+        self.backend.frr_set(self.if_frr_ctx(spec), f"ipv6 address {cidr}", "exit")
         self.note(f"set {spec['huawei']} ipv6 {cidr}")
 
     def set_dot1q(self, spec: dict, vid: int) -> None:
@@ -590,11 +595,11 @@ class Node:
     def ospf_if(self, spec: dict, line: str) -> None:
         """接口下 ospf cost / network-type / timer 等，映射到 FRR ip ospf ..."""
         self.require("ospf")
-        self.backend.frr_set(f"interface {spec['linux']}", f"ip ospf {line}", "exit")
+        self.backend.frr_set(self.if_frr_ctx(spec), f"ip ospf {line}", "exit")
 
     def isis_if(self, spec: dict, line: str) -> None:
         self.require("isis")
-        self.backend.frr_set(f"interface {spec['linux']}", f"isis {line}", "exit")
+        self.backend.frr_set(self.if_frr_ctx(spec), f"isis {line}", "exit")
 
     def isis_import(self, proto: str, undo: bool = False) -> None:
         self.require("isis")
@@ -613,7 +618,7 @@ class Node:
         if not cidr:
             return
         self.ifs[spec["huawei"]]["ipv4"] = ""
-        self.backend.frr_set(f"interface {spec['linux']}", f"no ip address {cidr}", "exit")
+        self.backend.frr_set(self.if_frr_ctx(spec), f"no ip address {cidr}", "exit")
         if not self.cpbridge:
             self.backend.ip("addr", "del", cidr, "dev", spec["linux"])
 
@@ -636,7 +641,7 @@ class Node:
         if self.isis is None:
             raise ValueError("先配置 isis")
         self.isis["interfaces"].append(spec["huawei"])
-        lines = [f"interface {spec['linux']}", f"ip router isis {pid}"]
+        lines = [self.if_frr_ctx(spec), f"ip router isis {pid}"]
         if self.profile.on("isisv6"):
             lines.append(f"ipv6 router isis {pid}")
         lines.append("exit")
@@ -648,9 +653,8 @@ class Node:
         self.backend.frr_set("router rip", "version 2", f"network {network}", "exit")
 
     def set_vrf(self, name: str, rd: str) -> None:
-        self.require("vrf")
-        self.vrfs[name] = {"rd": rd}
-        self.backend.frr_set(f"vrf {name}", "exit-vrf")
+        self.vpn_instance(name)
+        self.vpn_rd(name, rd)
 
     def set_vlan(self, vid: str, description: str = "") -> None:
         self.require("vlan")
@@ -998,6 +1002,8 @@ class Node:
                 lines.append(f" ip address {addr} {_len_to_mask(int(plen))}")
             if st.get("ipv6"):
                 lines.append(f" ipv6 address {st['ipv6']}")
+            if st.get("vrf"):
+                lines.append(f" ip binding vpn-instance {st['vrf']}")
             if st.get("dot1q"):
                 lines.append(f" dot1q termination vid {st['dot1q']}")
             if st.get("car"):
@@ -1018,21 +1024,93 @@ class Node:
             lines.append(f" router-id {self.bgp['router_id']}")
             for peer in self.bgp["peers"]:
                 lines.append(f" peer {peer['ip']} as-number {peer['asn']}")
+            for peer in self.bgp["peers"]:
+                if peer.get("connect_interface"):
+                    lines.append(f" peer {peer['ip']} connect-interface {peer['connect_interface']}")
             if self.bgp.get("networks") or self.bgp.get("imports"):
                 lines.append(" ipv4-family unicast")
                 for cidr in self.bgp.get("networks") or []:
                     lines.append(f"  network {cidr}")
                 for imp in self.bgp.get("imports") or []:
                     lines.append(f"  import-route {imp.split(':', 1)[1]}")
+            if self.bgp.get("evpn_peers"):
+                lines.append(" l2vpn-family evpn")
+                for peer in self.bgp["evpn_peers"]:
+                    lines.append(f"  peer {peer} enable")
+            for vrf, af in (self.bgp.get("vpn") or {}).items():
+                lines.append(f" ipv4-family vpn-instance {vrf}")
+                for imp in af.get("imports", []):
+                    lines.append(f"  import-route {imp}")
+                if af.get("advertise_evpn"):
+                    lines.append("  advertise l2vpn evpn")
+                if af.get("locator"):
+                    lines.append(f"  segment-routing ipv6 locator {af['locator']} evpn")
+                if af.get("te"):
+                    lines.append("  segment-routing ipv6 traffic-engineer evpn")
+                if af.get("be"):
+                    lines.append("  segment-routing ipv6 best-effort evpn")
         if self.isis:
             lines.append(f"isis {self.isis['id']}")
             lines.append(f" network-entity {self.isis['net']}")
             lines.append(f" is-level {self.isis['level']}")
-        if self.srv6.get("locator"):
+        if self.isis and self.isis.get("srv6_locator"):
+            lines.append(f" segment-routing ipv6 locator {self.isis['srv6_locator']}")
+        for name, v in self.vrfs.items():
+            lines.append(f"ip vpn-instance {name}")
+            lines.append(" ipv4-family")
+            if v.get("rd"):
+                lines.append(f"  route-distinguisher {v['rd']}")
+            for rt in v.get("evpn_rt_import", []):
+                d = "both" if rt in v.get("evpn_rt_export", []) else "import-extcommunity"
+                lines.append(f"  vpn-target {rt} {d} evpn")
+            for rt in v.get("evpn_rt_export", []):
+                if rt not in v.get("evpn_rt_import", []):
+                    lines.append(f"  vpn-target {rt} export-extcommunity evpn")
+            if v.get("import_policy"):
+                lines.append(f"  import route-policy {v['import_policy']} evpn")
+            lines.append("#")
+        for name, rp in self.route_policies.items():
+            for node_id, nd in rp.get("nodes", {}).items():
+                lines.append(f"route-policy {name} {nd.get('action', 'permit')} node {node_id}")
+                for a in nd.get("apply", []):
+                    if a.startswith("color "):
+                        lines.append(f" apply extcommunity color 0:{a.split()[1]}")
+            lines.append("#")
+        sx = self.srv6
+        if sx.get("locators") or sx.get("encap_source"):
+            lines.append("segment-routing ipv6")
+            if sx.get("encap_source"):
+                lines.append(f" encapsulation source-address {sx['encap_source']}")
+            for lname, loc in sx.get("locators", {}).items():
+                addr, plen = loc["prefix"].split("/")
+                st = f" static {loc['static']}" if loc.get("static") else ""
+                lines.append(f" locator {lname} ipv6-prefix {addr} {plen}{st}")
+                for op in loc.get("opcodes", []):
+                    vpn = f" vpn-instance {op['vpn']}" if op.get("vpn") else ""
+                    lines.append(f"  opcode {op['opcode']} {op['behavior']}{vpn}")
+            for slname, items in sx.get("segment_lists", {}).items():
+                lines.append(f" segment-list {slname}")
+                for idx, sid in items:
+                    lines.append(f"  index {idx} sid ipv6 {sid}")
+            for pname, tp in sx.get("te_policies", {}).items():
+                lines.append(f" srv6-te policy {pname} endpoint {tp['endpoint']} color {tp['color']}")
+                if tp.get("bsid"):
+                    lines.append(f"  binding-sid {tp['bsid']}")
+                for pref, sls in tp.get("candidates", {}).items():
+                    lines.append(f"  candidate-path preference {pref}")
+                    for it in sls:
+                        lines.append(f"   segment-list {it['list']} weight {it.get('weight', 1)}")
+            lines.append("#")
+        elif self.srv6.get("locator"):
             lines.append("segment-routing ipv6")
             lines.append(f" locator {self.srv6['locator']} prefix {self.srv6['prefix']}")
             for op in self.srv6["opcodes"]:
                 lines.append(f"  opcode {op['opcode']} {op['behavior']} sid {op['sid']}")
+        if self.gen_lines:
+            lines.append("# 以下经华为形式的 FRR 命令下发（视图 -> 命令）")
+            for g in self.gen_lines:
+                where = " / ".join(g.get("ctx") or []) or "system"
+                lines.append(f"#  [{where}] {g['hw']}")
         for b in self.bfd:
             lines.append(
                 f"bfd {b['name']} peer {b['peer']} interface {b['interface']} "

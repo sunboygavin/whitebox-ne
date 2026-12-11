@@ -34,6 +34,36 @@ int vppapi_addr(int is_add, uint32_t sw_if_index, int af, const uint8_t *addr,
 int vppapi_if_admin(uint32_t sw_if_index, int up);
 int vppapi_table(int is_add, int af, uint32_t table_id);
 
+/* SRv6（行为编号与 VPP sr_behavior 一致） */
+#define VPPAPI_SR_END 1
+#define VPPAPI_SR_END_X 2
+#define VPPAPI_SR_END_DX6 6
+#define VPPAPI_SR_END_DX4 7
+#define VPPAPI_SR_END_DT6 8
+#define VPPAPI_SR_END_DT4 9
+
+#define VPPAPI_SR_MAX_SIDS 16
+
+struct vppapi_sl {
+	uint32_t weight;
+	uint8_t n_sids;
+	uint8_t sids[VPPAPI_SR_MAX_SIDS][16];
+};
+
+/* table：END.DT4/DT6 的解封装查表表号；nh6/sw_if_index：END.X */
+int vppapi_sr_localsid(int is_add, const uint8_t *sid, int behavior,
+		       uint32_t table, const uint8_t *nh6,
+		       uint32_t sw_if_index, int psp);
+/* 新建封装型 SR policy（H.Encaps），sls[0] 建策略，其余追加为 ECMP 段列表 */
+int vppapi_sr_policy_add(const uint8_t *bsid, const struct vppapi_sl *sls,
+			 int n_sls);
+int vppapi_sr_policy_del(const uint8_t *bsid);
+/* L3 引流：table 中的 prefix 走 bsid 对应的 policy */
+int vppapi_sr_steer(int is_add, uint32_t table_id, int af,
+		    const uint8_t *prefix, uint8_t plen, const uint8_t *bsid);
+int vppapi_sr_encap_source(const uint8_t *addr);
+int vppapi_ip6_link_local(uint32_t sw_if_index, const uint8_t *ll);
+
 const char *vppapi_strerror(int rv);
 
 #endif

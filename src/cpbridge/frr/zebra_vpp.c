@@ -35,10 +35,12 @@
 #include "zebra/rib.h"
 #include "zebra/debug.h"
 #include "zebra/zebra_ptm.h"
+#include "zebra/connected.h"
 #include <linux/if.h>
 
 #include "cpbridge_proto.h"
 #include "vppapi.h"
+#include "zebra_vpp.h"
 
 #define ZVPP_RECONNECT_SEC 1
 
@@ -113,6 +115,42 @@ static void zvpp_enforce_admin(struct interface *ifp, const struct cpb_if *ci)
 		vppapi_if_admin(ci->sw_if_index, 1);
 }
 
+/* IPv6 链路本地地址：内核会自动生成并通告，这里由 VPP 的 MAC 推出 EUI-64，
+ * 同时写进 VPP 和 zebra（IS-IS/OSPFv3 的 IPv6 下一跳、ND 都依赖它）。 */
+static void zvpp_link_local(struct interface *ifp, const struct cpb_if *ci)
+{
+	struct in6_addr ll = {};
+	struct connected *c;
+	struct listnode *node;
+	int i, rv;
+
+	if (ci->flags & CPB_IF_F_LOOPBACK)
+		return;
+	for (i = 0; i < 6 && !ci->mac[i]; i++)
+		;
+	if (i == 6)
+		return;
+	ll.s6_addr[0] = 0xfe;
+	ll.s6_addr[1] = 0x80;
+	ll.s6_addr[8] = ci->mac[0] ^ 0x02;
+	ll.s6_addr[9] = ci->mac[1];
+	ll.s6_addr[10] = ci->mac[2];
+	ll.s6_addr[11] = 0xff;
+	ll.s6_addr[12] = 0xfe;
+	ll.s6_addr[13] = ci->mac[3];
+	ll.s6_addr[14] = ci->mac[4];
+	ll.s6_addr[15] = ci->mac[5];
+	for (ALL_LIST_ELEMENTS_RO(ifp->connected, node, c))
+		if (c->address->family == AF_INET6 &&
+		    IPV6_ADDR_SAME(&c->address->u.prefix6, &ll))
+			return;
+	rv = vppapi_ip6_link_local(ci->sw_if_index, ll.s6_addr);
+	if (rv)
+		zlog_warn("vpp: %s link-local: %s", ifp->name,
+			  vppapi_strerror(rv));
+	connected_add_ipv6(ifp, 0, &ll, NULL, 64, NULL, 0);
+}
+
 /* 与内核删除接口的顺序一致：先置 down，再删除；否则 if_delete_update 会拒绝
  * （"still up while being deleted"），留下同一 ifindex 的两个接口对象。 */
 static void zvpp_if_remove(struct interface *ifp)
@@ -161,10 +199,14 @@ static void zvpp_if_update(const struct cpb_if *ci)
 			  (unsigned long long)nflags);
 		if_add_update(ifp);
 		zvpp_enforce_admin(ifp, ci);
+		zvpp_if_bind(ifp, ci->sw_if_index, ci->table_id);
+		zvpp_link_local(ifp, ci);
 		return;
 	}
 
 	zvpp_set_attrs(ifp, ci);
+	zvpp_if_bind(ifp, ci->sw_if_index, ci->table_id);
+	zvpp_link_local(ifp, ci);
 	if (ifp->flags == nflags)
 		return;
 
@@ -285,6 +327,7 @@ static void zvpp_connect(struct thread *t)
 			return;
 		}
 		zlog_notice("vpp: binary API connected via %s", zvpp_api_path);
+		zvpp_srv6_resync();
 	}
 
 	fd = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
@@ -358,6 +401,9 @@ static int zvpp_route(struct zebra_dplane_ctx *ctx, bool add)
 
 	if (table == 255)
 		return 0;
+	/* SRv6：本端 SID 与 VPN 封装路由 */
+	if (zvpp_srv6_route(ctx, add, &rv))
+		return rv;
 	if (p->family == AF_INET)
 		af = VPPAPI_AF_IP4;
 	else if (p->family == AF_INET6)
@@ -570,6 +616,7 @@ static int zvpp_late_init(struct thread_master *tm)
 	zlog_notice("vpp: dataplane module loaded, cpbridge %s, api %s",
 		    zvpp_cpb_path, zvpp_api_path);
 	thread_add_event(tm, zvpp_connect, NULL, 0, &t_connect);
+	zvpp_srv6_init();
 	return 0;
 }
 

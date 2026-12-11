@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 
 
-def lines(profile: str) -> list[str]:
+def lines(profile: str, datapath: str | None = None) -> list[str]:
     # NE_FRR_MINIMAL=1 只起 zebra/staticd/bgpd。ospf/isis/bfd/rip 没有守护进程，
     # 下发会让启动配置失败。静态路由、BGP、VRF、SRv6 仍在。
     minimal = os.environ.get("NE_FRR_MINIMAL") == "1"
@@ -75,14 +75,27 @@ def lines(profile: str) -> list[str]:
         "ipv4-family",
         "quit",
         "quit",
-        "segment-routing ipv6",
-        "locator MAIN",
-        "prefix 2001:db8:a:: 64",
-        "opcode ::d4 end-dt4 vpn-instance vpn1",
-        "opcode ::d6 end-dt6 vpn-instance vpn1",
-        "quit",
-        "quit",
     ]
+    if (datapath or os.environ.get("NE_DATAPATH", "cpbridge")) != "legacy":
+        # 合一模式：VPN SID 由 BGP 从 locator 动态分配（End.DT4 查 vpn1 的表），
+        # 这里只建 locator 和封装源地址
+        cmds += [
+            "segment-routing ipv6",
+            "encapsulation source-address 2001:db8:1::1",
+            "locator MAIN ipv6-prefix 2001:db8:a:: 64 static 16",
+            "quit",
+            "quit",
+        ]
+    else:
+        cmds += [
+            "segment-routing ipv6",
+            "locator MAIN",
+            "prefix 2001:db8:a:: 64",
+            "opcode ::d4 end-dt4 vpn-instance vpn1",
+            "opcode ::d6 end-dt6 vpn-instance vpn1",
+            "quit",
+            "quit",
+        ]
     if not minimal:
         cmds += [
             "bfd",

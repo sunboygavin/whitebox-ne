@@ -16,6 +16,11 @@ fi
 ip netns add "$NAME" 2>/dev/null || true
 # 给宿主机自己的网络命名空间起个名字，网元把 GE 口的宿主机侧 veth 放回这里
 HOST_NS=""
+# 已有的 whitebox-host 必须就是当前宿主机命名空间（主机/容器重启后旧挂载点会失效）
+if [[ -e /run/netns/whitebox-host ]] && \
+   [[ "$(stat -L -c %i /run/netns/whitebox-host 2>/dev/null)" != "$(stat -L -c %i /proc/$$/ns/net)" ]]; then
+  ip netns del whitebox-host 2>/dev/null || rm -f /run/netns/whitebox-host
+fi
 if ip netns attach whitebox-host $$ 2>/dev/null || ip netns list | grep -qw whitebox-host; then
   HOST_NS=whitebox-host
 fi

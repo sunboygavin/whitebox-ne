@@ -1,6 +1,6 @@
 # FRR 与 VPP 合一（cpbridge）开发说明
 
-网元默认运行在「合一」数据面模式（`NE_DATAPATH=cpbridge`）：FRR 只做控制面，VPP 是唯一的转发面，两者之间不经过 Linux 内核协议栈。旧模式（FRR 走内核、管理面再往 VPP 补一遍）保留为 `NE_DATAPATH=legacy`，只给尚未迁移的 EVPN / SRv6 VPN 实验脚本用。
+网元默认运行在「合一」数据面模式（`NE_DATAPATH=cpbridge`）：FRR 只做控制面，VPP 是唯一的转发面，两者之间不经过 Linux 内核协议栈。L3EVPN / L3VPN over SRv6（BE、TE）只在合一模式下工作（第 7 节）。旧模式（FRR 走内核、管理面再往 VPP 补一遍）保留为 `NE_DATAPATH=legacy`，只给二层 EVPN 演示和旧的跨机脚本用，它的 SRv6 VPN 数据面不工作，原因见 `docs/VPP工作原理核查.md` 第 3 节。
 
 ## 1. 总体结构
 
@@ -40,9 +40,15 @@ BGP 是 TCP，不能靠逐包转发让 FRR 自己当 TCP 栈。bgpd 的 TCP 会�
 | --- | --- |
 | `src/cpbridge/include/cpbridge_proto.h` | 线协议（两端共用） |
 | `src/cpbridge/vpp_plugin/cpbridge.c` | VPP 插件：unix socket 服务端、接口扫描、punt 节点、发包、`show cpbridge` |
-| `src/cpbridge/frr/zebra_vpp.c` | zebra 模块：接口事件、dplane provider、管理态钩子 |
+| `src/cpbridge/frr/zebra_vpp.c` | zebra 模块：接口事件、IPv6 链路本地地址、dplane provider、管理态钩子 |
+| `src/cpbridge/frr/zebra_vpp_srv6.c` | zebra 模块：VRF 创建与接口归属、SRv6 localsid、VPN 路由的 SR policy 封装与引流、TE policy 选路、状态文件 |
 | `src/cpbridge/frr/vppapi.c/.h` | VAPI 封装（与 FRR 头文件隔离，内部加锁） |
 | `src/cpbridge/frr_patches/0001-zebra-admin-flags-hook.patch` | FRR 8.4.4 补丁：`if_set_flags/if_unset_flags` 前调用 `zebra_if_admin_flags` 钩子，外部数据面接管时不走 ioctl |
+| `src/cpbridge/frr_patches/0002-bgpd-evpn-type5-over-srv6.patch` | FRR 8.4.4 补丁：EVPN Type-5 over SRv6（RFC 9252），见 7.2 |
+| `src/ge_ne/srv6evpn.py` | 华为 VPN 实例 / SRv6 / TE policy / L3EVPN 命令的落地（生成 `zebra_vpp.conf` 与 FRR 配置） |
+| `src/ge_ne/frrmap.py`、`src/ge_ne/data/frr_cli.json`、`tools/gen_frr_cli.py` | FRR 全量命令的华为化（见《华为命令参考》第二章） |
+| `scripts/srv6-evpn-lab.sh`、`scripts/srv6-evpn-2vm.sh`、`scripts/lib-srv6-evpn.sh` | L3EVPN over SRv6 组网测试（单机三网元 / 两台虚机） |
+| `scripts/cross-build-arm64.sh`、`scripts/pack-offline.sh`、`scripts/install-offline.sh` | arm64 交叉编译、按架构打离线包、离线安装（host / docker） |
 | `src/cpbridge/shim/cpb_shim.c` | 协议进程 socket 接管；另含 bgpd 用的 `ppoll→poll`、`__read_chk`、TCP 软选项兼容 |
 | `scripts/build-cpbridge.sh` | 编译安装全部组件（FRR 源码 + 补丁、模块、shim、插件） |
 | `scripts/cpbridge-lab.sh` | 双网元联调与验收 |
@@ -101,15 +107,67 @@ PYTHONPATH=src python3 -m unittest tests.test_unit
 
 ## 6. 当前边界
 
-以下在合一模式下尚未完成，需要时用 `NE_DATAPATH=legacy`：
-
 | 项 | 说明 |
 | --- | --- |
-| BGP IPv6 会话 | bgpd 只监听 `0.0.0.0`；VCL 的 IPv6 双栈监听在 accept 时拿不到对端地址 |
-| BGP TTL 安全 / MD5 | VPP host stack 不支持 `IP_TTL/IP_MINTTL`（被忽略，eBGP 单跳不强制 TTL=1）；`TCP_MD5SIG` 不支持，配置 `password` 会建不起会话 |
+| BGP IPv6 会话 | bgpd 只监听 `0.0.0.0`；IPv6 地址直接建 BGP 会话未验证。L3EVPN 用 IPv4 LoopBack 建会话、IPv6 作 VPN 下一跳 |
+| BGP TTL 安全 / MD5 | VPP host stack 不支持 `IP_TTL/IP_MINTTL`（被忽略）；`TCP_MD5SIG` 不支持，配置 `password` 会建不起会话 |
 | OSPFv3 / RIPng / VRRP | shim 未做 IPv6 raw socket 校验和；vrrpd 依赖内核 macvlan，合一模式下不启动 |
-| VRF | dplane 已按 table id 下发到 VPP 对应表，但接口入 VRF 的上报与绑定还没做，当前只验证了默认 VRF |
-| SRv6 VPN / EVPN | BGP 学到的 SRv6 封装路由不翻译成 VPP SR policy（日志会提示跳过）；EVPN L2VNI 依赖内核 vxlan。`l2vpn-local-lab.sh`、`l3vpn-local-lab.sh`、跳板双实例脚本仍按 legacy 运行 |
-| IPv6 链路本地地址 | VPP 自动生成的 fe80:: 还没上报 zebra |
+| 二层 EVPN | 依赖内核 vxlan，仍用 legacy |
+| SRv6 | VPN SID 只有 End.DT4/End.DT6（FRR 8.4 按地址族分配），无 End.DT46、uSID；VPP 不对封装后报文分片，骨干 MTU 需 ≥1600 |
 
-SRv6 locator/SID、IPsec、NAT、ACL、QoS 这些 FRR 不管的特性，仍由管理面直接调 VPP。
+IPsec、NAT、ACL、QoS 这些 FRR 不管的特性，仍由管理面直接调 VPP。
+
+## 7. VRF 与 SRv6（L3EVPN / L3VPN over SRv6）
+
+### 7.1 zebra_vpp 的 VRF/SRv6 配置
+
+管理面（`src/ge_ne/srv6evpn.py`）把华为配置翻成 `/var/run/frr/<名称>/zebra_vpp.conf`，zebra 启动时由环境变量 `ZVPP_CONF` 指定，`zebra_vpp` 每秒检查一次修改时间：
+
+```text
+encap-source 2001:db8:ff::1
+vrf vpn1 table 1001 mode te-be color 101
+local-sid 2001:db8:c::1 end                       # 静态 SID（P 节点 End）
+policy TO-PE2 color 101 endpoint 2001:db8:ff::3 [bsid X]
+candidate TO-PE2 preference 100 segments 2001:db8:c::1[,...] weight 1
+```
+
+状态写到 `ZVPP_STATUS`（`/var/run/frr/<名称>/zebra_vpp.status.json`）：本端 SID、policy 与段列表有效性、每条 VPN 路由的走向（te/be）与 BSID、VPP 里的派生 policy。`display srv6-te policy|steering`、`display segment-routing ipv6 local-sid` 读它。
+
+| 对象 | VPP | zebra |
+| --- | --- | --- |
+| VRF | `ip_table_add_del`（ip4+ip6，表号 = VRF 表号） | `vrf_update` + `vrf_enable`，vrf_id = 100000 + 表号，并建 VRF 设备接口（seg6local 下一跳指向它） |
+| 接口入 VRF | 管理面 `set interface ip/ip6 table` | 上报的 `cpb_if.table_id` 变化 → `if_handle_vrf_change` |
+| End.DT4/DT6（BGP 分配） | `sr_localsid_add_del` behavior DT4/DT6，查表号 = seg6local ctx.table | dplane 收到 seg6local 路由 |
+| End（静态） | 同上 behavior End | 配置文件 `local-sid` |
+| VPN 路由封装 | 段列表集合 → `sr_policy_add`（H.Encaps，BSID 自动分配在 `fdff:ffff:ffff::/96`）→ `sr_steering_add_del` L3 引流（VRF 表） | dplane 收到带 seg6 的路由（下一跳 = 对端 PE IPv6、seg6 = VPN SID、srte_color） |
+| 封装源 | `sr_set_encap_source` | 配置文件 `encap-source` |
+
+选路：每个下一跳按 颜色（路由自带，或 VRF 缺省颜色）+ 端点 找 policy；policy 当前候选路径（优先级最高且有有效段列表）的每条段列表后追加 VPN SID；VRF 模式 `te` 只走 TE，`be` 只走 BE，`te-be` TE 优先、无可用 policy 时 BE。段列表有效 = 首个 SID 在默认 VRF 的 IPv6 RIB 有非缺省路由；主线程每秒评估，变化时重新引流。dplane 线程与主线程共享的状态由一把互斥锁保护，VAPI 调用另有自己的锁（顺序固定：状态锁 → API 锁）。
+
+### 7.2 FRR 补丁 0002：EVPN Type-5 over SRv6
+
+FRR 8.4（直到当前主线）的 EVPN Type-5 只支持 VXLAN L3VNI。补丁让没有 L3VNI 的 VRF 在 `address-family l2vpn evpn` 下配置 `encapsulation srv6` 后：
+
+- **发布**：Type-5 路由携带 SRv6 L3 Service TLV（Prefix-SID 属性，SID 结构与转置规则与 VPNv4 相同，SID 取自该 VRF `sid vpn export auto` 分配的 SID，NLRI 的 label 字段放转置的 function）；下一跳为 IPv6（`nexthop vpn export` 配置的地址，未配时用会话的本端地址）；只带 RT，不带 VXLAN 封装与 Router MAC 扩展团体属性。
+- **接收**：按 VRF 的 import RT 导入；导入的路由保留 IPv6 下一跳（在默认实例里解析），把 SID 与 label 放进 path extra，交给 zebra 时作为 seg6 下一跳；路由自带的 Color 扩展团体属性转成 SR-TE 颜色。
+- 其他：`is_l3vni_live()` 对 SRv6 VRF 为真（RT 映射、导入、发布流程复用 L3VNI 的逻辑）；SID 分配或变更后重新发布该 VRF 的 Type-5 路由；EVPN 发送时 IPv6 下一跳为空则填会话本端地址。
+
+改补丁后：`cd <FRR 源码树> && git diff > src/cpbridge/frr_patches/0002-…patch`，并重新生成命令表（`tools/gen_frr_cli.py`）。
+
+### 7.3 测试
+
+```bash
+sudo ./scripts/srv6-evpn-lab.sh            # PE1—P—PE2 三网元：BE/TE 控制面、SID 一致性、打流、抓包、TE 回退
+```
+
+两台虚机：`scripts/srv6-evpn-2vm.sh`，步骤见 `docs/组网测试方案-L3EVPN-SRv6.md`。
+
+## 8. 离线包（amd64 / arm64）
+
+```bash
+sudo ./scripts/pack-offline.sh amd64                         # Docker 多阶段构建（docker/Dockerfile.cpe）
+sudo ./scripts/cross-build-arm64.sh                          # x86 上交叉编译 arm64（不用 qemu）
+sudo ARTIFACTS_DIR=build/artifacts-arm64 IMAGE=<arm64 镜像> ./scripts/pack-offline.sh arm64
+```
+
+包内 `install.sh host` 宿主机直装（一台机多网元、组网测试），`install.sh docker` 起单网元容器；都会先校验包架构与本机一致。

@@ -10,12 +10,14 @@
 #include <vapi/vpe.api.vapi.h>
 #include <vapi/ip.api.vapi.h>
 #include <vapi/interface.api.vapi.h>
+#include <vapi/sr.api.vapi.h>
 
 #include "vppapi.h"
 
 DEFINE_VAPI_MSG_IDS_VPE_API_JSON;
 DEFINE_VAPI_MSG_IDS_IP_API_JSON;
 DEFINE_VAPI_MSG_IDS_INTERFACE_API_JSON;
+DEFINE_VAPI_MSG_IDS_SR_API_JSON;
 
 static pthread_mutex_t api_lock = PTHREAD_MUTEX_INITIALIZER;
 static vapi_ctx_t api_ctx;
@@ -88,6 +90,14 @@ RETVAL_CB(ip_route_add_del)
 RETVAL_CB(sw_interface_add_del_address)
 RETVAL_CB(sw_interface_set_flags)
 RETVAL_CB(ip_table_add_del)
+RETVAL_CB(sr_localsid_add_del)
+RETVAL_CB(sw_interface_ip6_enable_disable)
+RETVAL_CB(sw_interface_ip6_set_link_local_address)
+RETVAL_CB(sr_policy_add)
+RETVAL_CB(sr_policy_mod)
+RETVAL_CB(sr_policy_del)
+RETVAL_CB(sr_steering_add_del)
+RETVAL_CB(sr_set_encap_source)
 
 /* VAPI 失败一般是 VPP 重启或连接断开：标记断开，交给上层重连 */
 static int finish(vapi_error_e rv, int result)
@@ -256,4 +266,162 @@ int vppapi_table(int is_add, int af, uint32_t table_id)
 	result = finish(rv, result);
 	pthread_mutex_unlock(&api_lock);
 	return result;
+}
+
+/* ------------------------------------------------------------------ */
+/* SRv6 */
+
+#define API_BEGIN(type, var)                                                   \
+	vapi_msg_##type *var;                                                  \
+	vapi_error_e rv;                                                       \
+	int result = -1;                                                       \
+	pthread_mutex_lock(&api_lock);                                         \
+	if (!api_up) {                                                         \
+		pthread_mutex_unlock(&api_lock);                               \
+		return -(int)VAPI_ECON_FAIL;                                   \
+	}                                                                      \
+	var = vapi_alloc_##type(api_ctx);                                      \
+	if (!var) {                                                            \
+		pthread_mutex_unlock(&api_lock);                               \
+		return -(int)VAPI_ENOMEM;                                      \
+	}
+
+#define API_END(type, var)                                                     \
+	rv = vapi_##type(api_ctx, var, type##_cb, &result);                    \
+	result = finish(rv, result);                                           \
+	pthread_mutex_unlock(&api_lock);                                       \
+	return result;
+
+static void fill_sl(vapi_type_srv6_sid_list *d, const struct vppapi_sl *s)
+{
+	int i;
+
+	memset(d, 0, sizeof(*d));
+	d->num_sids = s->n_sids > VPPAPI_SR_MAX_SIDS ? VPPAPI_SR_MAX_SIDS
+						      : s->n_sids;
+	d->weight = s->weight ? s->weight : 1;
+	for (i = 0; i < d->num_sids; i++)
+		memcpy(d->sids[i], s->sids[i], 16);
+}
+
+int vppapi_sr_localsid(int is_add, const uint8_t *sid, int behavior,
+		       uint32_t table, const uint8_t *nh6,
+		       uint32_t sw_if_index, int psp)
+{
+	API_BEGIN(sr_localsid_add_del, m)
+	m->payload.is_del = !is_add;
+	memcpy(m->payload.localsid, sid, 16);
+	m->payload.end_psp = psp ? true : false;
+	m->payload.behavior = behavior;
+	/* END.DT4/DT6：sw_if_index 字段携带解封装查表的表号（VPP 约定） */
+	if (behavior == VPPAPI_SR_END_DT4 || behavior == VPPAPI_SR_END_DT6)
+		m->payload.sw_if_index = table;
+	else
+		m->payload.sw_if_index = sw_if_index;
+	m->payload.vlan_index = ~0;
+	m->payload.fib_table = 0;
+	if (nh6) {
+		m->payload.nh_addr.af = ADDRESS_IP6;
+		memcpy(m->payload.nh_addr.un.ip6, nh6, 16);
+	}
+	API_END(sr_localsid_add_del, m)
+}
+
+static int sr_policy_mod_add_sl(const uint8_t *bsid, const struct vppapi_sl *sl)
+{
+	API_BEGIN(sr_policy_mod, m)
+	memcpy(m->payload.bsid_addr, bsid, 16);
+	m->payload.sr_policy_index = ~0;
+	m->payload.fib_table = 0;
+	m->payload.operation = SR_POLICY_OP_API_ADD;
+	m->payload.sl_index = ~0;
+	m->payload.weight = sl->weight ? sl->weight : 1;
+	fill_sl(&m->payload.sids, sl);
+	API_END(sr_policy_mod, m)
+}
+
+static int sr_policy_add_one(const uint8_t *bsid, const struct vppapi_sl *sl)
+{
+	API_BEGIN(sr_policy_add, m)
+	memcpy(m->payload.bsid_addr, bsid, 16);
+	m->payload.weight = sl->weight ? sl->weight : 1;
+	m->payload.is_encap = true;
+	m->payload.is_spray = false;
+	m->payload.fib_table = 0;
+	fill_sl(&m->payload.sids, sl);
+	API_END(sr_policy_add, m)
+}
+
+int vppapi_sr_policy_add(const uint8_t *bsid, const struct vppapi_sl *sls,
+			 int n_sls)
+{
+	int i, rv;
+
+	if (n_sls <= 0)
+		return -1;
+	rv = sr_policy_add_one(bsid, &sls[0]);
+	if (rv)
+		return rv;
+	for (i = 1; i < n_sls; i++) {
+		rv = sr_policy_mod_add_sl(bsid, &sls[i]);
+		if (rv)
+			return rv;
+	}
+	return 0;
+}
+
+int vppapi_sr_policy_del(const uint8_t *bsid)
+{
+	API_BEGIN(sr_policy_del, m)
+	memcpy(m->payload.bsid_addr, bsid, 16);
+	m->payload.sr_policy_index = ~0;
+	API_END(sr_policy_del, m)
+}
+
+int vppapi_sr_steer(int is_add, uint32_t table_id, int af,
+		    const uint8_t *prefix, uint8_t plen, const uint8_t *bsid)
+{
+	API_BEGIN(sr_steering_add_del, m)
+	m->payload.is_del = !is_add;
+	if (bsid)
+		memcpy(m->payload.bsid_addr, bsid, 16);
+	m->payload.sr_policy_index = ~0;
+	m->payload.table_id = table_id;
+	fill_addr(&m->payload.prefix.address, af, prefix);
+	m->payload.prefix.len = plen;
+	m->payload.sw_if_index = ~0;
+	m->payload.traffic_type =
+		af == VPPAPI_AF_IP6 ? SR_STEER_API_IPV6 : SR_STEER_API_IPV4;
+	API_END(sr_steering_add_del, m)
+}
+
+int vppapi_sr_encap_source(const uint8_t *addr)
+{
+	API_BEGIN(sr_set_encap_source, m)
+	memcpy(m->payload.encaps_source, addr, 16);
+	API_END(sr_set_encap_source, m)
+}
+
+/* IPv6 链路本地：启用 IPv6 并固定为 zebra 记录的同一个地址 */
+int vppapi_ip6_link_local(uint32_t sw_if_index, const uint8_t *ll)
+{
+	int r;
+	{
+		API_BEGIN(sw_interface_ip6_enable_disable, m)
+		m->payload.sw_if_index = sw_if_index;
+		m->payload.enable = true;
+		rv = vapi_sw_interface_ip6_enable_disable(
+			api_ctx, m, sw_interface_ip6_enable_disable_cb, &result);
+		result = finish(rv, result);
+		pthread_mutex_unlock(&api_lock);
+		r = result;
+	}
+	if (r < 0)
+		return r;
+	{
+		API_BEGIN(sw_interface_ip6_set_link_local_address, m)
+		m->payload.sw_if_index = sw_if_index;
+		memcpy(m->payload.ip, ll, 16);
+		API_END(sw_interface_ip6_set_link_local_address, m)
+	}
 }

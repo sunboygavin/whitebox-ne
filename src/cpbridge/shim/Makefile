@@ -1,7 +1,7 @@
 # libcpb_shim.so：以 LD_PRELOAD 加载到 FRR 协议进程，报文改走 VPP cpbridge。
 LIBDIR ?= /usr/lib/frr
 CFLAGS ?= -O2 -g
-CFLAGS += -fPIC -Wall -fvisibility=hidden -I../include
+override CFLAGS += -fPIC -Wall -fvisibility=hidden -I../include
 
 all: libcpb_shim.so
 
