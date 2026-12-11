@@ -41,6 +41,7 @@ docker exec -it cpe-routing python3 -m ge_ne.cli
 | `docs/部署与使用.md` | 安装、启停、管理口、低内存、常见问题 |
 | `docs/华为命令参考.md` | 华为风格命令、`?` 帮助、Tab 补全、缩写、L3EVPN over SRv6 BE/TE 配置 |
 | `docs/华为命令-FRR全量对照.md` | FRR 全部命令的华为写法（自动生成） |
+| `docs/华为路由器功能对比.md` | 与华为路由器逐项对比：可用 / 部分 / 未实现及优先级；命令审计结果 |
 | `docs/组网测试方案-L3EVPN-SRv6.md` | 两台虚机组网测试的逐步操作与交回清单 |
 | `docs/VPP工作原理核查.md` | VPP 数据面各路径的工作方式、证据与发现的问题 |
 | `docs/技术选型.md` | 方案选择与开源组件 |
@@ -52,11 +53,13 @@ docker exec -it cpe-routing python3 -m ge_ne.cli
 ## 目录
 
 ```
-src/ge_ne/        管理面：华为 CLI、命令树、启动编排、Web/NETCONF/指标、扩展引擎
+src/ge_ne/        管理面：华为 CLI（cli/cmdtree/hwdisplay/ops/diag/static）、AAA 与 SSH/NETCONF（aaa/mgmtcli/sshd/netconf）、
+                  SNMP/Syslog/NTP（oam/snmp_if）、启动编排、扩展引擎；YANG 在 src/ge_ne/data/yang
 src/cpbridge/     合一组件：VPP 插件、zebra 模块、协议进程 shim、FRR 补丁、线协议头
 scripts/          启停、编译、联调与验收脚本
 docker/           单容器镜像
-tests/            不依赖守护进程的单元测试
+tests/            单元测试（test_unit.py）与活网元验收（live_mgmt.py 管理面、live_oam.py 运维面）
+tools/            FRR 命令生成、命令文档生成、命令行审计（audit_cli.py）
 ```
 
 部署是单机 Docker Compose，或 Ubuntu 24.04 上的 `ip netns`，不使用 Kubernetes。配置执行 `save` 后写入启动配置，重启回放。

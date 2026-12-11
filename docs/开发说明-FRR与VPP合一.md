@@ -172,3 +172,23 @@ sudo ARTIFACTS_DIR=build/artifacts-arm64 IMAGE=<arm64 镜像> ./scripts/pack-off
 ```
 
 包内 `install.sh host` 宿主机直装（一台机多网元、组网测试），`install.sh docker` 起单网元容器；都会先校验包架构与本机一致。
+
+## 9. 管理面与运维面（12-11 第二轮）
+
+| 模块 | 作用 |
+| --- | --- |
+| `src/ge_ne/cmdtree.py` | 命令树。新增“选项集合”语法 `@名字`：任意顺序、可重复的选项（ping/tracert/静态路由的可选参数），`?` 帮助按上下文给出 |
+| `src/ge_ne/hwdisplay.py` | 华为格式的 display：路由表、BGP/EVPN、IS-IS/OSPF 邻居、接口、ARP/ND、版本、CPU/内存、SRv6 locator。数据取 FRR `json` 输出与 VPP |
+| `src/ge_ne/ops.py` | 配置文件（compare/reset saved-configuration/display startup）、reset 类、诊断信息、硬件信息、fib、路由策略显示 |
+| `src/ge_ne/diag.py` + `src/cpbridge/vpp_plugin/probe.c` | ping/tracert。VPP 插件新增 `cpb probe`：在指定 FIB 表里构造 ICMP/UDP 探测送进 ip4/ip6-lookup，接管 ICMP echo-reply/超时/不可达（不是本会话的 echo-reply 转交 ping 插件），支持 TTL、TOS、DF、源地址/源接口 |
+| `src/ge_ne/static.py` | 静态路由（vpn-instance、NULL0、出接口、tag、description），FRR staticd 下发 |
+| `src/ge_ne/aaa.py` / `mgmtcli.py` | 本地用户（PBKDF2）、口令策略、登录锁定、权限级别；aaa / stelnet / ssh user / user-interface vty / netconf 命令与 display |
+| `src/ge_ne/sshd.py` | paramiko SSH 服务：STelnet 命令行（与 necli 同一个行编辑器）、exec、netconf 子系统；监听套接字在管理命名空间里创建（setns 只作用于建套接字的线程） |
+| `src/ge_ne/netconf.py` | NETCONF 服务端（RFC 6241/6242）。写操作一律翻译成华为 CLI 交给 Shell 执行，与命令行同路径、同审计 |
+| `src/ge_ne/oam.py` / `snmp_if.py` | SNMP（按配置生成 snmpd.conf，IF-MIB 由 pass_persist 从 VPP 取）、Trap、Syslog、NTP（SNTP）、时区；cipher 用网元本地密钥可逆加密 |
+
+管理命名空间：宿主机方式为 `whitebox-host`（即宿主机网络），容器方式为容器自身；可用 `NE_MGMT_NETNS` 覆盖。
+网元数据口所在的命名空间不对外提供管理服务。
+
+运行配置（`display current-configuration`）由状态渲染，顺序与华为一致；接口/IS-IS/OSPF 视图里执行成功、但渲染器没有专门字段的命令
+记在 `cfg_extra`，渲染时补回对应配置块，保证“敲过的配置都看得到”。
