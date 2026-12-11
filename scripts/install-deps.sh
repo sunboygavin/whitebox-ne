@@ -11,19 +11,29 @@ export DEBIAN_FRONTEND=noninteractive
 apt-get update
 apt-get install -y iproute2 python3 python3-cryptography curl ca-certificates snmpd snmp
 if ! dpkg -s vpp-dev >/dev/null 2>&1; then
-  mkdir -p /tmp/vppdebs
-  base=https://packagecloud.io/fdio/release/ubuntu
-  for f in \
-    pool/noble/main/libv/vpp/libvppinfra_26.10-release_amd64.deb \
-    pool/noble/main/libv/vpp/libvppinfra-dev_26.10-release_amd64.deb \
-    pool/noble/main/v/vpp/vpp_26.10-release_amd64.deb \
-    pool/noble/main/v/vpp/vpp-dev_26.10-release_amd64.deb \
-    pool/noble/main/v/vpp/vpp-plugin-core_26.10-release_amd64.deb \
-    pool/noble/main/v/vpp/vpp-crypto-engines_26.10-release_amd64.deb
-  do
-    curl -fL --retry 3 -o "/tmp/vppdebs/$(basename "$f")" "$base/$f"
-  done
-  VPP_INSTALL_SKIP_SYSCTL=1 apt-get install -y /tmp/vppdebs/*.deb || VPP_INSTALL_SKIP_SYSCTL=1 dpkg --configure -a
+  # 架构自适应：amd64 构建机取 amd64 包，arm64 构建机取 arm64 包。
+  # 可用 VPP_DEBS_DIR 指向预先下载好的 deb 目录（无外网安装场景）。
+  ARCH="$(dpkg --print-architecture)"
+  if [[ "$ARCH" != "amd64" && "$ARCH" != "arm64" ]]; then
+    echo "不支持的架构 $ARCH（仅 amd64/arm64）" >&2
+    exit 1
+  fi
+  DEBSDIR="${VPP_DEBS_DIR:-/tmp/vppdebs}"
+  mkdir -p "$DEBSDIR"
+  if ! compgen -G "$DEBSDIR/libvppinfra_*_${ARCH}.deb" >/dev/null 2>&1; then
+    base=https://packagecloud.io/fdio/release/ubuntu
+    for f in \
+      pool/noble/main/libv/vpp/libvppinfra_26.10-release_${ARCH}.deb \
+      pool/noble/main/libv/vpp/libvppinfra-dev_26.10-release_${ARCH}.deb \
+      pool/noble/main/v/vpp/vpp_26.10-release_${ARCH}.deb \
+      pool/noble/main/v/vpp/vpp-dev_26.10-release_${ARCH}.deb \
+      pool/noble/main/v/vpp/vpp-plugin-core_26.10-release_${ARCH}.deb \
+      pool/noble/main/v/vpp/vpp-crypto-engines_26.10-release_${ARCH}.deb
+    do
+      curl -fL --connect-timeout 20 --max-time 300 --retry 3 -o "$DEBSDIR/$(basename "$f")" "$base/$f"
+    done
+  fi
+  VPP_INSTALL_SKIP_SYSCTL=1 apt-get install -y "$DEBSDIR"/*_"${ARCH}".deb || VPP_INSTALL_SKIP_SYSCTL=1 dpkg --configure -a
 fi
 if [[ "${NE_DATAPATH:-cpbridge}" == "legacy" ]]; then
   apt-get install -y frr frr-pythontools

@@ -1,57 +1,95 @@
 #!/bin/bash
-# 在有网络的构建机上生成离线安装包。安装机不需要访问 Ubuntu 或 packagecloud。
-# 产物：dist/whitebox-ne-offline-<version>.tar.gz
-# GitHub 上同一文件由工作流 offline-package 上传为 Actions artifact「whitebox-ne-offline」。
+# 生成离线安装包（按架构各一个）。在有网络、装了 Docker（含 buildx）的构建机上执行。
+#
+#   sudo ./scripts/pack-offline.sh            # 本机架构
+#   sudo ./scripts/pack-offline.sh arm64      # 交叉打 arm64（构建机需 qemu binfmt，比较慢）
+#   sudo ./scripts/pack-offline.sh amd64
+#
+# 产物：dist/whitebox-ne-offline-<版本>-<架构>.tar.gz（及 .sha256）
+# 包内：
+#   ARCH / VERSION            架构与版本（install.sh 会校验架构）
+#   install.sh                安装脚本：host（宿主机直装，多网元/组网测试用）或 docker（单网元容器）
+#   host/frr-cpbridge-root.tar.gz   FRR 8.4.4（含本仓库补丁）+ zebra_vpp + shim + VPP cpbridge 插件
+#   host/debs/                VPP 26.10 与运行库 deb（干净的 Ubuntu 24.04 缺什么就带什么）
+#   image/whitebox-cpe.tar.gz 容器镜像（docker 模式用）
+#   app/                      管理面（华为 CLI、脚本、文档），装到 /opt/whitebox-ne
+#
+# 可选环境变量：
+#   DOCKERFILE=...    换用别的 Dockerfile（默认 docker/Dockerfile.cpe）
+#   ARTIFACTS_DIR=... 已有的 artifacts 目录（跳过构建），IMAGE=已有镜像名（跳过镜像构建）
+#   BUILD_ARGS="..."  追加给 docker buildx build 的参数（如代理）
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
-if ! command -v docker >/dev/null; then
-  echo "构建机需要 Docker" >&2
-  exit 1
-fi
-if [[ "$(id -u)" -ne 0 ]]; then
-  exec sudo -E "$0" "$@"
-fi
+if [[ "$(id -u)" -ne 0 ]]; then exec sudo -E "$0" "$@"; fi
+command -v docker >/dev/null || { echo "构建机需要 Docker" >&2; exit 1; }
 
+ARCH="${1:-$(dpkg --print-architecture 2>/dev/null || echo amd64)}"
+[[ "$ARCH" == amd64 || "$ARCH" == arm64 ]] || { echo "只支持 amd64 / arm64" >&2; exit 1; }
 VERSION="$(python3 -c 'import sys; sys.path.insert(0,"src"); import ge_ne; print(ge_ne.__version__)')"
+GIT="$(git rev-parse --short HEAD 2>/dev/null || echo nogit)"
+DOCKERFILE="${DOCKERFILE:-docker/Dockerfile.cpe}"
+read -r -a EXTRA <<<"${BUILD_ARGS:-}"
+ART="${ARTIFACTS_DIR:-$ROOT/build/artifacts-$ARCH}"
+IMAGE="${IMAGE:-}"
+
+if [[ -z "${ARTIFACTS_DIR:-}" ]]; then
+  echo "== 构建产物（$ARCH）"
+  rm -rf "$ART"
+  docker buildx build --platform "linux/$ARCH" "${EXTRA[@]}" -f "$DOCKERFILE" \
+    --target artifacts --output "type=local,dest=$ART" .
+fi
+if [[ -z "$IMAGE" ]]; then
+  IMAGE="whitebox-cpe:${VERSION}-${ARCH}"
+  echo "== 构建镜像 $IMAGE"
+  docker buildx build --platform "linux/$ARCH" "${EXTRA[@]}" -f "$DOCKERFILE" -t "$IMAGE" --load .
+fi
+IMG_ARCH="$(docker image inspect --format '{{.Architecture}}' "$IMAGE")"
+[[ "$IMG_ARCH" == "$ARCH" ]] || { echo "镜像架构 $IMG_ARCH 与目标 $ARCH 不一致" >&2; exit 1; }
+[[ -x "$ART/out/usr/lib/frr/zebra" ]] || { echo "$ART 里没有 FRR 产物" >&2; exit 1; }
+file "$ART/out/usr/lib/frr/zebra" 2>/dev/null | grep -q "$([[ $ARCH == arm64 ]] && echo aarch64 || echo x86-64)" \
+  || { echo "FRR 产物架构不是 $ARCH" >&2; exit 1; }
+
 STAGE="$(mktemp -d)"
-PKG="$STAGE/whitebox-ne-offline"
-mkdir -p "$PKG/image" "$PKG/compose" "$PKG/scripts" "$PKG/docs" "$PKG/src/ge_ne"
-
-echo "构建镜像 whitebox-cpe:latest"
-docker build -f docker/Dockerfile.cpe -t whitebox-cpe:latest "$ROOT"
-echo "导出镜像（安装机执行 docker load，不再 apt/curl）"
+NAME="whitebox-ne-offline-${VERSION}-${ARCH}"
+PKG="$STAGE/$NAME"
+mkdir -p "$PKG/host/debs" "$PKG/image" "$PKG/app"
+echo "$ARCH" > "$PKG/ARCH"
+echo "${VERSION} (${GIT})" > "$PKG/VERSION"
+tar -C "$ART/out" -czf "$PKG/host/frr-cpbridge-root.tar.gz" .
+cp "$ART"/rtdebs/*.deb "$PKG/host/debs/"
+cp -n "$ART"/debs/*.deb "$PKG/host/debs/" 2>/dev/null || true
+echo "== 导出镜像"
+docker tag "$IMAGE" whitebox-cpe:latest
 docker save whitebox-cpe:latest | gzip -1 > "$PKG/image/whitebox-cpe.tar.gz"
-
-cp docker-compose.cpe.yml docker-compose.dual.yml "$PKG/compose/"
 cp scripts/install-offline.sh "$PKG/install.sh"
-cp scripts/jump-dual-l3vpn.sh scripts/jump-dual-security.sh scripts/l2vpn-local-lab.sh \
-   scripts/vlan-vpp-lab.sh scripts/srv6-policy-check.sh \
-   scripts/node-jump.sh scripts/node-bot.sh \
-   scripts/wg-underlay.sh scripts/necli scripts/stop-ne.sh scripts/start-ne.sh \
-   "$PKG/scripts/"
-cp docs/部署与使用.md docs/离线安装.md docs/运维.md docs/跨主机L3VPN-SRv6.md docs/二层EVPN.md docs/阿里云部署.md \
-   docs/华为命令与操作.md docs/数联CPE对标矩阵.md "$PKG/docs/"
-cp -a src/ge_ne/. "$PKG/src/ge_ne/"
-chmod +x "$PKG/install.sh" "$PKG/scripts/"*.sh "$PKG/scripts/necli"
+mkdir -p "$PKG/app/src" "$PKG/app/scripts" "$PKG/app/docs" "$PKG/app/docker"
+cp -a src/ge_ne "$PKG/app/src/"
+find "$PKG/app/src" -name __pycache__ -prune -exec rm -rf {} +
+cp -a scripts/. "$PKG/app/scripts/"
+cp -a docs/. "$PKG/app/docs/"
+cp docker/entrypoint-cpe.sh "$PKG/app/docker/"
+cp docker-compose.cpe.yml docker-compose.dual.yml README.md "$PKG/app/" 2>/dev/null || true
+chmod +x "$PKG/install.sh" "$PKG/app/scripts/"*.sh "$PKG/app/scripts/necli"
 
-cat > "$PKG/README.txt" << EOF
-数联 CPE 离线安装包 ${VERSION}
-镜像已包含 FRR 与 VPP，安装机不需要外网。
-安装：sudo ./install.sh routing
-      sudo ./install.sh security
-双实例三层：sudo ./scripts/jump-dual-l3vpn.sh
-双实例安全版：sudo ./scripts/jump-dual-security.sh
-二层 EVPN：sudo ./scripts/l2vpn-local-lab.sh
-VLAN 子接口：sudo ./scripts/vlan-vpp-lab.sh
-SRv6 policy：sudo ./scripts/srv6-policy-check.sh <vpp.sock>
-用法见 docs/部署与使用.md 和 docs/离线安装.md
-管理口不要使用宿主机 8081。路由版默认 TCP 8787，安全版默认 TCP 18081。
+cat > "$PKG/README.txt" <<EOF
+数联 CPE 离线安装包 ${VERSION}（${GIT}），架构 ${ARCH}
+FRR 8.4.4 + VPP 26.10 合一（cpbridge），不需要外网。
+
+宿主机直装（组网测试、一台机多网元）：
+  sudo ./install.sh host
+  然后：cd /opt/whitebox-ne && sudo ./scripts/srv6-evpn-lab.sh          # 单机三网元 L3EVPN over SRv6
+        两台虚机组网见 docs/组网测试方案-L3EVPN-SRv6.md
+容器（单网元）：
+  sudo ./install.sh docker routing      # 或 security
+校验：sha256sum -c SHA256SUMS
+架构不符（例如 arm64 包装到 x86 机）时 install.sh 直接退出。
 EOF
+(cd "$PKG" && find . -type f ! -name SHA256SUMS -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS)
 
 mkdir -p "$ROOT/dist"
-OUT="$ROOT/dist/whitebox-ne-offline-${VERSION}.tar.gz"
-tar -C "$STAGE" -czf "$OUT" whitebox-ne-offline
-sha256sum "$OUT" | tee "$OUT.sha256"
+OUT="$ROOT/dist/${NAME}.tar.gz"
+tar -C "$STAGE" -czf "$OUT" "$NAME"
+(cd "$ROOT/dist" && sha256sum "$(basename "$OUT")" | tee "$(basename "$OUT").sha256")
 rm -rf "$STAGE"
 echo "OFFLINE_PACKAGE $OUT"

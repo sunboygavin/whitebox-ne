@@ -6,7 +6,7 @@
 #   4. VPP 插件 cpbridge_plugin.so（接口上报、punt 上送、报文下发）
 #
 # 前提：已安装 VPP 26.10 的 vpp / vpp-dev / libvppinfra-dev（scripts/install-deps.sh 会装）。
-# 用法：sudo ./scripts/build-cpbridge.sh [--skip-frr]
+# 用法：sudo ./scripts/build-cpbridge.sh [--skip-frr | --only-frr]
 #   FRR_SRC=/path  复用已编译的 FRR 源码树
 #   DESTDIR=/out   安装到暂存目录（Docker 多阶段构建用）
 set -euo pipefail
@@ -16,7 +16,13 @@ FRR_SRC="${FRR_SRC:-/usr/src/frr}"
 DESTDIR="${DESTDIR:-}"
 JOBS="${JOBS:-$(nproc)}"
 SKIP_FRR=0
+ONLY_FRR=0
 [[ "${1:-}" == "--skip-frr" ]] && SKIP_FRR=1
+[[ "${1:-}" == "--only-frr" ]] && ONLY_FRR=1
+# 有 ccache 就用（Docker 构建挂了缓存目录时，改补丁后的重编只编改动的文件）
+if command -v ccache >/dev/null && [[ -z "${CC:-}" ]]; then
+  export CC="ccache gcc"
+fi
 
 export DEBIAN_FRONTEND=noninteractive
 if [[ "${NO_APT:-}" != "1" ]]; then
@@ -25,7 +31,7 @@ if [[ "${NO_APT:-}" != "1" ]]; then
     build-essential cmake pkg-config git autoconf automake libtool make \
     libreadline-dev texinfo bison flex libc-ares-dev python3-dev \
     libjson-c-dev libelf-dev libcap-dev libyang2-dev libprotobuf-c-dev \
-    protobuf-c-compiler libpcre2-dev libunwind-dev ca-certificates
+    protobuf-c-compiler libpcre2-dev libunwind-dev ca-certificates ccache
 fi
 
 if ! getent group frrvty >/dev/null; then groupadd -r frrvty; fi
@@ -64,6 +70,10 @@ if [[ $SKIP_FRR -eq 0 ]]; then
   install -D -m 0644 tools/etc/frr/vtysh.conf "$DESTDIR/etc/frr/vtysh.conf"
   [[ -z "$DESTDIR" ]] && ldconfig
 fi
+if [[ $ONLY_FRR -eq 1 ]]; then
+  echo "FRR installed${DESTDIR:+ into $DESTDIR}"
+  exit 0
+fi
 
 make -C "$ROOT/src/cpbridge/frr" FRR_SRC="$FRR_SRC" clean all
 make -C "$ROOT/src/cpbridge/frr" FRR_SRC="$FRR_SRC" install DESTDIR="$DESTDIR"
@@ -73,7 +83,9 @@ make -C "$ROOT/src/cpbridge/shim" install DESTDIR="$DESTDIR"
 BUILD="$(mktemp -d)"
 cmake -S "$ROOT/src/cpbridge/vpp_plugin" -B "$BUILD" -DCMAKE_BUILD_TYPE=Release >/dev/null
 cmake --build "$BUILD" -j"$JOBS"
-MULTIARCH="$(dpkg-architecture -qDEB_HOST_MULTIARCH 2>/dev/null || echo x86_64-linux-gnu)"
+# x86_64-linux-gnu / aarch64-linux-gnu，与 VPP 插件目录一致
+MULTIARCH="$(gcc -dumpmachine 2>/dev/null | sed 's/-pc-/-/; s/-unknown-/-/')"
+[[ -n "$MULTIARCH" ]] || MULTIARCH="$(dpkg-architecture -qDEB_HOST_MULTIARCH)"
 install -D -m 0644 "$BUILD/lib/vpp_plugins/cpbridge_plugin.so" \
   "$DESTDIR/usr/lib/${MULTIARCH}/vpp_plugins/cpbridge_plugin.so"
 rm -rf "$BUILD"

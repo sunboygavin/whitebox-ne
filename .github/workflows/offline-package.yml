@@ -3,22 +3,47 @@ name: offline-package
 on:
   push:
     branches:
-      - cursor/shulian-cpe-frr-vpp-68a7
+      - master
+      - 'feature/**'
   workflow_dispatch:
 
 jobs:
-  pack:
+  amd64:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
-      - name: Build offline tarball
-        run: sudo ./scripts/pack-offline.sh
-      - name: Publish install package
-        uses: actions/upload-artifact@v4
+      - uses: docker/setup-buildx-action@v3
+      - name: Build amd64 offline package
+        run: sudo ./scripts/pack-offline.sh amd64
+      - uses: actions/upload-artifact@v4
         with:
-          name: whitebox-ne-offline
+          name: whitebox-ne-offline-amd64
           path: |
-            dist/whitebox-ne-offline-*.tar.gz
-            dist/whitebox-ne-offline-*.tar.gz.sha256
+            dist/whitebox-ne-offline-*-amd64.tar.gz
+            dist/whitebox-ne-offline-*-amd64.tar.gz.sha256
+          retention-days: 90
+          if-no-files-found: error
+
+  arm64:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+      - name: Cross-compile arm64 components (no emulation)
+        run: sudo ./scripts/cross-build-arm64.sh
+      - name: Build arm64 runtime image from prebuilt components (apt under qemu)
+        run: |
+          sudo docker buildx build --platform linux/arm64 --build-arg OUT_STAGE=prebuilt \
+            --build-context prebuilt=build/artifacts-arm64 \
+            -f docker/Dockerfile.cpe -t whitebox-cpe:arm64 --load .
+      - name: Pack arm64 offline package
+        run: sudo ARTIFACTS_DIR=build/artifacts-arm64 IMAGE=whitebox-cpe:arm64 ./scripts/pack-offline.sh arm64
+      - uses: actions/upload-artifact@v4
+        with:
+          name: whitebox-ne-offline-arm64
+          path: |
+            dist/whitebox-ne-offline-*-arm64.tar.gz
+            dist/whitebox-ne-offline-*-arm64.tar.gz.sha256
           retention-days: 90
           if-no-files-found: error

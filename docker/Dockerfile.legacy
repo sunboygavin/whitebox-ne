@@ -1,7 +1,7 @@
-# 数联 CPE 镜像（legacy 数据面：FRR 走内核 + VPP 转发）。
-# 用于跨机 L3VPN over SRv6 / 离线安装；FRR 用发行版 apt 包，无需源码编译。
-# 架构自适应 amd64 / arm64（VPP deb 按 dpkg 架构拉取）。
-ARG VPP_VER=26.10-release
+# 数联 CPE 镜像（legacy 数据面：FRR 走内核 + VPP linux-cp）。FRR 用发行版 apt 包，无需源码编译。
+# 注意：legacy 模式的 SRv6 VPN 只有控制面，数据面不通（见 docs/VPP工作原理核查.md 第 3 节）；
+# L3EVPN over SRv6 请用 docker/Dockerfile.cpe（合一模式）或离线包。
+# 架构自适应 amd64 / arm64；VPP deb 先用 scripts/prepare-vppdebs.sh 下载到 docker/vppdebs/。
 
 FROM ubuntu:24.04
 ENV DEBIAN_FRONTEND=noninteractive \
@@ -13,10 +13,9 @@ ENV DEBIAN_FRONTEND=noninteractive \
     NE_VPP_HEAP=128M \
     NE_VPP_PLUGINS=core
 
-# 构建机 apt 源换清华 HTTP（base 镜像无 CA 证书，HTTPS 源不可用）
-ARG VPP_VER=26.10-release
-
-RUN sed -i "s|http://ports.ubuntu.com/ubuntu-ports/|http://mirrors.tuna.tsinghua.edu.cn/ubuntu-ports/|g; s|http://archive.ubuntu.com/ubuntu/|http://mirrors.tuna.tsinghua.edu.cn/ubuntu-ports/|g; s|http://security.ubuntu.com/ubuntu/|http://mirrors.tuna.tsinghua.edu.cn/ubuntu-ports/|g" /etc/apt/sources.list.d/ubuntu.sources 2>/dev/null || true
+# 构建机 apt 源换清华 HTTP（base 镜像无 CA 证书，HTTPS 源不可用）。
+# arm64 用 ubuntu-ports，amd64 用 ubuntu（原来两者都换成 ubuntu-ports，amd64 会 404）
+RUN sed -i "s|http://ports.ubuntu.com/ubuntu-ports/|http://mirrors.tuna.tsinghua.edu.cn/ubuntu-ports/|g; s|http://archive.ubuntu.com/ubuntu/|http://mirrors.tuna.tsinghua.edu.cn/ubuntu/|g; s|http://security.ubuntu.com/ubuntu/|http://mirrors.tuna.tsinghua.edu.cn/ubuntu/|g" /etc/apt/sources.list.d/ubuntu.sources 2>/dev/null || true
 
 # VPP deb 由构建机预先下载到 docker/vppdebs/，避免容器内 curl 受网络波动影响
 COPY docker/vppdebs/ /debs/
