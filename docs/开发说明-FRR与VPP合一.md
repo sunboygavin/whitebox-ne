@@ -45,6 +45,7 @@ BGP 是 TCP，不能靠逐包转发让 FRR 自己当 TCP 栈。bgpd 的 TCP 会�
 | `src/cpbridge/frr/vppapi.c/.h` | VAPI 封装（与 FRR 头文件隔离，内部加锁） |
 | `src/cpbridge/frr_patches/0001-zebra-admin-flags-hook.patch` | FRR 8.4.4 补丁：`if_set_flags/if_unset_flags` 前调用 `zebra_if_admin_flags` 钩子，外部数据面接管时不走 ioctl |
 | `src/cpbridge/frr_patches/0002-bgpd-evpn-type5-over-srv6.patch` | FRR 8.4.4 补丁：EVPN Type-5 over SRv6（RFC 9252），见 7.2 |
+| `src/cpbridge/frr_patches/0003-bfdd-skip-vrf-without-kernel-device.patch` | FRR 8.4.4 补丁：VPP 侧建的 VRF（如 vpn1）在控制面 netns 里没有内核设备，原版 bfdd 建 VRF 套接字失败会 assert 退出；改为跳过该 VRF 的 BFD 套接字（VRF 内 BFD 暂不支持，默认 VRF 不受影响） |
 | `src/ge_ne/srv6evpn.py` | 华为 VPN 实例 / SRv6 / TE policy / L3EVPN 命令的落地（生成 `zebra_vpp.conf` 与 FRR 配置） |
 | `src/ge_ne/frrmap.py`、`src/ge_ne/data/frr_cli.json`、`tools/gen_frr_cli.py` | FRR 全量命令的华为化（见《华为命令参考》第二章） |
 | `scripts/srv6-evpn-lab.sh`、`scripts/srv6-evpn-2vm.sh`、`scripts/lib-srv6-evpn.sh` | L3EVPN over SRv6 组网测试（单机三网元 / 两台虚机） |

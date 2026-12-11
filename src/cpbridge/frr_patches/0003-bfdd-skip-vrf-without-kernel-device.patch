@@ -1,0 +1,34 @@
+diff --git a/bfdd/bfd.c b/bfdd/bfd.c
+index 4367f25..37f8045 100644
+--- a/bfdd/bfd.c
++++ b/bfdd/bfd.c
+@@ -1956,6 +1956,29 @@ static int bfd_vrf_enable(struct vrf *vrf)
+ 	if (bglobal.debug_zebra)
+ 		zlog_debug("VRF enable add %s id %u", vrf->name, vrf->vrf_id);
+ 
++	/*
++	 * whitebox-ne: VRFs created by the VPP datapath (zebra -M vpp) have
++	 * no kernel VRF device, so binding a socket to them fails and the
++	 * stock code aborts the daemon. Skip the per-VRF sockets instead.
++	 */
++	if (vrf->vrf_id != VRF_DEFAULT && !vrf_is_backend_netns()
++	    && if_nametoindex(vrf->name) == 0) {
++		zlog_warn("VRF %s has no kernel device, BFD sockets not created",
++			  vrf->name);
++		if (!bvrf->bg_shop)
++			bvrf->bg_shop = -1;
++		if (!bvrf->bg_mhop)
++			bvrf->bg_mhop = -1;
++		if (!bvrf->bg_shop6)
++			bvrf->bg_shop6 = -1;
++		if (!bvrf->bg_mhop6)
++			bvrf->bg_mhop6 = -1;
++		if (!bvrf->bg_echo)
++			bvrf->bg_echo = -1;
++		if (!bvrf->bg_echov6)
++			bvrf->bg_echov6 = -1;
++	}
++
+ 	if (!bvrf->bg_shop)
+ 		bvrf->bg_shop = bp_udp_shop(vrf);
+ 	if (!bvrf->bg_mhop)

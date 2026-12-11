@@ -494,7 +494,7 @@ def start(profile_name: str, name: str, foreground: bool) -> None:
     user = (root / "mgmt.user").read_text(encoding="utf-8").strip()
     print(f"mgmt http://0.0.0.0:8080 user={user} password_file={root / 'mgmt.password'}")
     del pw
-    print(f"started {name} profile={profile.name} vpp={sock} frr=-N {name}")
+    print(f"started {name} profile={profile.name} vpp={sock} frr=-N {name}", flush=True)
     if not foreground:
         return
     def _stop(signum, frame):

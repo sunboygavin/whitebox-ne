@@ -5,6 +5,8 @@
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 export PYTHONPATH="${ROOT}/src${PYTHONPATH:+:$PYTHONPATH}"
+# 输出重定向到文件时 python 会整块缓冲，"started" 行要及时落盘（脚本靠它判断启动完成）。
+export PYTHONUNBUFFERED=1
 PROFILE="${1:-${NE_PROFILE:-routing}}"
 NAME="${2:-${NE_NAME:-cpe-${PROFILE}}}"
 if [[ "${NE_IN_CONTAINER:-}" == "1" ]]; then
