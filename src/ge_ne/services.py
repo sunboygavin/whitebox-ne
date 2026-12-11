@@ -15,15 +15,21 @@ def start_background(name: str, root: Path, profile: str, security: bool) -> lis
 
     start_web(name, root)
     start_alarm_poller(name, root)
+    from . import sshd
+
+    # SSH 命令行（STelnet）与 NETCONF：标准 SSH 传输，监听在管理命名空间，端口按配置
+    sshd.start(name, root)
+    from . import oam
+
+    # SNMP / Syslog / NTP：按配置对账（取代原来写死 public 团体名的 snmpd）
+    oam.start(name, root)
     threads = [
         threading.Thread(target=_telemetry, args=(root,), name="telemetry", daemon=True),
-        threading.Thread(target=_netconf, args=(name, root), name="netconf", daemon=True),
     ]
     if security:
         threads.append(threading.Thread(target=_ztna, args=(name,), name="ztna", daemon=True))
     for th in threads:
         th.start()
-    _start_snmp(root, profile)
     return threads
 
 
@@ -100,42 +106,6 @@ def _serve_once(root: Path) -> None:
                 conn.close()
 
     threading.Thread(target=serve, name="metrics-http", daemon=True).start()
-
-
-def _netconf(name: str, root: Path) -> None:
-    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    sock.bind(("0.0.0.0", 830))
-    sock.listen(8)
-    hello = (
-        '<?xml version="1.0" encoding="UTF-8"?>'
-        '<hello xmlns="urn:ietf:params:xml:ns:netconf:base:1.0">'
-        "<capabilities><capability>urn:ietf:params:netconf:base:1.0</capability></capabilities>"
-        "</hello>]]>]]>"
-    ).encode()
-    while True:
-        conn, _ = sock.accept()
-        try:
-            conn.sendall(hello)
-            data = b""
-            conn.settimeout(3)
-            try:
-                while True:
-                    chunk = conn.recv(4096)
-                    if not chunk:
-                        break
-                    data += chunk
-                    if b"]]>]]>" in data:
-                        break
-            except socket.timeout:
-                pass
-            from .mgmt import netconf_reply
-
-            conn.sendall(netconf_reply(name, data))
-        except Exception:
-            pass
-        finally:
-            conn.close()
 
 
 def _ztna(name: str) -> None:

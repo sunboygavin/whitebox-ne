@@ -1,7 +1,8 @@
 #!/bin/bash
 # 华为风格 CLI。用法: sudo ./scripts/necli --name cpe-routing -c "display version"
 set -euo pipefail
-ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+# 经 /usr/local/bin/necli 等链接调用时也要找到安装目录
+ROOT="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)"
 export PYTHONPATH="${ROOT}/src${PYTHONPATH:+:$PYTHONPATH}"
 if [[ "$(id -u)" -ne 0 ]]; then
   exec sudo -E PYTHONPATH="$PYTHONPATH" python3 -m ge_ne.cli "$@"

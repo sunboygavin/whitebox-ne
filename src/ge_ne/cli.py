@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import shlex
 import sys
 from pathlib import Path
@@ -20,6 +21,12 @@ class Shell:
         self.node = node
         self.stack = ["user"]
         self.ctx: dict = {}
+        # 本地控制台（necli）视为 15 级；SSH/NETCONF 会话由 sshd 按 AAA 用户改写
+        self.user = "console"
+        self.level = 15
+        self.source = "cli"
+        self._applied_line = ""
+        self.history: list[str] = []
 
     @property
     def view(self) -> str:
@@ -66,6 +73,8 @@ class Shell:
             return f"[{name}-route-policy]"
         if v == "bfd":
             return f"[{name}-bfd]"
+        if v == "ui-vty":
+            return f"[{name}-ui-vty{self.ctx.get('vty', '0 4').replace(' ', '-')}]"
         if v == "bfd-sess":
             return f"[{name}-bfd-{self.ctx.get('bfd')}]"
         return f"[{name}-{v}]"
@@ -84,6 +93,18 @@ class Shell:
         return "\n".join(out)
 
     def execute(self, line: str, source: str = "cli") -> str:
+        self._applied_line = ""
+        if line.strip() and source not in ("internal", "diag"):
+            self.history = (self.history + [line.strip()])[-10:]
+        if self.level < 15 and line.strip() and not line.strip().endswith("?"):
+            from . import aaa
+
+            full, err = self._resolve(line.strip())
+            if not err and not aaa.level_allows(self.level, full, self.view):
+                result = "Error: Unrecognized command found at '^' position.（用户级别不足）"
+                self._after(line, result, source)
+                return result
+        self._view_before = (self.view, self.ctx.get("if"))
         try:
             result = self._execute(line)
         except FeatureDisabled as exc:
@@ -95,13 +116,43 @@ class Shell:
         return result
 
     def _after(self, line: str, result: str, source: str) -> None:
-        self.node.audit(source, line, result)
+        from .aaa import mask_secret
+
+        self.node.audit(source, mask_secret(line), result)
         if result.startswith("Error:"):
             return
         if line == "save" or line.startswith("display") or line.startswith("diagnose"):
             return
-        self.node.applied_cli.append(line)
+        w = line.split()
+        if w and w[0] in ("ping", "tracert") or w[:1] == ["screen-length"]:
+            return
+        self.node.applied_cli.append(self._applied_line or line)
+        self._note_block(self._applied_line or line)
+        self._applied_line = ""
         self.node.save()
+
+    def _note_block(self, line: str) -> None:
+        """记下接口/IS-IS/OSPF 视图里执行成功的命令，display current-configuration 据此补全
+        渲染器没有单独状态字段的配置行（举例：isis circuit-type p2p、cost-style wide）。"""
+        v, ifn = getattr(self, "_view_before", (self.view, self.ctx.get("if")))
+        if v == "interface" and ifn:
+            key = f"interface {ifn}"
+        elif v in ("isis", "ospf"):
+            key = v
+        else:
+            return
+        full, _ = cmdtree.expand(v, line, self.gview())
+        if full.split()[:1] in (["quit"], ["return"], ["display"]):
+            return
+        ext = self.node.cfg_extra.setdefault(key, [])
+        if full.startswith("undo "):
+            body = full[5:]
+            ext[:] = [x for x in ext if not (x == body or x.startswith(body + " "))]
+        else:
+            ext[:] = [x for x in ext if x != full]
+            ext.append(full)
+        if not ext:
+            self.node.cfg_extra.pop(key, None)
 
     # ----- VRP 在线帮助 / 补全 / 缩写 -----
     def gview(self, view: str | None = None) -> str | None:
@@ -134,6 +185,8 @@ class Shell:
             return self._help()
         if line.endswith("?"):
             return self.help(line)
+        if " | " in line and line.split()[0].startswith("dis"):
+            return self._pipe(line)
         line, err = self._resolve(line)
         if err:
             return err
@@ -160,10 +213,19 @@ class Shell:
             return ""
         if line.startswith("display "):
             return self._display(line[len("display ") :].strip())
-        if line.startswith("ping ") and self.view == "user":
-            return self._ping(shlex.split(line)[1:])
+        if line.startswith("ping ") or line.startswith("tracert "):
+            from . import diag
+
+            args = shlex.split(line)
+            return (diag.run_ping if args[0] == "ping" else diag.run_tracert)(self.node, args[1:])
         if line.startswith("diagnose"):
             return self._diagnose(line)
+        if line.split()[0] in ("compare", "reset", "startup"):
+            from . import ops
+
+            out = ops.handle_user(self, line)
+            if out is not None:
+                return out
         if self.view == "user":
             return "Error: 请先进入 system-view"
         return self._config(line)
@@ -172,13 +234,34 @@ class Shell:
         parts = shlex.split(line)
         if not parts:
             return ""
+        from . import mgmtcli
+
+        handled = mgmtcli.handle_config(self, parts, line)
+        if handled is not None:
+            return handled
+        from . import oam
+
+        handled = oam.handle_config(self, parts)
+        if handled is not None:
+            return handled
         handled = self._srv6_evpn(parts)
         if handled is not None:
             if not handled.startswith("Error:"):
                 self.node.save()
             return handled
         if parts[0] == "sysname" and len(parts) >= 2:
+            if not re.fullmatch(r"[A-Za-z0-9._-]{1,246}", parts[1]):
+                return "Error: 设备名只能包含字母、数字和 . _ -，长度 1-246"
             self.node.sysname = parts[1]
+            # FRR 主机名同步：IS-IS 动态主机名、BGP hostname 能力、日志里都用设备名
+            try:
+                self.node.backend.frr_set(f"hostname {parts[1]}")
+            except CommandError:
+                pass
+            self.node.save()
+            return ""
+        if parts[:2] == ["undo", "interface"] and len(parts) >= 3 and self.view == "system":
+            self.node.delete_interface(parts[2])
             self.node.save()
             return ""
         if parts[0] == "interface" and len(parts) >= 2:
@@ -190,29 +273,19 @@ class Shell:
             return ""
         if self.view == "interface":
             return self._if_cmd(parts)
-        if parts[:2] == ["ip", "route-static"] and len(parts) >= 5:
-            pref = 60
-            if "preference" in parts:
-                pref = int(parts[parts.index("preference") + 1])
-            nh = parts[4]
-            if not nh[0].isdigit():
-                # ip route-static 网段 掩码 出接口 [下一跳]
-                spec = self.node.ensure_if(nh)
-                rest = [x for x in parts[5:] if x != "preference" and not x.isdigit() or "." in x]
-                gw = rest[0] if rest else ""
-                self.node.add_route_if("ipv4", parts[2], parts[3], spec, gw, pref)
-                self.node.save()
-                return ""
-            self.node.add_route("ipv4", parts[2], parts[3], nh, pref)
-            self.node.save()
-            return ""
-        if parts[:2] == ["ipv6", "route-static"] and len(parts) >= 5:
-            self.node.add_route("ipv6", parts[2], parts[3], parts[4], 60)
-            self.node.save()
-            return ""
-        if parts[:3] == ["undo", "ip", "route-static"] and len(parts) >= 6:
-            cidr = parts[3] if "/" in parts[3] else f"{parts[3]}/{prefix_len(parts[4])}"
-            self.node.undo_route("ipv4", cidr, parts[5])
+        if parts[:2] in (["ip", "route-static"], ["ipv6", "route-static"]) or (
+                parts[0] == "undo" and parts[1:3] in (["ip", "route-static"], ["ipv6", "route-static"])):
+            from . import static
+
+            undo = parts[0] == "undo"
+            try:
+                r = static.parse(parts[1:] if undo else parts, self.node)
+                if undo:
+                    static.remove(self.node, r)
+                else:
+                    static.add(self.node, r)
+            except static.RouteError as exc:
+                return f"Error: {exc}"
             self.node.save()
             return ""
         if parts[0] == "ospf" and len(parts) == 2 and self.view == "system":
@@ -322,10 +395,14 @@ class Shell:
             self.stack.append("isis")
             return ""
         if self.view == "isis" and parts[0] == "network-entity":
+            if not re.fullmatch(r"[0-9A-Fa-f]{2}(\.[0-9A-Fa-f]{4}){1,6}\.[0-9A-Fa-f]{4}\.[0-9A-Fa-f]{4}\.[0-9A-Fa-f]{4}\.00", parts[1]):
+                return f"Error: NET {parts[1]} 格式错误（如 49.0001.0000.0000.0001.00）"
             self.ctx["net"] = parts[1]
+            self.node.set_isis(self.ctx["isis"], parts[1], None)
+            self.node.save()
             return ""
         if self.view == "isis" and parts[0] == "is-level":
-            self.node.set_isis(self.ctx["isis"], self.ctx.get("net", "49.0001.0000.0000.0001.00"), parts[1])
+            self.node.set_isis(self.ctx["isis"], self.ctx.get("net") or (self.node.isis or {}).get("net"), parts[1])
             self.node.save()
             return ""
         if parts[0] == "rip":
@@ -484,26 +561,6 @@ class Shell:
             return ""
         if parts[0] == "telemetry" and parts[1] == "sample-interval":
             self.node.telemetry_interval(int(parts[2]))
-            self.node.save()
-            return ""
-        if parts[:2] == ["snmp-agent", "community"]:
-            self.node.require("snmp")
-            self.node.snmp_community = parts[-1]
-            self.node.save()
-            return ""
-        if parts[:2] == ["info-center", "loghost"]:
-            self.node.require("syslog")
-            self.node.syslog.append(parts[2])
-            self.node.note(f"syslog host {parts[2]}")
-            self.node.save()
-            return ""
-        if parts[:2] == ["ntp-service", "unicast-server"]:
-            self.node.ntp_server = parts[2]
-            self.node.save()
-            return ""
-        if parts == ["netconf"]:
-            self.node.require("netconf")
-            self.node.netconf = True
             self.node.save()
             return ""
         if parts[:2] == ["dns", "resolve"]:
@@ -724,10 +781,18 @@ class Shell:
             self.node.undo_ipv4(spec)
         elif parts == ["undo", "description"]:
             self.node.set_description(spec, "")
+        elif parts[:3] == ["undo", "ipv6", "address"]:
+            cidr = ""
+            if len(parts) >= 4:
+                cidr = parts[3] if "/" in parts[3] else f"{parts[3]}/{parts[4] if len(parts) > 4 else 128}"
+            self.node.undo_ipv6(spec, cidr)
+        elif parts == ["undo", "mtu"]:
+            self.node.undo_mtu(spec)
         elif parts == ["ipv6", "enable"]:
             self.node.require("ipv6")
             self.node.backend.vpp_ok(f"enable ip6 interface {spec['vpp']}")
         elif parts[0] == "ospf" and len(parts) >= 3:
+            _remember_if_extra(self.node, spec, parts)
             sub = parts[1:]
             if sub[0] == "network-type":
                 self.node.ospf_if(spec, "network " + ("point-to-point" if sub[1] == "p2p" else "broadcast"))
@@ -741,8 +806,10 @@ class Shell:
                 return f"Error: 接口视图无法识别: {' '.join(parts)}"
         elif parts[:2] == ["isis", "cost"]:
             self.node.isis_if(spec, f"metric {parts[2]}")
+            _remember_if_extra(self.node, spec, parts)
         elif parts[:3] == ["isis", "circuit-type", "p2p"]:
             self.node.isis_if(spec, "network point-to-point")
+            _remember_if_extra(self.node, spec, parts)
         elif parts == ["shutdown"]:
             self.node.set_admin(spec, False)
         elif parts == ["undo", "shutdown"]:
@@ -1028,31 +1095,6 @@ class Shell:
         n.save()
         return ""
 
-    def _ping(self, args: list[str]) -> str:
-        src = ""
-        count = 5
-        target = ""
-        i = 0
-        while i < len(args):
-            if args[i] == "-a":
-                src = args[i + 1]
-                i += 2
-            elif args[i] == "-c":
-                count = int(args[i + 1])
-                i += 2
-            else:
-                target = args[i]
-                i += 1
-        if not target:
-            return "Error: Incomplete command found at '^' position."
-        line = f"ping {target} repeat {count}"
-        if src:
-            line += f" source {src}" if not src[0].isdigit() else ""
-        out = self.node.backend.vpp(line)
-        if "unknown input" in out.lower():
-            return "Error: 数据面未加载 ping 插件"
-        return out
-
     def _acl_rule(self, parts: list[str]) -> str:
         # rule 5 permit tcp source 10.1.1.0 0.0.0.255 destination 10.9.0.0 0.0.0.255 destination-port eq 80
         rule_id = int(parts[1])
@@ -1098,9 +1140,60 @@ class Shell:
         self.node.save()
         return ""
 
+    def _pipe(self, line: str) -> str:
+        """display ... | include/exclude/begin/count 正则（与 VRP 一致，正则区分大小写）"""
+        head, _, flt = line.partition(" | ")
+        w = flt.split(None, 1)
+        if not w:
+            return "Error: Incomplete command found at '^' position."
+        kind = next((k for k in ("include", "exclude", "begin", "count", "section") if k.startswith(w[0])), None)
+        if kind is None:
+            return f"Error: Unrecognized command found at '^' position. (| {w[0]})"
+        if kind != "count" and len(w) < 2:
+            return "Error: Incomplete command found at '^' position."
+        try:
+            rx = re.compile(w[1].strip().strip('"')) if len(w) > 1 else None
+        except re.error as exc:
+            return f"Error: 正则表达式错误: {exc}"
+        out = self._execute(head)
+        if out.startswith("Error"):
+            return out
+        lines = out.splitlines()
+        if kind == "include":
+            lines = [l for l in lines if rx.search(l)]
+        elif kind == "exclude":
+            lines = [l for l in lines if not rx.search(l)]
+        elif kind == "begin":
+            idx = next((i for i, l in enumerate(lines) if rx.search(l)), len(lines))
+            lines = lines[idx:]
+        elif kind == "section":
+            lines = [l for b in _config_blocks(out) if rx.search(b[0]) for l in b]
+        else:
+            lines = [l for l in lines if rx is None or rx.search(l)]
+            return f"Total lines: {len(lines)}"
+        return "\n".join(lines)
+
     def _display(self, what: str) -> str:
         n = self.node
         b = n.backend
+        from . import mgmtcli
+
+        out = mgmtcli.handle_display(self, what)
+        if out is not None:
+            return out
+        from . import oam
+
+        out = oam.handle_display(self, what)
+        if out is not None:
+            return out
+        from . import hwdisplay, ops
+
+        out = hwdisplay.handle(self, what)
+        if out is not None:
+            return out
+        out = ops.handle_display(self, what)
+        if out is not None:
+            return out
         out = self._display_routing(what)
         if out is not None:
             return out
@@ -1122,8 +1215,33 @@ class Shell:
                     vpp or "(dry)",
                 ]
             )
-        if what in ("current-configuration", "this"):
+        if what == "current-configuration":
             return n.running_config()
+        if what.startswith("current-configuration "):
+            rest = what.split()[1:]
+            blocks = _config_blocks(n.running_config())
+            if rest[0] == "interface":
+                want = ""
+                if len(rest) > 1:
+                    from .ports import parse_interface
+
+                    try:
+                        want = parse_interface(" ".join(rest[1:]))["huawei"]
+                    except ValueError as exc:
+                        return f"Error: {exc}"
+                sel = [b for b in blocks if b[0].startswith("interface ") and (not want or b[0].split()[1] == want)]
+                if want and not sel:
+                    return f"Error: 接口 {want} 没有配置"
+            elif rest[0] == "configuration" and len(rest) > 1:
+                key = " ".join(rest[1:])
+                sel = [b for b in blocks if b[0] == key or b[0].startswith(key + " ")]
+                if not sel:
+                    return f"Info: 没有 {key} 相关配置"
+            else:
+                return f"Error: Unrecognized command found at '^' position. ({' '.join(rest)})"
+            return "\n".join(l for b in sel for l in b + ["#"])
+        if what == "this":
+            return self._display_this()
         if what == "saved-configuration":
             path = n.root / "startup-config.json"
             if not path.exists():
@@ -1205,8 +1323,10 @@ class Shell:
             return "\n".join(rows)
         if what.startswith("qos"):
             lines = [f"{k}: CIR {v['cir']} kbps PIR {v['pir']} kbps" for k, v in n.engine.qos.items()]
-            lines.append(b.vpp("show policer"))
-            return "\n".join(lines)
+            pol = b.vpp("show policer")
+            if pol.strip():
+                lines.append(pol)
+            return "\n".join(lines) or "Info: 没有配置 QoS（接口限速：qos car cir ... pir ...）"
         if what.startswith("apn"):
             lines = [f"capacity {__import__('ge_ne.profile', fromlist=['APN_CAPACITY']).APN_CAPACITY} used {len(n.engine.apn)}"]
             for inst in n.engine.apn.values():
@@ -1243,7 +1363,7 @@ class Shell:
         if what == "security modules" or what == "module":
             mods = sorted(n.profile.enabled)
             return "Enabled modules:\n" + "\n".join(f"  {m}" for m in mods)
-        if what in ("logbuffer", "logfile", "audit"):
+        if what in ("logfile", "audit"):
             path = n.root / "audit.log"
             if not path.exists():
                 return "Info: 审计日志为空"
@@ -1259,9 +1379,38 @@ class Shell:
             return "\n".join(f"{k} [{v.get('severity')}] {v.get('ts')} {v.get('text')}" for k, v in data.items())
         if what in ("cpu", "memory"):
             return b.vtysh("show memory") if what == "memory" else "CPU: virtualized, see host"
-        if what == "users":
-            return "User-intf  Delay  Type  User\n+ 0        00:00  CLI   console"
         return f"Error: 不支持的 display {what}"
+
+    def _display_this(self) -> str:
+        """当前视图的配置块（系统视图为全部）"""
+        text = self.node.running_config()
+        v = self.view
+        if v in ("user", "system"):
+            return text
+        blocks = _config_blocks(text)
+        head = {
+            "interface": lambda b: b[0] == f"interface {self.ctx.get('if')}",
+            "aaa": lambda b: b[0] == "aaa",
+            "netconf": lambda b: b[0] == "netconf",
+            "ui-vty": lambda b: b[0].startswith("user-interface vty"),
+            "bgp": lambda b: b[0].startswith("bgp "),
+            "isis": lambda b: b[0].startswith("isis "),
+            "ospf": lambda b: b[0].startswith("ospf "),
+            "vpn": lambda b: b[0] == f"ip vpn-instance {self.ctx.get('vpn')}",
+            "srv6": lambda b: b[0] == "segment-routing ipv6",
+        }.get(v)
+        if head is None:
+            # 更深的视图：取第一个顶层祖先视图的块
+            for anc in reversed(self.stack[:-1]):
+                if anc in ("bgp", "isis", "ospf", "vpn", "srv6"):
+                    self.stack.append(anc)
+                    try:
+                        return self._display_this()
+                    finally:
+                        self.stack.pop()
+            return text
+        sel = [b for b in blocks if head(b)]
+        return "\n".join(l for b in sel for l in b) + "\n#" if sel else "#"
 
     def _display_routing(self, what: str) -> str | None:
         """路由协议、接口、数据面相关的 display，直接取 FRR / VPP 的真实状态"""
@@ -1413,6 +1562,30 @@ class Shell:
         return self.help("?")
 
 
+def _remember_if_extra(node, spec: dict, parts: list[str]) -> None:
+    """接口下没有单独状态字段的协议命令，原样记下来供 display current-configuration 输出。
+    同一前缀（去掉最后一个参数）的旧值被替换。"""
+    st = node.ifs[spec["huawei"]]
+    line = " ".join(parts)
+    key = " ".join(parts[:-1]) if len(parts) > 2 else line
+    extra = [x for x in st.get("extra") or [] if not (x == line or x.startswith(key + " ") or x == key)]
+    extra.append(line)
+    st["extra"] = extra
+
+
+def _config_blocks(text: str) -> list[list[str]]:
+    """把配置文本按顶层命令分块：一块 = 一行不缩进的命令 + 其后缩进的行"""
+    blocks: list[list[str]] = []
+    for line in text.splitlines():
+        if not line.strip() or line.strip() == "#" or line == "return":
+            continue
+        if line[0] != " " or not blocks:
+            blocks.append([line])
+        else:
+            blocks[-1].append(line)
+    return blocks
+
+
 def attach(name: str) -> Shell:
     root = Path("/var/lib/whitebox") / name
     runtime = json.loads((root / "runtime.json").read_text(encoding="utf-8"))
@@ -1426,88 +1599,122 @@ def attach(name: str) -> Shell:
     return Shell(node)
 
 
-class VrpLineEditor:
-    """终端里的 VRP 体验：输入 ? 立即显示帮助（不用回车），Tab 补全，上下键翻历史。"""
+class _TtyIO:
+    """本地终端：raw 模式逐字符读"""
 
-    def __init__(self, shell: "Shell"):
+    def __init__(self):
+        self.fd = sys.stdin.fileno()
+
+    def getch(self) -> str:
+        data = b""
+        while True:
+            data += os.read(self.fd, 1)
+            if not data:
+                raise EOFError
+            try:
+                return data.decode("utf-8")
+            except UnicodeDecodeError:
+                if len(data) >= 4:
+                    data = b""
+
+    def write(self, text: str) -> None:
+        sys.stdout.write(text)
+        sys.stdout.flush()
+
+
+class VrpLineEditor:
+    """VRP 体验的行编辑：输入 ? 立即显示帮助（不用回车），Tab 补全，上下键翻历史。
+    io 提供 getch()/write()；缺省为本地终端，SSH 会话传入通道适配器。"""
+
+    def __init__(self, shell: "Shell", io=None):
         self.shell = shell
         self.history: list[str] = []
+        self.io = io
 
     def _redraw(self, prompt: str, buf: str) -> None:
-        sys.stdout.write("\r\x1b[K" + prompt + buf)
-        sys.stdout.flush()
+        self.io.write("\r\x1b[K" + prompt + buf)
 
     def read(self, prompt: str) -> str:
-        import termios
-        import tty
+        if self.io is None:
+            import termios
+            import tty
 
-        fd = sys.stdin.fileno()
-        old = termios.tcgetattr(fd)
+            self.io = _TtyIO()
+            fd = self.io.fd
+            old = termios.tcgetattr(fd)
+            try:
+                tty.setraw(fd)
+                return self._read(prompt)
+            finally:
+                termios.tcsetattr(fd, termios.TCSADRAIN, old)
+                self.io = None
+        return self._read(prompt)
+
+    def _read(self, prompt: str) -> str:
+        io = self.io
         buf = ""
         hist_pos = len(self.history)
-        sys.stdout.write(prompt)
-        sys.stdout.flush()
-        try:
-            tty.setraw(fd)
-            while True:
-                ch = os.read(fd, 1).decode("utf-8", "ignore")
-                if ch in ("\r", "\n"):
-                    sys.stdout.write("\r\n")
-                    if buf.strip():
-                        self.history.append(buf)
-                    return buf
-                if ch == "\x03":  # Ctrl-C 清空当前行
-                    sys.stdout.write("^C\r\n")
-                    buf = ""
-                    self._redraw(prompt, buf)
-                    continue
-                if ch == "\x04":  # Ctrl-D
-                    if not buf:
-                        raise EOFError
-                    continue
-                if ch in ("\x7f", "\x08"):
-                    buf = buf[:-1]
-                    self._redraw(prompt, buf)
-                    continue
-                if ch == "\x15":  # Ctrl-U
-                    buf = ""
-                    self._redraw(prompt, buf)
-                    continue
-                if ch == "\x1b":
-                    seq = os.read(fd, 2).decode("utf-8", "ignore")
-                    if seq == "[A" and self.history:
-                        hist_pos = max(0, hist_pos - 1)
-                        buf = self.history[hist_pos]
-                    elif seq == "[B" and self.history:
-                        hist_pos = min(len(self.history), hist_pos + 1)
-                        buf = self.history[hist_pos] if hist_pos < len(self.history) else ""
-                    self._redraw(prompt, buf)
-                    continue
-                if ch == "?":
-                    sys.stdout.write("?\r\n")
-                    text = self.shell.help(buf + "?")
-                    sys.stdout.write(text.replace("\n", "\r\n") + "\r\n\r\n")
-                    self._redraw(prompt, buf)
-                    continue
-                if ch == "\t":
-                    cands = self.shell.complete(buf)
-                    if len(cands) == 1:
-                        buf = cands[0]
-                    elif cands:
-                        common = os.path.commonprefix(cands)
-                        if len(common) > len(buf):
-                            buf = common
-                        else:
-                            words = [c.split()[-1] for c in cands]
-                            sys.stdout.write("\r\n" + "  ".join(words) + "\r\n")
-                    self._redraw(prompt, buf)
-                    continue
-                if ch.isprintable():
-                    buf += ch
-                    sys.stdout.write(ch)
-                    sys.stdout.flush()
-        finally:
-            termios.tcsetattr(fd, termios.TCSADRAIN, old)
+        io.write(prompt)
+        while True:
+            ch = io.getch()
+            if ch in ("\r", "\n"):
+                io.write("\r\n")
+                if buf.strip():
+                    self.history.append(buf)
+                    self.history = self.history[-100:]
+                return buf
+            if ch == "\x03":  # Ctrl-C 清空当前行
+                io.write("^C\r\n")
+                buf = ""
+                self._redraw(prompt, buf)
+                continue
+            if ch == "\x04":  # Ctrl-D
+                if not buf:
+                    raise EOFError
+                continue
+            if ch == "\x1a":  # Ctrl-Z 回用户视图
+                io.write("\r\n")
+                return "return"
+            if ch in ("\x7f", "\x08"):
+                buf = buf[:-1]
+                self._redraw(prompt, buf)
+                continue
+            if ch == "\x15":  # Ctrl-U
+                buf = ""
+                self._redraw(prompt, buf)
+                continue
+            if ch == "\x1b":
+                seq = io.getch() + io.getch()
+                if seq == "[A" and self.history:
+                    hist_pos = max(0, hist_pos - 1)
+                    buf = self.history[hist_pos]
+                elif seq == "[B" and self.history:
+                    hist_pos = min(len(self.history), hist_pos + 1)
+                    buf = self.history[hist_pos] if hist_pos < len(self.history) else ""
+                self._redraw(prompt, buf)
+                continue
+            if ch == "?":
+                io.write("?\r\n")
+                text = self.shell.help(buf + "?")
+                io.write(text.replace("\n", "\r\n") + "\r\n\r\n")
+                self._redraw(prompt, buf)
+                continue
+            if ch == "\t":
+                cands = self.shell.complete(buf)
+                if len(cands) == 1:
+                    buf = cands[0]
+                elif cands:
+                    common = os.path.commonprefix(cands)
+                    if len(common) > len(buf):
+                        buf = common
+                    else:
+                        words = [c.split()[-1] for c in cands]
+                        io.write("\r\n" + "  ".join(words) + "\r\n")
+                self._redraw(prompt, buf)
+                continue
+            if ch.isprintable():
+                buf += ch
+                io.write(ch)
 
 
 def main(argv: list[str] | None = None) -> int:

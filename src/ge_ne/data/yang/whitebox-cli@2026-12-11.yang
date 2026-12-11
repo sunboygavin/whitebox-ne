@@ -1,0 +1,78 @@
+module whitebox-cli {
+  yang-version 1.1;
+  namespace "urn:whitebox:params:xml:ns:yang:whitebox-cli";
+  prefix wbcli;
+
+  import ietf-routing {
+    prefix rt;
+  }
+
+  organization "Unitechs";
+  contact "whitebox-ne";
+  description
+    "Huawei-style CLI over NETCONF for whitebox-ne.
+
+     - Container cli-config: in <get-config> its leaf 'text' carries the
+       complete running configuration as Huawei CLI text. In <edit-config>
+       each 'command' leaf-list entry is a Huawei configuration command run
+       from the system view (as in 'system-view', then the commands, then
+       'return'). With the candidate datastore the commands are queued and
+       run on <commit>.
+     - RPC execute-cli runs commands in the user view (display, ping,
+       tracert, or system-view followed by configuration commands) and
+       returns their text output.";
+
+  revision 2026-12-11 {
+    description "Initial revision.";
+  }
+
+  identity isis {
+    base rt:routing-protocol;
+    description "IS-IS (RIB source-protocol).";
+  }
+  identity ospf {
+    base rt:routing-protocol;
+    description "OSPF (RIB source-protocol).";
+  }
+  identity bgp {
+    base rt:routing-protocol;
+    description "BGP (RIB source-protocol).";
+  }
+  identity rip {
+    base rt:routing-protocol;
+    description "RIP (RIB source-protocol).";
+  }
+
+  container cli-config {
+    description "Device configuration as Huawei CLI.";
+    leaf text {
+      type string;
+      config false;
+      description "display current-configuration output.";
+    }
+    leaf-list command {
+      type string;
+      ordered-by user;
+      description "Configuration commands run from the system view.";
+    }
+  }
+
+  rpc execute-cli {
+    description "Run Huawei CLI commands and return the output.";
+    input {
+      leaf-list command {
+        type string;
+        ordered-by user;
+        min-elements 1;
+      }
+    }
+    output {
+      leaf output {
+        type string;
+      }
+      leaf error-count {
+        type uint32;
+      }
+    }
+  }
+}

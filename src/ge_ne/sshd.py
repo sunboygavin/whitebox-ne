@@ -1,0 +1,426 @@
+"""网元自带的 SSH 服务：STelnet（华为命令行）与 NETCONF（SSH 子系统 netconf）。
+
+- 监听端口、开关都来自网元配置（stelnet server enable / ssh server port N /
+  netconf + protocol inbound ssh port N / snetconf server enable），每 2 秒对账一次。
+- 监听套接字建在管理网络命名空间里：宿主机方式为宿主机命名空间（NE_HOST_NETNS，
+  缺省 whitebox-host），容器方式就是容器自己的命名空间。网元的数据口命名空间不对外。
+- 认证用 AAA 本地用户（aaa.py），STelnet 会话按用户级别限制命令。
+- 主机密钥首次启动生成，存在 /var/lib/whitebox/<网元>/ssh_host_*_key。
+"""
+
+from __future__ import annotations
+
+import ctypes
+import json
+import os
+import socket
+import threading
+import time
+from pathlib import Path
+
+try:
+    import paramiko
+except ImportError:  # 离线包装 python3-paramiko；缺失时服务不启动，display 里说明
+    paramiko = None
+
+from . import aaa
+
+CLONE_NEWNET = 0x40000000
+_STATUS: dict = {}
+
+
+def status(root: Path) -> dict:
+    try:
+        return json.loads((root / "ssh-status.json").read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+
+
+def _write_status(root: Path, data: dict) -> None:
+    try:
+        (root / "ssh-status.json").write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+    except Exception:
+        pass
+
+
+def mgmt_netns() -> str:
+    if os.environ.get("NE_IN_CONTAINER") == "1":
+        return ""
+    return os.environ.get("NE_MGMT_NETNS") or os.environ.get("NE_HOST_NETNS") or ""
+
+
+def _listen(port: int) -> socket.socket:
+    """在管理命名空间里建双栈监听套接字（setns 只影响调用线程，所以放到临时线程里做）"""
+    ns = mgmt_netns()
+    box: dict = {}
+
+    def work():
+        try:
+            if ns:
+                fd = os.open(f"/run/netns/{ns}", os.O_RDONLY)
+                try:
+                    libc = ctypes.CDLL("libc.so.6", use_errno=True)
+                    if libc.setns(fd, CLONE_NEWNET) != 0:
+                        raise OSError(ctypes.get_errno(), f"setns {ns} failed")
+                finally:
+                    os.close(fd)
+            try:
+                s = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)
+                s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                s.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
+                s.bind(("::", port))
+            except OSError as exc:
+                # 管理命名空间关闭了 IPv6 时只听 IPv4
+                if exc.errno not in (97, 99):  # EAFNOSUPPORT / EADDRNOTAVAIL
+                    raise
+                s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                s.bind(("0.0.0.0", port))
+            s.listen(16)
+            box["sock"] = s
+        except Exception as exc:  # noqa: BLE001
+            box["err"] = exc
+
+    t = threading.Thread(target=work, name=f"listen-{port}")
+    t.start()
+    t.join()
+    if "err" in box:
+        raise box["err"]
+    return box["sock"]
+
+
+def _host_keys(root: Path) -> list:
+    keys = []
+    p = root / "ssh_host_rsa_key"
+    if not p.exists():
+        k = paramiko.RSAKey.generate(3072)
+        k.write_private_key_file(str(p))
+        os.chmod(p, 0o600)
+    keys.append(paramiko.RSAKey(filename=str(p)))
+    p = root / "ssh_host_ecdsa_key"
+    try:
+        if not p.exists():
+            k = paramiko.ECDSAKey.generate()
+            k.write_private_key_file(str(p))
+            os.chmod(p, 0o600)
+        keys.append(paramiko.ECDSAKey(filename=str(p)))
+    except Exception:
+        pass
+    return keys
+
+
+def _desired(root: Path) -> dict[int, dict]:
+    """从配置算出应当监听的端口及各端口提供的服务"""
+    try:
+        state = json.loads((root / "state.json").read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+    m = state.get("mgmt") or {}
+    out: dict[int, dict] = {}
+    if m.get("stelnet"):
+        port = int(m.get("ssh_port") or 22)
+        out.setdefault(port, {"cli": False, "netconf": False})["cli"] = True
+        if m.get("snetconf"):
+            out[port]["netconf"] = True
+    nc = m.get("netconf") or {}
+    if nc.get("enabled") and nc.get("port"):
+        port = int(nc["port"])
+        out.setdefault(port, {"cli": False, "netconf": False})["netconf"] = True
+    return out
+
+
+class _Server(paramiko.ServerInterface if paramiko else object):
+    def __init__(self, ctx: "Manager", services: dict, peer: str):
+        self.ctx = ctx
+        self.services = services
+        self.peer = peer
+        self.user = ""
+        self.level = 0
+        self.kind = ""
+        self.event = threading.Event()
+        self.exec_cmd = ""
+
+    def get_allowed_auths(self, username):
+        return "password"
+
+    def check_auth_password(self, username, password):
+        r = aaa.authenticate(self.ctx.root, username, password, "ssh")
+        self.ctx.log(f"ssh login {username}@{self.peer} {'ok' if r.ok else 'fail: ' + r.reason}")
+        try:
+            from .oam import syslog
+
+            syslog(self.ctx.root, "notification" if r.ok else "warning", "SSH",
+                   f"SSH user login {'succeeded' if r.ok else 'failed'}. (UserName={username}, "
+                   f"IpAddress={self.peer.rsplit(':', 1)[0]}{'' if r.ok else ', Reason=' + r.reason})")
+        except Exception:
+            pass
+        if r.ok:
+            self.user = username
+            self.level = r.level
+            return paramiko.AUTH_SUCCESSFUL
+        return paramiko.AUTH_FAILED
+
+    def check_channel_request(self, kind, chanid):
+        return paramiko.OPEN_SUCCEEDED if kind == "session" else paramiko.OPEN_FAILED_ADMINISTRATIVELY_PROHIBITED
+
+    def _ssh_user_allows(self, svc: str) -> bool:
+        try:
+            state = json.loads((self.ctx.root / "state.json").read_text(encoding="utf-8"))
+        except Exception:
+            return False
+        su = ((state.get("aaa") or {}).get("ssh_users") or {}).get(self.user)
+        return not su or su.get("service") in (svc, "all")
+
+    def check_channel_pty_request(self, *a):
+        return True
+
+    def check_channel_window_change_request(self, *a):
+        return True
+
+    def check_channel_shell_request(self, channel):
+        if not self.services.get("cli") or not self._ssh_user_allows("stelnet"):
+            return False
+        self.kind = "cli"
+        self.event.set()
+        return True
+
+    def check_channel_exec_request(self, channel, command):
+        if not self.services.get("cli") or not self._ssh_user_allows("stelnet"):
+            return False
+        self.kind = "exec"
+        self.exec_cmd = command.decode("utf-8", "replace") if isinstance(command, bytes) else command
+        self.event.set()
+        return True
+
+    def check_channel_subsystem_request(self, channel, name):
+        if name != "netconf" or not self.services.get("netconf") or not self._ssh_user_allows("snetconf"):
+            return False
+        self.kind = "netconf"
+        self.event.set()
+        return True
+
+
+class Manager:
+    def __init__(self, name: str, root: Path):
+        self.name = name
+        self.root = root
+        self.listeners: dict[int, dict] = {}
+        self.status = {"error": "", "listen": {}, "sessions": []}
+        self.sessions: dict[int, dict] = {}
+        self.next_sid = 1
+        self.lock = threading.Lock()
+
+    def log(self, text: str) -> None:
+        try:
+            with (self.root / "ssh.log").open("a", encoding="utf-8") as fh:
+                fh.write(time.strftime("%F %T ") + text + "\n")
+        except Exception:
+            pass
+
+    def _dump(self) -> None:
+        with self.lock:
+            self.status["sessions"] = list(self.sessions.values())
+            self.status["netns"] = mgmt_netns() or "(本命名空间)"
+            _write_status(self.root, self.status)
+
+    def run(self) -> None:
+        if paramiko is None:
+            self.status["error"] = "python3-paramiko 未安装，SSH/NETCONF 服务不可用"
+            self._dump()
+            return
+        try:
+            self.keys = _host_keys(self.root)
+        except Exception as exc:  # noqa: BLE001
+            self.status["error"] = f"主机密钥生成失败: {exc}"
+            self._dump()
+            return
+        while True:
+            try:
+                self.reconcile()
+            except Exception as exc:  # noqa: BLE001
+                self.status["error"] = str(exc)
+                self._dump()
+            time.sleep(2)
+
+    def reconcile(self) -> None:
+        want = _desired(self.root)
+        for port in list(self.listeners):
+            if port not in want:
+                self.listeners[port]["sock"].close()
+                self.listeners.pop(port)
+                self.status["listen"].pop(str(port), None)
+                self.log(f"stop listening {port}")
+        for port, svc in want.items():
+            if port in self.listeners:
+                self.listeners[port]["svc"].update(svc)
+                self.status["listen"][str(port)] = {**svc, "state": "listening"}
+                continue
+            try:
+                s = _listen(port)
+            except OSError as exc:
+                self.status["listen"][str(port)] = {**svc, "state": f"failed: {exc.strerror or exc}"}
+                continue
+            entry = {"sock": s, "svc": dict(svc)}
+            self.listeners[port] = entry
+            self.status["listen"][str(port)] = {**svc, "state": "listening"}
+            threading.Thread(target=self._accept, args=(port, entry), name=f"ssh-{port}", daemon=True).start()
+            self.log(f"listening {port} {svc}")
+        self._dump()
+
+    def _accept(self, port: int, entry: dict) -> None:
+        s = entry["sock"]
+        while True:
+            try:
+                conn, addr = s.accept()
+            except OSError:
+                return
+            peer = f"{addr[0].removeprefix('::ffff:')}:{addr[1]}"
+            threading.Thread(target=self._conn, args=(conn, peer, port, entry["svc"]), daemon=True).start()
+
+    def _conn(self, conn: socket.socket, peer: str, port: int, svc: dict) -> None:
+        t = paramiko.Transport(conn)
+        try:
+            t.local_version = "SSH-2.0-WhiteBoxNE"
+            for k in self.keys:
+                t.add_server_key(k)
+            srv = _Server(self, svc, peer)
+            t.start_server(server=srv)
+            chan = t.accept(30)
+            if chan is None:
+                return
+            if not srv.event.wait(15):
+                chan.close()
+                return
+            with self.lock:
+                sid = self.next_sid
+                self.next_sid += 1
+                self.sessions[sid] = {"id": sid, "type": srv.kind, "user": srv.user, "peer": peer, "port": port,
+                                      "since": time.strftime("%F %T"), "level": srv.level}
+            self._dump()
+            try:
+                if srv.kind == "netconf":
+                    from .netconf import Session
+
+                    idle = self._netconf_idle()
+                    Session(chan, self.name, self.root, srv.user, peer, srv.level, idle).run()
+                elif srv.kind == "exec":
+                    self._exec(chan, srv)
+                else:
+                    self._cli(chan, srv)
+            finally:
+                with self.lock:
+                    self.sessions.pop(sid, None)
+                self._dump()
+        except Exception as exc:  # noqa: BLE001
+            self.log(f"session {peer} error: {exc}")
+        finally:
+            try:
+                t.close()
+            except Exception:
+                pass
+
+    def _netconf_idle(self) -> int:
+        try:
+            st = json.loads((self.root / "state.json").read_text(encoding="utf-8"))
+            return int(((st.get("mgmt") or {}).get("netconf") or {}).get("idle_timeout") or 0)
+        except Exception:
+            return 0
+
+    def _vty_idle(self) -> int:
+        try:
+            st = json.loads((self.root / "state.json").read_text(encoding="utf-8"))
+            return int(((st.get("mgmt") or {}).get("vty") or {}).get("idle_timeout") or 0)
+        except Exception:
+            return 600
+
+    def _shell(self, srv: _Server):
+        from .cli import attach
+
+        sh = attach(self.name)
+        sh.user = srv.user
+        sh.level = srv.level
+        sh.source = f"ssh:{srv.user}@{srv.peer.rsplit(':', 1)[0]}"
+        return sh
+
+    def _exec(self, chan, srv: _Server) -> None:
+        sh = self._shell(srv)
+        out = []
+        rc = 0
+        for line in [x.strip() for x in srv.exec_cmd.replace(";", "\n").splitlines() if x.strip()]:
+            res = sh.execute(line, source=sh.source)
+            if res == "__EXIT__":
+                break
+            if res:
+                out.append(res)
+                if res.startswith("Error"):
+                    rc = 1
+        chan.sendall(("\n".join(out) + "\n").replace("\n", "\r\n").encode())
+        chan.send_exit_status(rc)
+        chan.close()
+
+    def _cli(self, chan, srv: _Server) -> None:
+        from .cli import VrpLineEditor
+
+        sh = self._shell(srv)
+        idle = self._vty_idle()
+        chan.settimeout(idle if idle else None)
+        io = _ChanIO(chan)
+        io.write("\r\nInfo: The max number of VTY users is 5, the number of current VTY users online is "
+                 f"{len([x for x in self.sessions.values() if x['type'] == 'cli'])}.\r\n")
+        io.write(f"      The current login time is {time.strftime('%Y-%m-%d %H:%M:%S')}.\r\n")
+        editor = VrpLineEditor(sh, io)
+        try:
+            while True:
+                line = editor.read(sh.prompt())
+                res = sh.execute(line.strip(), source=sh.source)
+                if res == "__EXIT__":
+                    break
+                if res:
+                    io.write(res.replace("\n", "\r\n") + "\r\n")
+        except (EOFError, socket.timeout, OSError):
+            pass
+        finally:
+            try:
+                chan.close()
+            except Exception:
+                pass
+
+
+class _ChanIO:
+    """VrpLineEditor 的输入输出：SSH 通道"""
+
+    def __init__(self, chan):
+        self.chan = chan
+        self.pending = b""
+
+    def getch(self) -> str:
+        while True:
+            if self.pending:
+                # 按 UTF-8 取一个完整字符
+                for n in (1, 2, 3, 4):
+                    try:
+                        ch = self.pending[:n].decode("utf-8")
+                        self.pending = self.pending[n:]
+                        return ch
+                    except UnicodeDecodeError:
+                        continue
+                if len(self.pending) >= 4:
+                    self.pending = self.pending[1:]
+                    continue
+            data = self.chan.recv(1024)
+            if not data:
+                raise EOFError
+            self.pending += data
+
+    def write(self, text: str) -> None:
+        self.chan.sendall(text.encode("utf-8"))
+
+
+_MANAGERS: dict[str, Manager] = {}
+
+
+def start(name: str, root: Path) -> Manager:
+    m = Manager(name, root)
+    _MANAGERS[name] = m
+    threading.Thread(target=m.run, name="sshd", daemon=True).start()
+    return m

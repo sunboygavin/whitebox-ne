@@ -69,7 +69,7 @@ cfg_pe() {
   local loc rd ce_gw
   if [[ "$id" == 1 ]]; then loc="2001:db8:a::"; ce_gw="10.10.1.1"; else loc="2001:db8:b::"; ce_gw="10.20.1.1"; fi
   rd="${id}.${id}.${id}.${id}:1"
-  cli "$n" "system-view" \
+  cli "$n" "system-view" "sysname PE${id}" \
     "interface LoopBack0" "ip address ${id}.${id}.${id}.${id} 255.255.255.255" "ipv6 address 2001:db8:ff::${id} 128" "quit" \
     "interface GE0/0/0" "undo shutdown" "ip address ${v4} 255.255.255.0" "ipv6 address ${v6} 64" "quit" \
     "isis 1" "network-entity 49.0001.0000.0000.000${id}.00" "is-level level-2" "cost-style wide" "quit" \
@@ -93,7 +93,7 @@ cfg_pe() {
 # cfg_p <网元>
 cfg_p() {
   local n="$1"
-  cli "$n" "system-view" \
+  cli "$n" "system-view" "sysname P" \
     "interface LoopBack0" "ip address 2.2.2.2 255.255.255.255" "ipv6 address 2001:db8:ff::2 128" "quit" \
     "interface GE0/0/0" "undo shutdown" "ip address 10.0.12.2 255.255.255.0" "ipv6 address 2001:db8:12::2 64" "quit" \
     "interface GE0/0/1" "undo shutdown" "ip address 10.0.23.2 255.255.255.0" "ipv6 address 2001:db8:23::2 64" "quit" \

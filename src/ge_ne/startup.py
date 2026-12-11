@@ -254,7 +254,8 @@ def _start_frr_cpbridge(name: str, log_dir: Path) -> list[int]:
         elif daemon == "bgpd":
             # FRR 默认按 ulimit -n 估算可用 FD，VCL 下 bgpd 打开的 FD 会超出该估算并触发
             # lib/thread.c 断言（SIGABRT）。显式放宽到 32768，不依赖宿主机 ulimit。
-            argv += ["--limit-fds", "32768", "-l", "0.0.0.0"]
+            # -P 0：不开 bgpd 的 TCP vty 端口（管理走 vtysh unix socket）
+            argv += ["-P", "0", "--limit-fds", "32768", "-l", "0.0.0.0"]
             env.update({
                 "LD_PRELOAD": f"{SHIM_LIB} {VCL_LIB}",
                 "VCL_CONFIG": str(vcl),
@@ -495,6 +496,16 @@ def start(profile_name: str, name: str, foreground: bool) -> None:
     from .mgmt import ensure_credentials
 
     ensure_credentials(root)
+    try:
+        node.backend.frr_set(f"hostname {node.sysname}")
+    except Exception:
+        pass
+    from .mgmtcli import bootstrap_admin
+
+    # 没有任何本地用户时，用 mgmt.user / mgmt.password 建 15 级管理员（SSH/NETCONF/Web 共用）
+    if bootstrap_admin(node, (root / "mgmt.user").read_text(encoding="utf-8").strip(),
+                       (root / "mgmt.password").read_text(encoding="utf-8").strip()):
+        node.note("bootstrap local-user from mgmt.password")
     start_background(name, root, profile.name, profile.is_security)
     pw = (root / "mgmt.password").read_text(encoding="utf-8").strip()
     user = (root / "mgmt.user").read_text(encoding="utf-8").strip()

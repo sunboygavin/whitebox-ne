@@ -418,6 +418,74 @@ class Node:
     native: bool = False  # 手写的华为命令在此结束
     on_native: bool = False  # 位于某条手写命令的路径上
     gen: list = field(default_factory=list)  # 由 FRR 命令生成的华为命令 [(序号, 模式)]
+    kwhelp: dict = field(default_factory=dict)  # 本节点关键字的专用说明（选项集合用）
+
+
+# 任意顺序、可重复出现的选项集合。模式里写 @名字：当前节点成为“选项枢纽”，
+# 每个选项（带参数的走完参数）都回到枢纽，枢纽之后接模式里剩下的词。
+OPTSETS: dict[str, list[tuple[str, str | None, str]]] = {
+    "PING": [
+        ("-a", "<IPADDR>", "指定源 IP 地址"),
+        ("-c", "<1-4294967295>", "发送的报文个数，缺省 5"),
+        ("-d", None, "调试模式（兼容，无效果）"),
+        ("-f", None, "设置不分片（DF）"),
+        ("-h", "<1-255>", "TTL / hop-limit，缺省 255"),
+        ("-i", "<IFNAME>", "指定出接口（用其地址作源）"),
+        ("-m", "<1-10000>", "发送间隔（毫秒），缺省 500"),
+        ("-n", None, "数字形式显示（兼容）"),
+        ("-p", "<STRING>", "填充字节（兼容，固定递增填充）"),
+        ("-q", None, "只显示统计结果"),
+        ("-r", None, "记录路由（兼容，无效果）"),
+        ("-s", "<20-8100>", "ICMP 数据长度（字节），缺省 56"),
+        ("-t", "<0-65535>", "超时时间（毫秒），缺省 2000"),
+        ("-tos", "<0-255>", "IP TOS / Traffic Class"),
+        ("-v", None, "显示非本会话的 ICMP 报文（兼容）"),
+        ("-vpn-instance", "<STRING>", "在指定 VPN 实例里探测"),
+    ],
+    "ROUTE": [
+        ("preference", "<1-255>", "路由优先级，缺省 60"),
+        ("tag", "<1-4294967295>", "路由标记"),
+        ("description", "<TEXT>", "路由描述（必须放在最后）"),
+    ],
+    "TRACERT": [
+        ("-a", "<IPADDR>", "指定源 IP 地址"),
+        ("-f", "<1-255>", "起始 TTL，缺省 1"),
+        ("-i", "<IFNAME>", "指定出接口"),
+        ("-m", "<1-255>", "最大 TTL，缺省 30"),
+        ("-p", "<1-65535>", "UDP 目的端口起始值，缺省 33434"),
+        ("-q", "<1-65535>", "每跳探测次数，缺省 3"),
+        ("-tos", "<0-255>", "IP TOS / Traffic Class"),
+        ("-vpn-instance", "<STRING>", "在指定 VPN 实例里探测"),
+        ("-w", "<0-65535>", "等待回应的超时时间（毫秒），缺省 5000"),
+    ],
+}
+
+
+def _optset(hub: Node, name: str) -> Node:
+    """返回选项环节点 loop：选项及其参数都回到 loop；hub 上挂同一组选项入口。
+    模式里 @ 之后的词挂在 loop 下，再由 _build 同步到 hub（不带选项也能直接接目的地址）。
+    loop 只含选项，hub 上原有的其它关键字（如 ping 的 ip/ipv6）不会在选项之后出现。"""
+    loop = Node(on_native=True)
+    loop.rets = []  # 选项走完后回到 loop 的节点；模式以选项集合结尾时它们都可结束命令
+    for flag, param, text in OPTSETS[name]:
+        loop.kwhelp[flag] = text
+        hub.kwhelp[flag] = text
+        kw = Node(on_native=True)
+        if param == "<TEXT>":
+            pn = Node(on_native=True, terminal=True, native=True)
+            kw.children[param] = pn
+        elif param:
+            pn = Node(on_native=True, kwhelp=loop.kwhelp)
+            pn.children = loop.children
+            kw.children[param] = pn
+            loop.rets.append(pn)
+        else:
+            kw.children = loop.children
+            kw.kwhelp = loop.kwhelp
+            loop.rets.append(kw)
+        loop.children[flag] = kw
+        hub.children.setdefault(flag, kw)
+    return loop
 
 
 def _build(patterns: list[str]) -> Node:
@@ -425,11 +493,25 @@ def _build(patterns: list[str]) -> Node:
     for pat in patterns:
         for seq in _expand(pat):
             node = root
+            hubs: list[tuple[Node, Node]] = []
             for tok in seq:
+                if tok.startswith("@"):
+                    loop = _optset(node, tok[1:])
+                    hubs.append((node, loop))
+                    node = loop
+                    continue
                 node = node.children.setdefault(tok, Node())
                 node.on_native = True
             node.terminal = True
             node.native = True
+            if seq and seq[-1].startswith("@") and hubs:
+                for n_ in [hubs[-1][0]] + hubs[-1][1].rets:
+                    n_.terminal = True
+                    n_.native = True
+            for hub, loop in hubs:
+                for k, v in loop.children.items():
+                    if not k.startswith("-"):
+                        hub.children.setdefault(k, v)
     return root
 
 
@@ -437,8 +519,13 @@ def _build(patterns: list[str]) -> Node:
 COMMON = [
     "quit",
     "return",
+    "ping [ ip ] @PING <A.B.C.D>",
+    "ping ipv6 @PING <X:X::X:X>",
+    "tracert [ ip ] @TRACERT <A.B.C.D>",
+    "tracert ipv6 @TRACERT <X:X::X:X>",
     "display version",
-    "display current-configuration [ interface <IFNAME> ]",
+    "display current-configuration [ interface [ <IFNAME> ] ]",
+    "display current-configuration configuration <TEXT>",
     "display saved-configuration",
     "display this",
     "display device",
@@ -488,13 +575,11 @@ COMMON = [
     "display security engine",
     "display security modules",
     "display module",
-    "display logbuffer",
     "display audit",
     "display alarm [ active ]",
     "display trapbuffer",
     "display cpu-usage",
     "display memory-usage",
-    "display users",
     "display cpbridge",
     "display dataplane",
 ]
@@ -503,7 +588,6 @@ USER = [
     "system-view",
     "save",
     "screen-length 0 [ temporary ]",
-    "ping [ -a <A.B.C.D> ] [ -c <1-4294967295> ] <IPADDR>",
     "diagnose apn inject <STRING>",
     "diagnose ifit flow <STRING> [ count <1-1000> ]",
     "diagnose ipsec <STRING>",
@@ -517,11 +601,13 @@ USER = [
 SYSTEM = [
     "sysname <STRING>",
     "interface <IFNAME>",
-    "ip route-static <A.B.C.D> <MASK> <A.B.C.D> [ preference <1-255> ]",
-    "ip route-static <A.B.C.D> <MASK> <IFNAME> [ <A.B.C.D> ] [ preference <1-255> ]",
-    "ipv6 route-static <X:X::X:X> <0-128> <X:X::X:X> [ preference <1-255> ]",
-    "undo ip route-static <A.B.C.D> <MASK> <A.B.C.D>",
-    "undo ipv6 route-static <X:X::X:X> <0-128> <X:X::X:X>",
+    "undo interface <IFNAME>",
+    "ip route-static [ vpn-instance <STRING> ] <A.B.C.D> <MASK> { <A.B.C.D> | <IFNAME> [ <A.B.C.D> ] | NULL0 "
+    "| vpn-instance <STRING> <A.B.C.D> | public <A.B.C.D> } @ROUTE",
+    "ipv6 route-static [ vpn-instance <STRING> ] <X:X::X:X> <0-128> { <X:X::X:X> | <IFNAME> [ <X:X::X:X> ] | NULL0 "
+    "| vpn-instance <STRING> <X:X::X:X> | public <X:X::X:X> } @ROUTE",
+    "undo ip route-static [ vpn-instance <STRING> ] <A.B.C.D> <MASK> [ { <A.B.C.D> | <IFNAME> [ <A.B.C.D> ] | NULL0 } ]",
+    "undo ipv6 route-static [ vpn-instance <STRING> ] <X:X::X:X> <0-128> [ { <X:X::X:X> | <IFNAME> [ <X:X::X:X> ] | NULL0 } ]",
     "ospf <1-65535> router-id <A.B.C.D>",
     "ospf <1-65535>",
     "undo ospf <1-65535>",
@@ -544,10 +630,6 @@ SYSTEM = [
     "apn instance <STRING> [ id <1-65535> ]",
     "ifit instance <STRING>",
     "telemetry sample-interval <1-3600000>",
-    "snmp-agent community { read | write } <STRING>",
-    "info-center loghost <IPADDR>",
-    "ntp-service unicast-server <IPADDR>",
-    "netconf",
     "dns resolve",
     "dns server <IPADDR>",
     "dhcp enable",
@@ -574,6 +656,9 @@ INTERFACE = [
     "ip address <A.B.C.D> <MASK>",
     "ip address dhcp-alloc",
     "undo ip address",
+    "undo ipv6 address [ <X:X::X:X> [ <0-128> ] ]",
+    "undo ipv6 address <PREFIX>",
+    "undo mtu",
     "ipv6 enable",
     "ipv6 address <PREFIX>",
     "ipv6 address <X:X::X:X> <0-128>",
@@ -652,9 +737,27 @@ ISIS = [
     "ipv6 enable [ topology ipv6 ]",
 ]
 
+from . import mgmtcli as _mgmtcli  # noqa: E402
+
+KW_HELP.update({k: v for k, v in _mgmtcli.KW_HELP.items() if k not in KW_HELP})
+SYSTEM += _mgmtcli.SYSTEM_PATTERNS
+COMMON += _mgmtcli.DISPLAY_PATTERNS
+from . import oam as _oam  # noqa: E402
+from . import ops as _ops  # noqa: E402
+
+USER += _ops.USER_PATTERNS
+COMMON += _ops.DISPLAY_PATTERNS
+
+KW_HELP.update({k: v for k, v in _oam.KW_HELP.items() if k not in KW_HELP})
+SYSTEM += _oam.SYSTEM_PATTERNS
+COMMON += _oam.DISPLAY_PATTERNS
+
 VIEWS: dict[str, list[str]] = {
     "user": USER,
     "system": SYSTEM,
+    "aaa": _mgmtcli.AAA_PATTERNS,
+    "ui-vty": _mgmtcli.VTY_PATTERNS,
+    "netconf": _mgmtcli.NETCONF_PATTERNS,
     "interface": INTERFACE,
     "ospf": OSPF,
     "ospf-area": OSPF_AREA,
@@ -876,10 +979,10 @@ def help_lines(view: str, line: str, gview: str | None = "") -> list[tuple[str, 
     if partial:
         for k in sorted(_kw_children(node)):
             if k.startswith(frag.lower()):
-                out.append((k, _kwh(k)))
+                out.append((k, node.kwhelp.get(k) or _kwh(k)))
         return out
     for k in sorted(_kw_children(node)):
-        out.append((k, _kwh(k)))
+        out.append((k, node.kwhelp.get(k) or _kwh(k)))
     for p in sorted(_param_children(node)):
         out.append((p, param_help(p)))
     if node.terminal:

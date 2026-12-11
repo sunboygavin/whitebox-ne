@@ -312,6 +312,10 @@ class Srv6EvpnMixin:
     def isis_ipv6_if(self, spec: dict, pid: str) -> None:
         self.require("isis")
         self.backend.frr_set(self.if_frr_ctx(spec), f"ipv6 router isis {pid}", "exit")
+        if self.isis is not None:
+            v6 = self.isis.setdefault("ipv6_interfaces", [])
+            if spec["huawei"] not in v6:
+                v6.append(spec["huawei"])
 
     # ------------------------------------------------------------------ BGP
     def _bgp_asn(self) -> str:
