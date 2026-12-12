@@ -1,6 +1,7 @@
 #!/bin/bash
 # 启动一个数联 CPE 虚拟化网元。
-# 用法: sudo ./scripts/start-ne.sh routing|security [名称]
+# 用法: sudo ./scripts/start-ne.sh [routing|security] [名称]
+# 一个版本：安全能力看网元的 License（license active 后重启生效），第一个参数只用于缺省网元名 cpe-<参数>。
 # 容器内由 entrypoint 设置 NE_IN_CONTAINER=1，不再套 ip netns。
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -33,15 +34,11 @@ if [[ "${NE_DATAPATH:-cpbridge}" != "legacy" ]]; then
   ip netns add "${NAME}-cp" 2>/dev/null || true
 fi
 mkdir -p /var/lib/whitebox /var/log/whitebox /run/vpp /var/run/frr
-# 安全版 full 插件在 256M 堆上建 L2FIB 会 OOM。默认 512M。路由版冒烟仍用 256M full。
-if [[ "$PROFILE" == "security" ]]; then
-  DEFAULT_HEAP=512M
-else
-  DEFAULT_HEAP=256M
-fi
+# 转发面资源按 License：有安全 License 时 full 插件在 256M 堆上建 L2FIB 会 OOM，默认 512M；否则 256M。
+read -r DEFAULT_HEAP DEFAULT_PLUGINS < <(python3 -m ge_ne.license resources "$NAME" 2>/dev/null || echo "256M full")
 exec ip netns exec "$NAME" env \
   NE_INSIDE=1 NE_PROFILE="$PROFILE" NE_NAME="$NAME" PYTHONPATH="$PYTHONPATH" \
-  NE_VPP_HEAP="${NE_VPP_HEAP:-$DEFAULT_HEAP}" NE_VPP_PLUGINS="${NE_VPP_PLUGINS:-full}" \
+  NE_VPP_HEAP="${NE_VPP_HEAP:-$DEFAULT_HEAP}" NE_VPP_PLUGINS="${NE_VPP_PLUGINS:-$DEFAULT_PLUGINS}" \
   NE_FRR_MINIMAL="${NE_FRR_MINIMAL:-}" NE_PORT_COUNT="${NE_PORT_COUNT:-}" \
   NE_FACTORY_RESET="${NE_FACTORY_RESET:-}" NE_DATAPATH="${NE_DATAPATH:-}" \
   NE_BOOTSTRAP="${NE_BOOTSTRAP:-}" NE_PORT_PEER_TAG="${NE_PORT_PEER_TAG:-}" \

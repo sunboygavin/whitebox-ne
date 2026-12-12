@@ -3,7 +3,7 @@
 用户视图：save / compare configuration / reset saved-configuration / startup saved-configuration /
           reset counters interface / reset arp / reset ip statistics
 display：startup / saved-configuration / history-command / diagnostic-information / esn / elabel /
-         license / patch-information / health / temperature / fan / power / ip statistics /
+         patch-information / health / temperature / fan / power / ip statistics /
          icmp statistics / segment-routing ipv6 local-sid <behavior> / fib / lldp / mpls / qos
 """
 
@@ -33,7 +33,6 @@ DISPLAY_PATTERNS = [
     "display diagnostic-information [ <STRING> ]",
     "display esn",
     "display elabel",
-    "display license",
     "display patch-information",
     "display health",
     "display temperature [ all ]",
@@ -243,18 +242,19 @@ def handle_display(shell, what: str) -> str | None:
             return f"Info: 诊断信息已保存到 {path}"
         return text
     if w == ["esn"]:
-        esn = _read("/sys/class/dmi/id/product_serial") or _read("/etc/machine-id")
-        return f"ESN of master: {esn.upper() or '-'}"
+        from .license import device_esn
+
+        return f"ESN of master: {device_esn(node.root) or '-'}"
     if w == ["elabel"]:
+        from .license import device_esn
+
         rows = ["[Board Properties]", f"BoardType={_read('/sys/class/dmi/id/board_name') or os.uname().machine}",
-                f"BarCode={(_read('/sys/class/dmi/id/product_serial') or _read('/etc/machine-id')).upper()}",
+                f"BarCode={device_esn(node.root)}",
                 f"Item={_read('/sys/class/dmi/id/product_name') or 'WhiteBox NE'}",
                 f"Description=WhiteBox NE, {os.uname().machine}, {os.cpu_count()} CPU",
                 f"Manufactured={_read('/sys/class/dmi/id/bios_date') or '-'}",
                 f"VendorName={_read('/sys/class/dmi/id/sys_vendor') or '-'}"]
         return "\n".join(rows)
-    if w == ["license"]:
-        return "Info: 白盒网元不需要 License，全部功能按版本（路由版/安全版）开放。"
     if w == ["patch-information"]:
         return f"Patch Package Name    :-\nPatch Package Version :-\nThe state of the patch state file is: Idle\n" \
                f"Software version      : whitebox-ne {__import__('ge_ne').__version__}"

@@ -1,4 +1,4 @@
-"""启动 / 停止一个虚拟化网元（路由版或安全版）。
+"""启动 / 停止一个虚拟化网元（一个版本，安全能力按 License 打开）。
 
 进程跑在自己的网络命名空间里：容器里命名空间就是容器本身；
 宿主机上由 scripts/start-ne.sh 用 ip netns exec 把本模块包进去。
@@ -22,7 +22,7 @@ from .bootstrap import lines as bootstrap_lines
 from .cli import Shell
 from .node import Node
 from .ports import all_ge_ports
-from .profile import load_profile
+from .profile import profile_for
 from .services import start_background
 
 FRR_DAEMONS = ["zebra", "staticd", "bgpd", "ospfd", "isisd", "bfdd", "ripd", "vrrpd"]
@@ -556,10 +556,13 @@ def request_reboot(name: str) -> str:
 def start(profile_name: str, name: str, foreground: bool) -> None:
     if os.geteuid() != 0:
         raise SystemExit("启动网元需要 root（容器内默认 root，宿主机请用 sudo）")
-    profile = load_profile(profile_name)
     root = Path("/var/lib/whitebox") / name
-    log_dir = Path("/var/log/whitebox") / name
     root.mkdir(parents=True, exist_ok=True)
+    # 一个版本：安全能力按 License 打开，NE_PROFILE/--profile 不再决定版本
+    profile, lic_note = profile_for(root, profile_name)
+    if lic_note:
+        print(f"License: {lic_note}", flush=True)
+    log_dir = Path("/var/log/whitebox") / name
     log_dir.mkdir(parents=True, exist_ok=True)
     Path("/run/vpp").mkdir(parents=True, exist_ok=True)
     Path("/var/run/frr").mkdir(parents=True, exist_ok=True)
@@ -623,6 +626,7 @@ def start(profile_name: str, name: str, foreground: bool) -> None:
         "version": __version__,
         "name": name,
         "profile": profile.name,
+        "license": profile.license.serial if profile.license and profile.license.features else None,
         "netns": None if os.environ.get("NE_IN_CONTAINER") == "1" else name,
         "vpp_sock": sock,
         "frr": name,
@@ -644,6 +648,11 @@ def start(profile_name: str, name: str, foreground: bool) -> None:
     (root / "supervisor.pid").write_text(str(os.getpid()), encoding="utf-8")
 
     node = Node(profile, backend, str(root))
+    if lic_note:
+        node.raise_alarm("license-abnormal", lic_note)
+        node.note(f"License: {lic_note}")
+    else:
+        node.clear_alarm("license-abnormal")
     # 物理口开机就在（与华为一致：display interface brief 能看到全部端口，没配置的也列出来）
     from .ports import parse_interface as _pi
 
@@ -663,7 +672,8 @@ def start(profile_name: str, name: str, foreground: bool) -> None:
     saved = {}
     if os.environ.get("NE_FACTORY_RESET") != "1" and startup_file.exists():
         saved = load_startup(root, node)
-        if saved.get("profile") == profile.name and saved.get("applied_cli"):
+        # 版本跟着 License 走：License 增减后配置照样恢复，没有 License 的安全配置恢复时报失败（有告警），不整份丢弃
+        if saved.get("applied_cli"):
             cmds = list(saved["applied_cli"])
             snap_aaa = saved.get("aaa")
             restored = True
@@ -681,10 +691,9 @@ def start(profile_name: str, name: str, foreground: bool) -> None:
                 and (root / "state.json").exists():
             try:
                 st = json.loads((root / "state.json").read_text(encoding="utf-8"))
-                if st.get("profile") == profile.name:
-                    run_cli = st.get("applied_cli")
-                    run_aaa = st.get("aaa")
-                    source = "recover(unclean-exit)"
+                run_cli = st.get("applied_cli")
+                run_aaa = st.get("aaa")
+                source = "recover(unclean-exit)"
             except ValueError:
                 pass
         if run_cli:
@@ -872,7 +881,8 @@ def stop(name: str) -> None:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="启动数联 CPE 虚拟化网元")
     parser.add_argument("action", choices=["start", "stop"])
-    parser.add_argument("--profile", default=os.environ.get("NE_PROFILE", "routing"))
+    parser.add_argument("--profile", default=os.environ.get("NE_PROFILE", "routing"),
+                        help="已不决定版本（安全能力看 License），只用于缺省网元名 cpe-<profile>")
     parser.add_argument("--name", default=os.environ.get("NE_NAME", ""))
     parser.add_argument("--foreground", action="store_true")
     args = parser.parse_args(argv)

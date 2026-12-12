@@ -1102,7 +1102,7 @@ class Node(Srv6EvpnMixin):
         p = self.profile
         lines = [
             f"sysname {self.sysname}",
-            f"# NE_PROFILE {p.name}",
+            f"# EDITION {p.name}",
             "#",
         ]
         for name, v in self.vrfs.items():
@@ -1339,8 +1339,8 @@ class Node(Srv6EvpnMixin):
         return "\n".join(
             [
                 f"Device name          : {self.sysname}",
-                f"Product              : 数联CPE {'安全版' if self.profile.is_security else '路由版'}",
-                f"NE_PROFILE           : {self.profile.name}",
+                f"Product              : 数联CPE {'安全款' if self.profile.is_security else '基础款'}",
+                f"License              : {'安全 License' if self.profile.is_security else '未激活（display license 查看）'}",
                 f"Weight               : {hw['weight']} （规格声明，虚拟化网元）",
                 f"Memory               : {hw['memory']} （规格声明）",
                 f"CPU                  : {hw['cpu']} （规格声明）",

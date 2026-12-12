@@ -96,6 +96,7 @@ RUN ldconfig && mkdir -p /var/run/frr /var/log/frr && chown frr:frr /var/run/frr
 
 COPY src /opt/whitebox-ne/src
 COPY scripts /opt/whitebox-ne/scripts
+COPY tools/license_tool.py /opt/whitebox-ne/tools/license_tool.py
 COPY docker/entrypoint-cpe.sh /opt/whitebox-ne/docker/entrypoint-cpe.sh
 RUN chmod +x /opt/whitebox-ne/scripts/*.sh /opt/whitebox-ne/docker/entrypoint-cpe.sh
 

@@ -971,7 +971,7 @@ def version(node) -> str:
     up = time.time() - _ne_start(node)
     return "\n".join([
         "WhiteBox Versatile Routing Platform Software",
-        f"WhiteBox-NE Software, Version {__import__('ge_ne').__version__} (profile {node.profile.name})",
+        f"WhiteBox-NE Software, Version {__import__('ge_ne').__version__}",
         "Copyright (C) Unitechs. All rights reserved.",
         f"{node.sysname} uptime is {_dur(up)}",
         f"Host uptime is {_dur(_uptime())}",
@@ -981,7 +981,7 @@ def version(node) -> str:
         f"  FWD  转发模块     : {v['fwd'] or '-'}",
         f"  MGMT 管理模块     : {__import__('ge_ne').__version__}",
         f"Architecture  : {platform.machine()}  Kernel: {platform.release()}",
-        f"Edition       : {'安全版' if node.profile.is_security else '路由版'}",
+        f"Edition       : {'安全款（安全 License 已生效）' if node.profile.is_security else '基础款（未激活安全 License）'}",
     ])
 
 

@@ -1,4 +1,8 @@
-"""NE_PROFILE=routing|security，以及更细的 NE_ENABLE / NE_DISABLE。"""
+"""一个版本：基础能力始终打开，安全能力由 License 打开（见 license.py）。
+
+Profile.name 是当前生效的版本：routing（基础款）或 security（安全款，有安全 License）。
+NE_PROFILE 不再决定版本；NE_ENABLE / NE_DISABLE 仍可细调模块，但安全模块不能靠 NE_ENABLE 打开。
+"""
 
 from __future__ import annotations
 
@@ -100,6 +104,7 @@ def _split_mods(raw: str | None) -> set[str]:
 class Profile:
     name: str
     enabled: set[str] = field(default_factory=set)
+    license: object | None = None  # 启动时的 LicenseState
 
     @property
     def is_security(self) -> bool:
@@ -120,21 +125,39 @@ class Profile:
         if module in SECURITY_MODULES:
             raise FeatureDisabled(
                 module,
-                f"模块 {module} 未启用。当前 NE_PROFILE={self.name}（路由版不加载安全模块）。"
-                f"请使用 NE_PROFILE=security，或 NE_ENABLE={module}",
+                f"模块 {module} 未启用：安全能力需要安全 License。"
+                f"用 display license 查看，license active <文件> 激活后重启生效",
             )
         raise FeatureDisabled(module, f"模块 {module} 未启用。")
 
 
 def load_profile(name: str | None = None) -> Profile:
-    name = (name or os.environ.get("NE_PROFILE") or "routing").strip().lower()
+    """按版本名建 Profile。版本名由 License 决定（startup 里调 license.evaluate），这里不读 NE_PROFILE。"""
+    name = (name or "routing").strip().lower()
     if name not in ("routing", "security"):
-        raise SystemExit("NE_PROFILE 只能是 routing 或 security")
+        raise SystemExit("版本只能是 routing（基础款）或 security（安全款）")
     enabled = set(ROUTING_MODULES)
     if name == "security":
         enabled |= SECURITY_MODULES
-    enabled |= _split_mods(os.environ.get("NE_ENABLE"))
+    # NE_ENABLE 只能打开规格关闭项（SPEC_OFF 等），安全模块只认 License
+    enabled |= _split_mods(os.environ.get("NE_ENABLE")) - (SECURITY_MODULES if name != "security" else set())
     enabled -= _split_mods(os.environ.get("NE_DISABLE"))
-    # 规格明确关闭的项，只有 NE_ENABLE 显式打开才保留。
-    # 上面已经并入 NE_ENABLE，这里不需要再删。
     return Profile(name=name, enabled=enabled)
+
+
+def profile_for(root, requested: str | None = None) -> tuple[Profile, str]:
+    """启动用：按网元目录里的 License 定版本。返回 (Profile, 提示)；提示非空时要记日志。"""
+    from .license import evaluate
+
+    st = evaluate(root)
+    prof = load_profile(st.edition)
+    prof.license = st
+    notes = []
+    req = (requested or "").strip().lower()
+    if req == "security" and st.edition != "security":
+        notes.append("NE_PROFILE=security 已不再决定版本，安全能力需要激活安全 License；本次按基础款启动")
+    if st.status == "invalid":
+        notes.append(f"License 无效：{st.reason}；本次按基础款启动")
+    elif st.status == "grace":
+        notes.append(st.reason)
+    return prof, "；".join(notes)

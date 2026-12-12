@@ -71,7 +71,7 @@ cp -a docs/. "$PKG/app/docs/"
 # 现场验收工具：管理面/运维面活网元测试、命令审计
 mkdir -p "$PKG/app/tests" "$PKG/app/tools"
 cp tests/live_mgmt.py tests/live_oam.py tests/live_supervisor.py tests/perf_pg.py tests/report_capture.py tests/test_unit.py tests/test_fuzz.py "$PKG/app/tests/"
-cp tools/audit_cli.py tools/audit_cli.txt "$PKG/app/tools/"
+cp tools/audit_cli.py tools/audit_cli.txt tools/license_tool.py "$PKG/app/tools/"
 cp docker/entrypoint-cpe.sh "$PKG/app/docker/"
 mkdir -p "$PKG/app/packaging" && cp -a packaging/. "$PKG/app/packaging/"
 cp docker-compose.cpe.yml README.md "$PKG/app/" 2>/dev/null || true

@@ -2,8 +2,8 @@
 
 运行在通用 x86_64 / ARM64 服务器上的运营商网关网元。同一套代码，用参数启动两个版本：
 
-- `NE_PROFILE=routing`（路由版）：接口、静态路由、OSPF、IS-IS、BGP、VPN 实例、L3EVPN over SRv6（BE/TE）、BFD、VRRP、LLDP、GRE、QoS CAR
-- `NE_PROFILE=security`（安全版）：路由版全部能力，另加 IPsec VPN（IKEv2）、安全区域与安全策略（有状态防火墙）、NAT44、防 IP 欺骗
+- 基础能力（不需要 License）：接口、静态路由、OSPF、IS-IS、BGP、VPN 实例、L3EVPN over SRv6（BE/TE）、BFD、VRRP、LLDP、GRE、QoS CAR
+- 安全能力（导入安全 License，`license active` 后重启生效，见使用手册 2.10）：基础能力全部，另加 IPsec VPN（IKEv2）、安全区域与安全策略（有状态防火墙）、NAT44、防 IP 欺骗
 
 控制面是 FRR 8.4.4，转发面是 VPP 26.10，两者**合一**：VPP 发现接口并上报 FRR，协议报文经 cpbridge 在两者之间收发，FRR 的路由由 zebra 直接下发 VPP，不经过 Linux 内核协议栈。一个主程序拉起并看护 VPP 与全部 FRR 进程（自动拉起、热重启、systemd 看门狗）。
 

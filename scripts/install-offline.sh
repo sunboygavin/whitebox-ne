@@ -93,8 +93,9 @@ host() {
   echo
   echo "已安装到 /usr（FRR/VPP 合一组件）与 /opt/whitebox-ne（管理面）。"
   echo "起一个网元（推荐，带守护与开机自启）：sudo systemctl enable --now whitebox-ne@cpe1"
-  echo "    参数放在 /etc/whitebox-ne/cpe1.env（如 NE_PROFILE=routing、NE_PORT_COUNT=4）"
+  echo "    参数放在 /etc/whitebox-ne/cpe1.env（如 NE_PORT_COUNT=4）；安全能力导入 License 后重启生效"
   echo "起一个网元（前台调试）：   sudo /opt/whitebox-ne/scripts/start-ne.sh routing cpe1"
+  echo "安全能力：签发方按设备 ESN（display license esn）签 License，放到网元目录后 license active <文件>，重启生效"
   echo "华为命令行：   sudo necli --name cpe1"
   echo "单机组网测试： cd /opt/whitebox-ne && sudo ./scripts/srv6-evpn-lab.sh"
   echo "两台虚机组网： 见 /opt/whitebox-ne/docs/组网测试方案-L3EVPN-SRv6.md"
@@ -110,29 +111,30 @@ docker_mode() {
   img_arch="$(docker image inspect --format '{{.Architecture}}' whitebox-cpe:latest)"
   [[ "$img_arch" == "$(dpkg --print-architecture)" ]] || die "镜像架构 $img_arch 与本机不符"
   local NAME WEB_PORT HEAP PLUGINS BGP_PORT NETCONF_PORT SNMP_PORT METRICS_PORT SSH_PORT EXTRA=()
+  # 一个版本：第二个参数只选端口布局和缺省网元名（便于同机起两台），安全能力看网元的 License。
+  # 转发面堆和插件没显式给时由容器入口按 License 定。
+  HEAP="${NE_VPP_HEAP:-}"; PLUGINS="${NE_VPP_PLUGINS:-}"
   if [[ "$PROFILE" == "security" ]]; then
-    NAME="${NE_NAME:-cpe-security}"; WEB_PORT="${WEB_PORT:-18081}"; HEAP="${NE_VPP_HEAP:-512M}"
-    PLUGINS="${NE_VPP_PLUGINS:-full}"; BGP_PORT="${BGP_PORT:-1179}"; NETCONF_PORT="${NETCONF_PORT:-1830}"
+    NAME="${NE_NAME:-cpe-security}"; WEB_PORT="${WEB_PORT:-18081}"; BGP_PORT="${BGP_PORT:-1179}"; NETCONF_PORT="${NETCONF_PORT:-1830}"
     SNMP_PORT="${SNMP_PORT:-1161}"; METRICS_PORT="${METRICS_PORT:-9096}"; SSH_PORT="${SSH_PORT:-12222}"; EXTRA=(-p "18443:18443/tcp")
   else
-    NAME="${NE_NAME:-cpe-routing}"; WEB_PORT="${WEB_PORT:-8787}"; HEAP="${NE_VPP_HEAP:-256M}"
-    PLUGINS="${NE_VPP_PLUGINS:-core}"; BGP_PORT="${BGP_PORT:-179}"; NETCONF_PORT="${NETCONF_PORT:-830}"
+    NAME="${NE_NAME:-cpe-routing}"; WEB_PORT="${WEB_PORT:-8787}"; BGP_PORT="${BGP_PORT:-179}"; NETCONF_PORT="${NETCONF_PORT:-830}"
     SNMP_PORT="${SNMP_PORT:-161}"; METRICS_PORT="${METRICS_PORT:-9095}"; SSH_PORT="${SSH_PORT:-2222}"
   fi
   [[ "$WEB_PORT" != 8081 && "$BGP_PORT" != 8081 && "$NETCONF_PORT" != 8081 ]] || \
     die "宿主机 8081 已被占用。路由版用 8787，安全版用 18081，或设置 WEB_PORT"
-  mkdir -p /var/lib/whitebox
+  mkdir -p /var/lib/whitebox /etc/whitebox-ne/license
   docker rm -f "$NAME" >/dev/null 2>&1 || true
   docker run -d --name "$NAME" --restart unless-stopped \
     --cap-add NET_ADMIN --cap-add NET_RAW --cap-add SYS_ADMIN --cap-add IPC_LOCK \
     --device /dev/net/tun \
     -e NE_PROFILE="$PROFILE" -e NE_NAME="$NAME" -e NE_IN_CONTAINER=1 \
-    -e NE_VPP_HEAP="$HEAP" -e NE_VPP_PLUGINS="$PLUGINS" \
-    -v /var/lib/whitebox:/var/lib/whitebox \
+    ${HEAP:+-e NE_VPP_HEAP="$HEAP"} ${PLUGINS:+-e NE_VPP_PLUGINS="$PLUGINS"} \
+    -v /var/lib/whitebox:/var/lib/whitebox -v /etc/whitebox-ne/license:/etc/whitebox-ne/license:ro \
     -p "${WEB_PORT}:8080/tcp" -p "${BGP_PORT}:179/tcp" -p "${NETCONF_PORT}:830/tcp" \
     -p "${SNMP_PORT}:161/udp" -p "${METRICS_PORT}:9095/tcp" -p "${SSH_PORT}:22/tcp" "${EXTRA[@]}" \
     whitebox-cpe:latest
-  echo "已启动 ${NAME}  profile=${PROFILE}  heap=${HEAP}  plugins=${PLUGINS}"
+  echo "已启动 ${NAME}  转发面资源：${HEAP:-按 License}  安全能力：看网元 License（display license）"
   echo "CLI: docker exec -it ${NAME} python3 -m ge_ne.cli"
   echo "Web: https://<本机地址>:${WEB_PORT}/  用户 admin，口令见 /var/lib/whitebox/${NAME}/mgmt.password"
   echo "SSH: 在网元上 stelnet server enable 后 ssh -p ${SSH_PORT} <用户>@<本机地址>（容器内 SSH 端口保持缺省 22）"

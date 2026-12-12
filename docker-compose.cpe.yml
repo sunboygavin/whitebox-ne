@@ -1,4 +1,5 @@
-# 单机简要部署。两个 service 用同一镜像，靠 NE_PROFILE 区分。
+# 单机简要部署。一个版本，安全能力看网元的 License（license active 后重启生效）。
+# 两个 service 只是同机起两台时的名字和端口布局；转发面堆/插件这里写死的值优先，删掉则按 License 定。
 # 启动其中一个:
 #   docker compose -f docker-compose.cpe.yml --profile routing up -d --build
 #   docker compose -f docker-compose.cpe.yml --profile security up -d --build
@@ -25,6 +26,9 @@ services:
       - IPC_LOCK
     devices:
       - /dev/net/tun:/dev/net/tun
+    volumes:
+      - /var/lib/whitebox:/var/lib/whitebox
+      - /etc/whitebox-ne/license:/etc/whitebox-ne/license:ro
     ports:
       - "179:179/tcp"
       - "830:830/tcp"
@@ -54,6 +58,9 @@ services:
       - IPC_LOCK
     devices:
       - /dev/net/tun:/dev/net/tun
+    volumes:
+      - /var/lib/whitebox:/var/lib/whitebox
+      - /etc/whitebox-ne/license:/etc/whitebox-ne/license:ro
     ports:
       - "1179:179/tcp"
       - "1830:830/tcp"

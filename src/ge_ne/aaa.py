@@ -294,7 +294,7 @@ def level_allows(level: int, line: str, view: str) -> bool:
     if level >= 1 and first == "display":
         return True
     if level >= 2 and first not in ("save", "reset", "reboot", "aaa", "local-user", "user-interface",
-                                    "stelnet", "ssh", "netconf", "undo", "free", "configuration"):
+                                    "stelnet", "ssh", "netconf", "undo", "free", "configuration", "license"):
         return True
     if level >= 2 and first == "undo" and len(w) > 1 and w[1] not in (
             "local-user", "stelnet", "ssh", "netconf", "user-interface", "configuration"):

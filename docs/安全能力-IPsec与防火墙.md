@@ -1,6 +1,6 @@
 # 安全能力：IPsec VPN、安全区域/安全策略、NAT、防 IP 欺骗
 
-> 2026-12-12。安全版（`NE_PROFILE=security`，或路由版 `NE_ENABLE=ipsec,secpolicy,nat44`）。
+> 2026-12-12。需要安全 License（`license active <文件>` 后重启生效，见使用手册 2.10）。`NE_PROFILE`、`NE_ENABLE` 不能打开安全模块。
 > 全部能力都在 VPP 数据面实现（加解密、会话、地址转换都不经过控制面），用华为命令配置、华为格式显示。
 > 以前版本里的 IPsec/防火墙是 Python 引擎里的模拟（`diagnose ipsec` 之类），本轮已整体替换。
 

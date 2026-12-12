@@ -779,6 +779,12 @@ from . import consistency as _cons  # noqa: E402
 KW_HELP.update({k: v for k, v in _cons.KW_HELP.items() if k not in KW_HELP})
 COMMON += _cons.DISPLAY_PATTERNS
 
+from . import license as _lic  # noqa: E402
+
+KW_HELP.update({k: v for k, v in _lic.KW_HELP.items() if k not in KW_HELP})
+USER += _lic.USER_PATTERNS
+COMMON += _lic.DISPLAY_PATTERNS
+
 # diagnose 视图：维护人员排障用（3 级以上），只读看内部组件的原始状态
 DIAGNOSE = [
     "display component status",

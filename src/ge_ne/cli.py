@@ -419,6 +419,12 @@ class Shell:
             return (diag.run_ping if args[0] == "ping" else diag.run_tracert)(self.node, args[1:])
         if line.startswith("diagnose"):
             return self._diagnose(line)
+        if line.split()[0] == "license":
+            from . import license as _lic
+
+            out = _lic.handle_user(self, line.split())
+            if out is not None:
+                return out
         if line.split()[:2] in (["reset", "firewall"], ["reset", "nat"]):
             from . import firewall
 
@@ -1368,6 +1374,11 @@ class Shell:
         from . import mgmtcli
 
         out = mgmtcli.handle_display(self, what)
+        if out is not None:
+            return out
+        from . import license as _lic
+
+        out = _lic.handle_display(self.node, what.split())
         if out is not None:
             return out
         from . import consistency
