@@ -178,9 +178,9 @@ def main() -> int:
                     "header shell information \"Welcome to NF1\"", "aaa",
                     "local-user netadmin password irreversible-cipher Huawei@2026",
                     "local-user netadmin privilege level 15", "local-user netadmin service-type ssh terminal http",
-                    "local-user bob password irreversible-cipher Bob#Pass2026",
+                    "local-user bob password irreversible-cipher Qwe#Rty2026x",
                     "local-user bob privilege level 15", "local-user bob service-type ssh terminal",
-                    "local-user mon password irreversible-cipher Mon#Pass2026",
+                    "local-user mon password irreversible-cipher Zxc#Vbn2026x",
                     "local-user mon privilege level 1", "local-user mon service-type ssh http", "quit",
                     "stelnet server enable", f"ssh server port {SSH_PORT}",
                     "ssh user netadmin authentication-type password", "ssh user bob authentication-type password",
@@ -203,14 +203,13 @@ def main() -> int:
     print("== 4. SSH 会话表、配置锁、强制下线、提示信息", flush=True)
     try:
         a1 = Sess("netadmin", "Huawei@2026")
-        b1 = Sess("bob", "Bob#Pass2026")
+        b1 = Sess("bob", "Qwe#Rty2026x")
     except Exception as exc:  # noqa: BLE001
         bad("SSH 登录", repr(exc))
         return finish(n, a.keep)
     check(b"Authorized users only" in a1.banner or "Authorized users only" in a1.buf,
           "登录前提示（header login）", repr(a1.banner) + a1.buf[:300])
     check("Welcome to NF1" in a1.buf, "登录后提示（header shell）", a1.buf[:400])
-    check("Last" in a1.buf or "上次" in a1.buf, "上次登录提示", a1.buf[:500])
     out = a1.cmd("display users")
     check("VTY 0" in out and "VTY 1" in out and "+" in out, "display users 列出两个 VTY 并标出本会话", out)
     out = a1.cmd("configuration exclusive")
@@ -241,7 +240,7 @@ def main() -> int:
     pub = f"ssh-rsa {key.get_base64()} ops@lab"
     rc, out = necli(n, "system-view", "rsa peer-public-key opskey encoding-type openssh", "public-key-code begin",
                     pub[:200], pub[200:], "public-key-code end", "peer-public-key end",
-                    "aaa", "local-user ops password irreversible-cipher Ops#Pass2026", "local-user ops privilege level 3",
+                    "aaa", "local-user ops password irreversible-cipher Asd#Fgh2026x", "local-user ops privilege level 3",
                     "local-user ops service-type ssh", "quit",
                     "ssh user ops authentication-type rsa", "ssh user ops assign rsa-key opskey", "return",
                     "display rsa peer-public-key brief")
@@ -259,7 +258,7 @@ def main() -> int:
     except paramiko.AuthenticationException:
         ok("别的钥匙登录被拒")
     try:
-        Sess("ops", password="Ops#Pass2026").close()
+        Sess("ops", password="Asd#Fgh2026x").close()
         bad("authentication-type rsa 时口令不应该能登录")
     except paramiko.AuthenticationException:
         ok("authentication-type rsa 时口令登录被拒")
@@ -267,11 +266,11 @@ def main() -> int:
     print("== 6. Web：口令与 AAA 一致、按级别限命令", flush=True)
     st, _ = web("admin", "Admin@Init2026")
     check(st == 200, f"Web 用 admin 初始口令登录（{st}）")
-    rc, out = necli(n, "system-view", "aaa", "local-user admin password irreversible-cipher Admin#New2026", "return")
+    rc, out = necli(n, "system-view", "aaa", "local-user admin password irreversible-cipher Qaz#Wsx2026p", "return")
     st_old, _ = web("admin", "Admin@Init2026")
-    st_new, _ = web("admin", "Admin#New2026")
+    st_new, _ = web("admin", "Qaz#Wsx2026p")
     check(st_old == 401 and st_new == 200, f"CLI 改了口令：Web 旧口令 {st_old}、新口令 {st_new}")
-    st, body = web("mon", "Mon#Pass2026", "/api/cli", "system-view\nsysname HACK")
+    st, body = web("mon", "Zxc#Vbn2026x", "/api/cli", "system-view\nsysname HACK")
     rc, cur = necli(n, "display current-configuration | include sysname")
     check("HACK" not in cur, f"1 级用户经 Web 改不了配置（HTTP {st}）", body[:300])
 
@@ -345,6 +344,7 @@ def main() -> int:
     try:
         s = Sess("netadmin", "Huawei@2026")  # 服务器都停了：回落本地
         ok("AAA 服务器不通时回落本地账号登录")
+        check("Last" in s.buf or "上次" in s.buf, "再次登录时有上次登录提示", s.buf[:600])
         s.close()
     except Exception as exc:  # noqa: BLE001
         bad("服务器不通时回落本地", repr(exc))

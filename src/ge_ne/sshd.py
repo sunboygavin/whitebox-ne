@@ -51,6 +51,36 @@ def mgmt_netns() -> str:
     return os.environ.get("NE_MGMT_NETNS") or os.environ.get("NE_HOST_NETNS") or ""
 
 
+def mgmt_socket(family: int, kind: int) -> socket.socket:
+    """在管理命名空间里建一个客户端套接字（AAA 服务器、Syslog 等都在管理网）。setns 只影响调用线程，
+    放到临时线程里做；套接字建好后属于那个命名空间，回到哪个线程用都一样。"""
+    ns = mgmt_netns()
+    if not ns:
+        return socket.socket(family, kind)
+    box: dict = {}
+
+    def work():
+        try:
+            import ctypes
+
+            fd = os.open(f"/run/netns/{ns}", os.O_RDONLY)
+            try:
+                if ctypes.CDLL("libc.so.6", use_errno=True).setns(fd, 0x40000000) != 0:
+                    raise OSError(ctypes.get_errno(), f"setns {ns} failed")
+            finally:
+                os.close(fd)
+            box["s"] = socket.socket(family, kind)
+        except Exception as exc:  # noqa: BLE001
+            box["e"] = exc
+
+    t = threading.Thread(target=work)
+    t.start()
+    t.join()
+    if "e" in box:
+        raise box["e"]
+    return box["s"]
+
+
 def _listen(port: int) -> socket.socket:
     """在管理命名空间里建双栈监听套接字（setns 只影响调用线程，所以放到临时线程里做）"""
     ns = mgmt_netns()
@@ -178,6 +208,13 @@ class _Server(paramiko.ServerInterface if paramiko else object):
         self.auth = None
         self.pw_ok = ""  # password-rsa/password-ecc：口令已通过、还要验公钥的用户名
         self.pk_user = ""  # 只用公钥登录的用户名
+
+    def get_banner(self):
+        """header login information：SSH 认证前发给客户端（SSH_MSG_USERAUTH_BANNER），与华为一致"""
+        text = ((_mgmt(self.ctx.root).get("header") or {}).get("login") or "")
+        if not text:
+            return (None, None)
+        return (text.replace("\r\n", "\n").replace("\n", "\r\n") + "\r\n", "")
 
     def get_allowed_auths(self, username):
         from . import sshkey

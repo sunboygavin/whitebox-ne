@@ -385,6 +385,31 @@ class CliAttachTest(unittest.TestCase):
             srv.close()
 
 
+class InterleavedSessionsReplayTest(unittest.TestCase):
+    """多个会话交错配置：回放记录要带上各自的视图上下文，重启（回放）后配置一份不少"""
+
+    def test_interleaved_sessions_replay_identically(self):
+        import difflib
+
+        n = Node(load_profile("routing"), DryBackend(), tempfile.mkdtemp())
+        a, b = Shell(n), Shell(n)
+        seq = [(a, "system-view"), (b, "system-view"), (a, "interface GE0/0/0"), (b, "interface GE0/0/1"),
+               (a, "description AAA"), (b, "description BBB"), (a, "interface GE0/0/2"), (a, "description CCC"),
+               (b, "quit"), (b, "ospf 1 router-id 1.1.1.1"), (a, "mtu 1400"), (b, "area 0"),
+               (b, "network 10.0.0.0 0.0.0.255"), (b, "quit"), (b, "quit"), (b, "bgp 100"),
+               (b, "peer 1.1.1.2 as-number 200"), (a, "quit"), (a, "sysname ZZ"), (a, "return"), (b, "return")]
+        for sh, c in seq:
+            self.assertNotIn("Error", sh.execute(c), c)
+        m = Node(load_profile("routing"), DryBackend(), tempfile.mkdtemp())
+        r = Shell(m)
+        out = r.run_lines(n.applied_cli) or ""
+        self.assertNotIn("Error", out, "\n".join(n.applied_cli))
+        c1 = Shell(n).execute("display current-configuration")
+        c2 = r.execute("display current-configuration")
+        self.assertEqual(c1, c2, "\n".join(difflib.unified_diff(c1.splitlines(), c2.splitlines(), lineterm="")))
+        self.assertNotIn(" interface GE0/0/2", c1)  # 换接口的命令不能记成上一个接口的配置
+
+
 class LifecycleContainerTest(unittest.TestCase):
     """容器网元从宿主机看：PID 是容器内编号，按 socket 判活（合入 2a25ae6 的判活思路）"""
 

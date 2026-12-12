@@ -103,7 +103,12 @@ def _nas_attrs(nas_ip: str, nas_id: str) -> bytes:
 
 def _exchange(server: tuple[str, int], packet: bytes, timeout: float, retries: int) -> bytes | None:
     fam = socket.AF_INET6 if ":" in server[0] else socket.AF_INET
-    s = socket.socket(fam, socket.SOCK_DGRAM)
+    try:
+        from .sshd import mgmt_socket  # 认证服务器在管理网：和 SSH、SNMP、Syslog 一样从管理命名空间发
+
+        s = mgmt_socket(fam, socket.SOCK_DGRAM)
+    except Exception:  # noqa: BLE001
+        s = socket.socket(fam, socket.SOCK_DGRAM)
     try:
         s.settimeout(timeout)
         for _ in range(max(1, retries)):

@@ -21,6 +21,8 @@ class Shell:
     def __init__(self, node: Node):
         self.node = node
         self.stack = ["user"]
+        # 进入当前视图用过的命令（与 stack[1:] 一一对应；一条命令一次进多层时其余层为空串）
+        self._path: list[str] = []
         self.ctx: dict = {}
         # 本地控制台（necli）视为 15 级；SSH/NETCONF 会话由 sshd 按 AAA 用户改写
         self.user = "console"
@@ -220,6 +222,8 @@ class Shell:
             self._after(line, guard, source)
             return guard
         self._view_before = (self.view, self.ctx.get("if"))
+        self._exec_depth = len(self.stack)  # 命令实际在哪一层执行（到上级视图找到命令时会变浅）
+        self._ctx_path = None
         try:
             result = self._execute(line)
         except FeatureDisabled as exc:
@@ -239,6 +243,14 @@ class Shell:
             result = "Error: Wrong parameter found at '^' position.（参数个数或格式不对；含空格的参数用一对引号括起来）"
         if result and result != "__EXIT__" and self.view != "diagnose":
             result = self._unify_notices(result)
+        # 本会话的视图路径：命令在 ctx 所示视图里执行；执行后比 ctx 深就是这条命令进入了新视图，浅就是退出
+        keep = max(0, min(self._exec_depth, len(self._path) + 1) - 1)
+        self._ctx_path = list(self._path[:keep])
+        after = len(self.stack) - 1
+        if after > keep:
+            self._path = self._ctx_path + [line.strip()] + [""] * (after - keep - 1)
+        else:
+            self._path = self._ctx_path[:after]
         if result != "__EXIT__":
             self._after(line, result or "", source)
         return result
@@ -277,12 +289,23 @@ class Shell:
                                 ["diagnose"], ["screen-length"], ["startup"], ["free"], ["configuration"]) \
                 or full.startswith("undo configuration exclusive"):
             return
-        # 每个会话都从用户视图开始：回放记录里用 return 分隔会话，免得上一会话停在深层视图
-        if not getattr(self, "_session_marked", False):
-            self._session_marked = True
-            if self.node.applied_cli and self.node.applied_cli[-1] != "return" and source != "startup":
-                self.node.applied_cli.append("return")
-        self.node.applied_cli.append(self._applied_line or line)
+        # 回放记录是一份按时间排的命令表，多个会话（necli、SSH、NETCONF、Web）的命令会交错写进来。
+        # 每条命令必须在它当时所在的视图里回放：记录尾部的视图和本会话不同时（换了会话，或本会话视图
+        # 不是记录尾部视图的上级），先 return，再把进入本会话视图的命令补上。
+        rec = self.node.applied_cli
+        if full.split()[:1] in (["system-view"], ["quit"], ["return"], ["end"], ["exit"]):
+            return  # 纯视图切换不进记录：下面按需要补进入/退出视图的命令
+        ctx = self._ctx_path if self._ctx_path is not None else list(self._path)
+        tail = getattr(self.node, "_rec_path", None)
+        if getattr(self.node, "_rec_owner", None) is self and tail is not None and tail[:len(ctx)] == ctx:
+            rec.extend(["quit"] * (len(tail) - len(ctx)))  # 同一会话退到上级视图
+        else:
+            if rec and rec[-1] != "return":
+                rec.append("return")
+            rec.extend(c for c in ctx if c)
+        rec.append(self._applied_line or line)
+        self.node._rec_owner = self
+        self.node._rec_path = list(self._path)
         self._note_block(self._applied_line or line)
         self._applied_line = ""
         self._sync_dependents()
@@ -322,8 +345,8 @@ class Shell:
             key = v
         else:
             return
-        if self.view != v:
-            return  # 进入子视图（如 OSPF area）的命令由各自渲染器输出，不另记
+        if self.view != v or self.ctx.get("if") != ifn or getattr(self, "_exec_depth", len(self.stack)) != len(self.stack):
+            return  # 进入/切换视图的命令（OSPF area、换一个接口……）由各自渲染器输出，不另记
         full, _ = cmdtree.expand(v, line, self.gview())
         if full.split()[:1] in (["quit"], ["return"], ["display"]):
             return
@@ -378,6 +401,7 @@ class Shell:
             ptext, perr = cmdtree.expand(parent, line, self.gview(parent))
             if not perr:
                 self.stack = self.stack[: depth + 1]
+                self._exec_depth = len(self.stack)
                 return ptext, ""
         return line, err
 

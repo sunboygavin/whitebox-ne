@@ -83,8 +83,19 @@ def read_packet(s: socket.socket, key: bytes) -> tuple[int, int, int, int, bytes
 
 
 def _connect(server: tuple[str, int], timeout: float) -> socket.socket:
-    s = socket.create_connection(server, timeout=timeout)
+    fam = socket.AF_INET6 if ":" in server[0] else socket.AF_INET
+    try:
+        from .sshd import mgmt_socket  # 认证服务器在管理网：从管理命名空间连
+
+        s = mgmt_socket(fam, socket.SOCK_STREAM)
+    except Exception:  # noqa: BLE001
+        s = socket.socket(fam, socket.SOCK_STREAM)
     s.settimeout(timeout)
+    try:
+        s.connect(server)
+    except OSError:
+        s.close()
+        raise
     return s
 
 
