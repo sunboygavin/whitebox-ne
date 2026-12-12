@@ -20,10 +20,12 @@ def _oid_key(oid: str) -> tuple:
 def _table(name: str) -> dict[tuple, tuple[str, str]]:
     if time.time() - _CACHE["t"] < 2:
         return _CACHE["rows"]
-    from .cli import attach
+    from .cli import attach_direct
     from .hwdisplay import vpp_ifs
 
-    node = attach(name).node
+    # snmpd 的 pass_persist 子进程在主程序外：经管理通道拿到的只是不带转发面的配置快照（读不到接口计数），
+    # 这里只读，直接按 runtime.json 连转发面
+    node = attach_direct(name, readonly=True).node
     oper = vpp_ifs(node)
     rows: dict[tuple, tuple[str, str]] = {}
     base = (1, 3, 6, 1, 2, 1, 2)

@@ -112,7 +112,14 @@ def display_users(shell) -> str | None:
     me = shell.session_key()
     holder = h.cfg_holder()
     rows = ["  User-intf   Delay    Type     Network Address        AuthenStatus  AuthorcmdFlag  Username"]
-    for r in h.list_sessions():
+    listed = h.list_sessions()
+    if not any(r["key"] == me for r in listed):
+        # necli -c / 脚本 / Web 下发的一次性会话不进会话表，但执行 display users 的人总能看到自己（与真机一致）
+        src = getattr(shell, "source", "cli")
+        ui, typ = {"cli": ("CON 0", "console"), "web": ("WEB 0", "Web"), "ssh": ("VTY -", "SSH")}.get(src, ("CON 0", src))
+        rows.append(f"+ {ui:<11} 00:00:00 {typ:<8} {'-':<22} {'pass' if getattr(shell, 'auth', None) else 'no':<13} "
+                    f"no             {getattr(shell, 'user', '') or '-'}")
+    for r in listed:
         mark = "+" if r["key"] == me else " "
         typ = {"con": "console", "vty": "SSH", "netconf": "NETCONF"}.get(r["kind"], r["kind"])
         lock = "  (configuration exclusive)" if holder and holder["key"] == r["key"] else ""
