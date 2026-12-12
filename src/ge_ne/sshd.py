@@ -369,6 +369,12 @@ class Manager:
                 return
             srv.sid = sid
             self._dump()
+            hkey = None
+            hb = _hub_of(self.name)
+            if hb is not None and srv.kind in ("cli", "exec"):
+                # 统一会话表：display users / free user-interface vty / 配置锁都按它（NETCONF 会话由 netconf 自己登记）
+                hkey = hb.open_session("vty", sid, srv.user, peer.rsplit(":", 1)[0], srv.level,
+                                       kill=lambda: _drop(chan, t))
             try:
                 if srv.kind == "netconf":
                     from .netconf import Session
@@ -380,6 +386,8 @@ class Manager:
                 else:
                     self._cli(chan, srv, sid)
             finally:
+                if hkey is not None:
+                    hb.close_session(hkey)
                 with self.lock:
                     self.sessions.pop(sid, None)
                 self._dump()
@@ -416,6 +424,7 @@ class Manager:
 
     def _exec(self, chan, srv: _Server) -> None:
         sh = self._shell(srv)
+        sh.session = ("vty", getattr(srv, "sid", 0))
         out = []
         rc = 0
         for line in [x.strip() for x in srv.exec_cmd.replace(";", "\n").splitlines() if x.strip()]:
@@ -436,6 +445,9 @@ class Manager:
         with self.lock:
             if sid in self.sessions:
                 self.sessions[sid]["active"] = time.time()
+        hb = _hub_of(self.name)
+        if hb is not None:
+            hb.touch(f"vty:{sid}")
         self._dump()
 
     def _cli(self, chan, srv: _Server, sid: int = 0) -> None:
@@ -532,3 +544,22 @@ def start(name: str, root: Path) -> Manager:
     _MANAGERS[name] = m
     threading.Thread(target=m.run, name="sshd", daemon=True).start()
     return m
+
+
+def _hub_of(name: str):
+    from . import hub
+
+    return hub.get(name)
+
+
+def _drop(chan, transport) -> None:
+    """free user-interface vty：告诉对方后断开"""
+    try:
+        chan.sendall(b"\r\nInfo: This session has been freed by the administrator (free user-interface).\r\n")
+    except Exception:  # noqa: BLE001
+        pass
+    for x in (chan, transport):
+        try:
+            x.close()
+        except Exception:  # noqa: BLE001
+            pass

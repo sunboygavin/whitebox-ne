@@ -27,6 +27,10 @@ def start_background(name: str, root: Path, profile: str, security: bool) -> lis
 
     # IPsec：隧道协商发起、断线重协商、up/down 告警
     ipsec.start(name, root)
+    from . import consistency
+
+    # 配置与 FRR/VPP 实际状态周期比对，不一致报告警
+    consistency.start(name, root)
     threads = [
         threading.Thread(target=_telemetry, args=(root,), name="telemetry", daemon=True),
     ]

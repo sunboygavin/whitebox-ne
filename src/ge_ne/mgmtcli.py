@@ -441,13 +441,23 @@ def handle_display(shell, what: str) -> str | None:
             f" NETCONF port                        :{nc.get('port') or '-'}  ({nlst.get('state', 'not listening') if nc.get('port') else '-'})",
             f" Management namespace                :{st.get('netns', '-')}",
         ] + ([f" Error                               :{st['error']}"] if st.get("error") else []))
+    if w[:2] == ["configuration-occupied", "user"]:
+        from . import sessions
+
+        return sessions.display_occupied(shell)
+    if w[:1] == ["users"]:
+        from . import sessions
+
+        out = sessions.display_users(shell)
+        if out is not None:
+            return out
     if w[:3] == ["ssh", "server", "session"] or w[:1] == ["users"]:
         st = _sessions(node)
         me = getattr(shell, "session", None)
         rows = ["  User-intf   Delay    Type     Network Address        AuthenStatus  AuthorcmdFlag  Username"]
         for c in console_sessions(node.root):
             mark = "+" if me == ("con", c["pid"]) else " "
-            rows.append(f"{mark} CON0        {_delay(c.get('active')):<8} console  -                      "
+            rows.append(f"{mark} CON 0       {_delay(c.get('active')):<8} console  -                      "
                         f"{'pass' if c.get('auth') != 'none' else 'no':<13} no             {c.get('user', '')}")
         vty = 0
         for s in st.get("sessions") or []:

@@ -296,6 +296,162 @@ def c_web_level() -> tuple[bool, str]:
     return ok, "Web 命令按登录用户级别限制" if ok else "Web 下发命令一律 15 级"
 
 
+def _two_consoles(tag: str):
+    """主程序 + 两个 Console 登录（经管理通道，相当于两个运维同时在线）"""
+    from ge_ne import hub
+
+    root = _root()
+    n = _boot(root)
+    h = hub.register(tag, n)
+    hub.serve(h)
+    shells = []
+    for user in ("alice", "bob"):
+        r = hub.connect(Path(root))
+        r.user = user
+        r.session = ("con", os.getpid())
+        r.prompt()
+        shells.append(r)
+    return hub, h, n, shells
+
+
+def _close(hub, tag, shells) -> None:
+    for r in shells:
+        try:
+            r.close()
+        except Exception:  # noqa: BLE001
+            pass
+    hub.unregister(tag)
+
+
+def c_display_users() -> tuple[bool, str]:
+    hub, h, n, (a, b) = _two_consoles("check-users")
+    try:
+        out = a.execute("display users")
+    finally:
+        _close(hub, "check-users", [a, b])
+    ok = "alice" in out and "bob" in out and sum(1 for ln in out.splitlines() if ln.startswith("+")) == 1
+    return ok, "两个在线会话都列出，本会话标 +" if ok else "看不到其他在线会话：" + out.replace("\n", " ")[:50]
+
+
+def c_free_user() -> tuple[bool, str]:
+    hub, h, n, (a, b) = _two_consoles("check-free")
+    try:
+        out = a.execute("free user-interface console 1")
+        gone = False
+        for _ in range(20):
+            try:
+                b.prompt()
+            except ConnectionError:
+                gone = True
+                break
+            time.sleep(0.05)
+    finally:
+        _close(hub, "check-free", [a, b])
+    return gone, "管理员能把挂死或越权的会话强制下线" if gone else "不能踢人下线：" + out.splitlines()[-1][:50]
+
+
+def c_cfg_lock() -> tuple[bool, str]:
+    hub, h, n, (a, b) = _two_consoles("check-lock")
+    try:
+        a.execute("configuration exclusive")
+        b.run_lines(["system-view", "sysname CHANGED-BY-B", "return"])
+        blocked = n.sysname != "CHANGED-BY-B"
+        a.close()
+        time.sleep(0.2)
+        b.run_lines(["system-view", "sysname AFTER-A-LEFT", "return"])
+        released = n.sysname == "AFTER-A-LEFT"
+    finally:
+        _close(hub, "check-lock", [b])
+    ok = blocked and released
+    if ok:
+        return True, "锁定后别人只能看不能改；锁定者下线锁自动释放"
+    return False, "没有配置锁，别人照样能改" if not blocked else "锁定者下线后锁没有释放"
+
+
+def c_netconf_shares_lock() -> tuple[bool, str]:
+    from ge_ne import netconf
+
+    hub, h, n, (a, b) = _two_consoles("check-nclock")
+
+    class Chan:
+        def settimeout(self, t): pass
+        def sendall(self, d): pass
+        def close(self): pass
+
+    base = 'xmlns="urn:ietf:params:xml:ns:netconf:base:1.0"'
+    try:
+        nc = netconf.Session(Chan(), "check-nclock", Path(n.root), "netadmin", "10.0.0.9:5000", 15)
+        r = nc.handle(f'<rpc message-id="1" {base}><lock><target><running/></target></lock></rpc>')
+        out = a.execute("system-view")
+        a.execute("return")
+        nc.srv.unregister(nc)
+        if hasattr(nc, "_hub_close"):
+            nc._hub_close()
+    finally:
+        _close(hub, "check-nclock", [a, b])
+    ok = "rpc-error" not in r and "Error" in out
+    return ok, "NETCONF 锁住 running 时命令行改不了，是同一把锁" if ok else "NETCONF 锁与命令行各管各的"
+
+
+def _consistency_node():
+    from ge_ne.node import dry_node
+
+    n = dry_node()
+    sh = Shell(n)
+    sh.run_lines(["system-view", "interface GE0/0/1", "ip address 10.0.0.1 255.255.255.0", "quit",
+                  "ip route-static 192.168.0.0 16 10.0.0.2", "return"])
+    state = {"frr": "hostname X\n!\ninterface ge001\n ip address 10.0.0.1/24\nexit\n!\n"
+                    "ip route 192.168.0.0/16 10.0.0.2 ge001 60\n!\n",
+             "addr": "host-ge001 (up):\n  L3 10.0.0.1/24\nlocal0 (dn):\n"}
+
+    class Fake(DryBackend):
+        def vtysh(self, *cmds):
+            return state["frr"] if cmds == ("show running-config",) else ""
+
+        def vpp(self, line):
+            if line == "show interface address":
+                return state["addr"]
+            return super().vpp(line)
+
+    n.backend = Fake()
+    return n, sh, state
+
+
+def c_consistency_detect() -> tuple[bool, str]:
+    n, sh, state = _consistency_node()
+    state["addr"] = "host-ge001 (up):\nlocal0 (dn):\n"  # 有人用 vppctl 删了地址
+    out = sh.execute("display configuration consistency")
+    ok = "GE0/0/1" in out and "不一致" in out and not out.startswith("Error")
+    return ok, "直接改 VPP 删掉的地址能被比对出来" if ok else "发现不了：" + (out.splitlines() or ["无输出"])[0][:50]
+
+
+def c_consistency_alarm() -> tuple[bool, str]:
+    from ge_ne import consistency
+
+    n, sh, state = _consistency_node()
+    (n.root / "alarms.json").write_text("{}", encoding="utf-8")
+    state["frr"] = state["frr"].replace("ip route 192.168.0.0/16 10.0.0.2 ge001 60\n", "")
+    w = consistency.Watch(n)
+    w.feed(consistency.run_once(n))
+    w.feed(consistency.run_once(n))
+    raised = consistency.ALARM_KEY in json.loads((n.root / "alarms.json").read_text(encoding="utf-8"))
+    state["frr"] += "ip route 192.168.0.0/16 10.0.0.2 ge001 60\n"
+    w.feed(consistency.run_once(n))
+    cleared = consistency.ALARM_KEY not in json.loads((n.root / "alarms.json").read_text(encoding="utf-8"))
+    ok = raised and cleared
+    return ok, "不一致持续出现报告警，恢复后告警清除" if ok else f"告警 raised={raised} cleared={cleared}"
+
+
+def c_consistency_no_false_alarm() -> tuple[bool, str]:
+    from ge_ne import consistency
+
+    n, sh, state = _consistency_node()
+    state["frr"], state["addr"] = "", "connect: Connection refused"
+    res = consistency.run_once(n)
+    ok = res["bad"] == 0 and res["unknown"] > 0
+    return ok, "组件没起来记为无法读取，不误报不一致" if ok else f"误报 {res['bad']} 处不一致"
+
+
 CHECKS = [
     ("配置融合", "两个会话同时配置不互相覆盖", c_concurrent),
     ("配置融合", "necli 经管理通道由主程序执行", c_bus),
@@ -313,6 +469,13 @@ CHECKS = [
     ("Web 管理", "Web 口令与 AAA 一致", c_web_aaa),
     ("Web 管理", "Web 按用户级别限命令", c_web_level),
     ("Web 管理", "Web 页面防 XSS", c_web_xss),
+    ("会话管理", "display users 列出全部在线会话", c_display_users),
+    ("会话管理", "free user-interface 踢人下线", c_free_user),
+    ("会话管理", "configuration exclusive 配置锁", c_cfg_lock),
+    ("会话管理", "NETCONF 锁与命令行锁互通", c_netconf_shares_lock),
+    ("一致性", "发现被直接改掉的转发面状态", c_consistency_detect),
+    ("一致性", "持续不一致报告警、恢复后清除", c_consistency_alarm),
+    ("一致性", "组件没起来不误报", c_consistency_no_false_alarm),
 ]
 
 

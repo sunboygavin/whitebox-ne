@@ -44,6 +44,10 @@ class Shell:
 
         return contextlib.nullcontext()
 
+    def _cfg_guard(self, line: str, source: str) -> str:
+        """配置锁检查（主程序里的会话见 hub.HubShell）；独立 Shell 没有其他会话，不拦"""
+        return ""
+
     def ask(self, question: str, yes, no="Info: 操作已取消。") -> str:
         """交互会话里挂起一个 [Y/N] 确认：下一行输入作为回答。返回空串（问题由 prompt() 显示）"""
         self.pending = {"q": question, "yes": yes, "no": no}
@@ -181,6 +185,10 @@ class Shell:
                 result = "Error: Unrecognized command found at '^' position.（用户级别不足）"
                 self._after(line, result, source)
                 return result
+        guard = self._cfg_guard(line.strip(), source)
+        if guard:
+            self._after(line, guard, source)
+            return guard
         self._view_before = (self.view, self.ctx.get("if"))
         try:
             result = self._execute(line)
@@ -216,7 +224,8 @@ class Shell:
         except Exception:  # noqa: BLE001
             full = line
         if full.split()[:1] in (["display"], ["compare"], ["ping"], ["tracert"], ["save"], ["reset"],
-                                ["diagnose"], ["screen-length"], ["startup"]):
+                                ["diagnose"], ["screen-length"], ["startup"], ["free"], ["configuration"]) \
+                or full.startswith("undo configuration exclusive"):
             return
         # 每个会话都从用户视图开始：回放记录里用 return 分隔会话，免得上一会话停在深层视图
         if not getattr(self, "_session_marked", False):
@@ -383,6 +392,12 @@ class Shell:
             from . import ipsec
 
             out = ipsec.handle_user(self, line.split())
+            if out is not None:
+                return out
+        if line.split()[0] in ("free", "configuration") or line.startswith("undo configuration "):
+            from . import sessions
+
+            out = sessions.handle_user(self, line)
             if out is not None:
                 return out
         if line.split()[0] in ("compare", "reset", "startup"):
@@ -1308,6 +1323,11 @@ class Shell:
         out = mgmtcli.handle_display(self, what)
         if out is not None:
             return out
+        from . import consistency
+
+        out = consistency.handle_display(self, what)
+        if out is not None:
+            return out
         from . import oam
 
         out = oam.handle_display(self, what)
@@ -2087,12 +2107,23 @@ def main(argv: list[str] | None = None) -> int:
               "此时多人同时配置可能互相覆盖。", file=sys.stderr)
     try:
         return _main_session(shell, args, tty)
+    except SessionFreed:
+        print("\nInfo: 本会话已被结束（管理员执行了 free user-interface，或网元正在停止）。")
+        return 0
     except ConnectionError as exc:
         print(f"\nInfo: 与网元的连接已断开：{exc}")
         return 0
     finally:
         if hasattr(shell, "close"):
             shell.close()
+
+
+class SessionFreed(BaseException):
+    """本 Console 会话被 free user-interface 强制下线（主程序发 SIGTERM）"""
+
+
+def _on_freed(signum, frame) -> None:
+    raise SessionFreed
 
 
 def _main_session(shell, args, tty: bool) -> int:
@@ -2111,6 +2142,9 @@ def _main_session(shell, args, tty: bool) -> int:
             return 1
         shell.interactive = True
         reg = _register_console(shell)
+        import signal
+
+        signal.signal(signal.SIGTERM, _on_freed)  # free user-interface console：停在等输入时也能立即退出
         from . import aaa as _aaa
 
         idle = int(_aaa.ensure_mgmt(shell.node)["console"].get("idle_timeout", 600))

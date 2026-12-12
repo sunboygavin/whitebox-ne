@@ -9,15 +9,20 @@
   共享同一个 Node；命令在总线锁里串行执行。
 - 主程序外的 necli（相当于 Console 口）经本机管理通道（网元目录下的 mgmt.sock，仅 root 可连）把命令交给
   主程序执行，拿回回显与提示符。本地只保留一份只读快照，用于登录认证前读取 Console 认证方式和提示信息。
+- 统一会话表：Console、SSH 命令行（VTY）、NETCONF 会话都登记在这里，display users 看到的就是它；
+  free user-interface 按它强制下线，configuration exclusive 的配置锁也挂在会话上（会话结束锁自动释放）。
 """
 
 from __future__ import annotations
 
 import contextlib
+import itertools
 import json
 import os
+import signal
 import socket
 import threading
+import time
 from pathlib import Path
 
 from .cli import Shell
@@ -32,9 +37,103 @@ class Hub:
         self.node = node
         self.lock = threading.RLock()  # 配置串行化：一条命令（或一个 NETCONF 事务）执行完才轮到下一个
         self.server: socket.socket | None = None
+        # 统一会话表：key 为 "con:<pid>" / "vty:<会话号>" / "netconf:<会话号>"
+        self.sessions: dict[str, dict] = {}
+        self.sess_lock = threading.Lock()
+        self.cfg_owner: str | None = None  # configuration exclusive 锁的持有会话
+        self.cfg_since = ""
 
     def shell(self) -> "HubShell":
         return HubShell(self)
+
+    # ---- 会话表
+    def open_session(self, kind: str, ident, user: str, peer: str = "", level: int = 15, kill=None,
+                     auth: str = "pass") -> str:
+        """登记一个会话，分配用户界面号（VTY 0、VTY 1 ... 取最小的空闲号，与真实设备一致）"""
+        key = f"{kind}:{ident}"
+        with self.sess_lock:
+            used = {r["ui"] for k, r in self.sessions.items() if r["kind"] == kind and k != key}
+            idx = next(i for i in itertools.count() if i not in used)
+            self.sessions[key] = {"key": key, "kind": kind, "ident": ident, "ui": idx, "user": user, "peer": peer,
+                                  "level": level, "since": time.strftime("%F %T"), "active": time.time(),
+                                  "kill": kill, "auth": auth}
+        return key
+
+    def touch(self, key: str, user: str | None = None) -> None:
+        with self.sess_lock:
+            r = self.sessions.get(key)
+            if r is not None:
+                r["active"] = time.time()
+                if user:
+                    r["user"] = user
+
+    def close_session(self, key: str) -> None:
+        with self.sess_lock:
+            r = self.sessions.pop(key, None)
+            released = self.cfg_owner == key
+            if released:
+                self.cfg_owner, self.cfg_since = None, ""
+        if r is not None and released:
+            self.node.audit("system", f"configuration exclusive released ({ui_name(r)} {r['user']} 会话结束)", "")
+
+    def list_sessions(self) -> list[dict]:
+        with self.sess_lock:
+            rows = [dict(r) for r in self.sessions.values()]
+        order = {"con": 0, "vty": 1, "netconf": 2}
+        return sorted(rows, key=lambda r: (order.get(r["kind"], 9), r["ui"]))
+
+    def find_ui(self, kind: str, idx: int) -> dict | None:
+        with self.sess_lock:
+            for r in self.sessions.values():
+                if r["kind"] == kind and r["ui"] == idx:
+                    return dict(r)
+        return None
+
+    def free(self, key: str) -> bool:
+        """强制结束一个会话（free user-interface / NETCONF kill-session）"""
+        with self.sess_lock:
+            r = self.sessions.get(key)
+        if r is None:
+            return False
+        kill = r.get("kill")
+        if kill is not None:
+            try:
+                kill()
+            except Exception:  # noqa: BLE001
+                pass
+        self.close_session(key)
+        return True
+
+    # ---- 配置锁（configuration exclusive）
+    def cfg_holder(self) -> dict | None:
+        with self.sess_lock:
+            if self.cfg_owner and self.cfg_owner not in self.sessions:
+                self.cfg_owner, self.cfg_since = None, ""  # 持有者已不在（异常断开）：锁随之释放
+            if not self.cfg_owner:
+                return None
+            return {**self.sessions[self.cfg_owner], "locked_since": self.cfg_since}
+
+    def lock_cfg(self, key: str | None) -> str:
+        with self.sess_lock:
+            if not key or key not in self.sessions:
+                return "Error: 当前会话不能锁定配置（只有 Console、SSH 命令行和 NETCONF 会话可以锁定）。"
+        holder = self.cfg_holder()
+        if holder and holder["key"] != key:
+            return "Error: " + locked_text(holder)
+        with self.sess_lock:
+            if self.cfg_owner != key:
+                self.cfg_owner, self.cfg_since = key, time.strftime("%F %T")
+        return ""
+
+    def unlock_cfg(self, key: str | None) -> str:
+        holder = self.cfg_holder()
+        if not holder:
+            return ""
+        if holder["key"] != key:
+            return "Error: " + locked_text(holder) + "只有锁定者可以解锁；需要时先 free user-interface 把对方下线。"
+        with self.sess_lock:
+            self.cfg_owner, self.cfg_since = None, ""
+        return ""
 
 
 class HubShell(Shell):
@@ -50,6 +149,61 @@ class HubShell(Shell):
 
     def locked(self):
         return self.hub.lock
+
+    def session_key(self) -> str | None:
+        return session_key(self.session)
+
+    def _cfg_guard(self, line: str, source: str) -> str:
+        """别的会话执行了 configuration exclusive：本会话不能改配置（查看、ping、退出不受影响）"""
+        if source in ("startup", "internal", "diag") or not line or line.endswith("?"):
+            return ""
+        holder = self.hub.cfg_holder()
+        if holder is None or holder["key"] == self.session_key():
+            return ""
+        if not changes_config(self.view, line, self.gview()):
+            return ""
+        return "Error: " + locked_text(holder)
+
+
+def session_key(session) -> str | None:
+    if not session:
+        return None
+    return f"{session[0]}:{session[1]}"
+
+
+def ui_name(r: dict) -> str:
+    return {"con": "CON", "vty": "VTY", "netconf": "NETCONF"}.get(r["kind"], r["kind"].upper()) + f" {r['ui']}"
+
+
+def locked_text(holder: dict) -> str:
+    peer = holder.get("peer") or "本机"
+    return (f"The configuration has been locked by other user.（{holder['user']} 在 {ui_name(holder)}（{peer}）"
+            f"于 {holder.get('locked_since', '')} 执行了 configuration exclusive；"
+            "display configuration-occupied user 查看）")
+
+
+_READ_ONLY_HEADS = ("display", "quit", "return", "ping", "tracert", "screen-length", "compare", "free",
+                    "configuration", "reboot", "diagnose")
+
+
+def changes_config(view: str, line: str, gview=None) -> bool:
+    """这条命令会不会改配置（被别人锁定时据此拦截）"""
+    from . import cmdtree
+
+    try:
+        full, err = cmdtree.expand(view, line, gview)
+    except Exception:  # noqa: BLE001
+        return view != "user"
+    if err:
+        full = line
+    w = full.split()
+    if not w:
+        return False
+    if view == "user":
+        return w[0] in ("system-view", "save") or w[:2] == ["reset", "saved-configuration"] or w[0] == "startup"
+    if w[:2] == ["undo", "configuration"]:
+        return False
+    return w[0] not in _READ_ONLY_HEADS
 
 
 _HUBS: dict[str, Hub] = {}
@@ -115,22 +269,48 @@ def _accept(hub: Hub, s: socket.socket) -> None:
         threading.Thread(target=_session, args=(hub, conn), name="mgmt-bus-session", daemon=True).start()
 
 
-def _peer_is_root(conn: socket.socket) -> bool:
+def _peer(conn: socket.socket) -> tuple[bool, int]:
+    """(是否 root, 对端进程号)。进程号取自内核（SO_PEERCRED），不信请求里自报的。"""
     try:
         import struct
 
         creds = conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
-        _pid, uid, _gid = struct.unpack("3i", creds)
-        return uid == 0 or uid == os.getuid()
+        pid, uid, _gid = struct.unpack("3i", creds)
+        return uid == 0 or uid == os.getuid(), pid
     except (OSError, AttributeError):
-        return True  # 拿不到对端身份时靠文件权限把关
+        return True, 0  # 拿不到对端身份时靠文件权限把关
+
+
+def _unique_ident(hub: Hub, kind: str, ident) -> str:
+    with hub.sess_lock:
+        if f"{kind}:{ident}" not in hub.sessions:
+            return str(ident)
+        n = 2
+        while f"{kind}:{ident}.{n}" in hub.sessions:
+            n += 1
+        return f"{ident}.{n}"
+
+
+def _kill_console(conn: socket.socket, pid: int) -> None:
+    """free user-interface console：断开管理通道，并让 necli 立即退出（它可能正停在等输入）"""
+    if pid > 0 and pid != os.getpid():
+        try:
+            os.kill(pid, signal.SIGTERM)  # 先发信号：necli 打出“已被结束”再退出
+        except OSError:
+            pass
+    try:
+        conn.shutdown(socket.SHUT_RDWR)
+    except OSError:
+        pass
 
 
 def _session(hub: Hub, conn: socket.socket) -> None:
     sh = hub.shell()
     f = conn.makefile("rwb")
+    root_ok, pid = _peer(conn)
+    key = None
     try:
-        if not _peer_is_root(conn):
+        if not root_ok:
             _send(f, {"ok": False, "error": "只有 root 可以使用网元管理通道"})
             return
         for raw in f:
@@ -139,7 +319,19 @@ def _session(hub: Hub, conn: socket.socket) -> None:
             except ValueError:
                 _send(f, {"ok": False, "error": "bad request"})
                 continue
+            con = bool(req.get("session")) and req["session"][0] == "con"
             try:
+                if con and key is None:
+                    # 会话号用内核给的对端进程号，不信请求里自报的
+                    ident = _unique_ident(hub, "con", pid or req["session"][1])
+                    auth = ((hub.node.mgmt or {}).get("console") or {}).get("auth", "none")
+                    key = hub.open_session("con", ident, req.get("user") or "console", "",
+                                           int(req.get("level", 15)),
+                                           kill=lambda: _kill_console(conn, pid), auth=auth)
+                if con:
+                    req["session"] = key.split(":", 1)
+                if key is not None and req.get("op") in ("exec", "run"):
+                    hub.touch(key, req.get("user"))
                 resp = handle(sh, req)
             except Exception as exc:  # noqa: BLE001
                 ref = sh._log_internal(f"<bus {req.get('op')}>", exc)
@@ -150,6 +342,8 @@ def _session(hub: Hub, conn: socket.socket) -> None:
     except (OSError, ValueError):
         pass
     finally:
+        if key is not None:
+            hub.close_session(key)
         try:
             f.close()
             conn.close()

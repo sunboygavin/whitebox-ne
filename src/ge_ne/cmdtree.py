@@ -768,6 +768,15 @@ INTERFACE += _l2.INTERFACE_PATTERNS
 COMMON += _l2.DISPLAY_PATTERNS
 SYSTEM += _oam.SYSTEM_PATTERNS
 COMMON += _oam.DISPLAY_PATTERNS
+from . import sessions as _sess  # noqa: E402
+
+KW_HELP.update({k: v for k, v in _sess.KW_HELP.items() if k not in KW_HELP})
+USER += _sess.USER_PATTERNS
+COMMON += _sess.DISPLAY_PATTERNS
+from . import consistency as _cons  # noqa: E402
+
+KW_HELP.update({k: v for k, v in _cons.KW_HELP.items() if k not in KW_HELP})
+COMMON += _cons.DISPLAY_PATTERNS
 
 VIEWS: dict[str, list[str]] = {
     "user": USER,

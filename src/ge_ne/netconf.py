@@ -776,6 +776,12 @@ class Session:
         self.out_errors = 0
         self.closing = False
         self.sid = self.srv.register(self)
+        self.hkey = None
+        from . import hub
+
+        hb = hub.get(name)
+        if hb is not None:  # 统一会话表：display users 能看到、free/kill-session 能下线、配置锁随会话释放
+            self.hkey = hb.open_session("netconf", self.sid, user, peer.rsplit(":", 1)[0], level, kill=self._kill)
 
     # ---------------- 传输 ----------------
     def _recv_more(self) -> bytes:
@@ -857,10 +863,28 @@ class Session:
             pass
         finally:
             self.srv.unregister(self, dropped)
+            self._hub_close()
             try:
                 self.chan.close()
             except Exception:
                 pass
+
+    def _kill(self) -> None:
+        self.closing = True
+        try:
+            self.chan.close()
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _hub(self):
+        from . import hub
+
+        return hub.get(self.name)
+
+    def _hub_close(self) -> None:
+        hb = self._hub()
+        if hb is not None and self.hkey:
+            hb.close_session(self.hkey)
 
     # ---------------- RPC ----------------
     def handle(self, msg: str) -> str:
@@ -882,6 +906,9 @@ class Session:
             return self._error_reply(attrs, RpcError("missing-attribute", "缺少 message-id", "rpc",
                                                      {"bad-attribute": "message-id", "bad-element": "rpc"}))
         self.in_rpcs += 1
+        hb = self._hub()
+        if hb is not None and self.hkey:
+            hb.touch(self.hkey)
         self.srv.stats["in-rpcs"] += 1
         ops = list(rpc)
         if len(ops) != 1:
@@ -944,7 +971,10 @@ class Session:
     def _shell(self):
         from .cli import attach
 
-        return attach(self.name)
+        sh = attach(self.name)
+        sh.session = ("netconf", self.sid)
+        sh.user, sh.level = self.user, self.level
+        return sh
 
     def _ds_name(self, el: ET.Element | None, what: str) -> str:
         if el is None or not list(el):
@@ -1107,6 +1137,13 @@ class Session:
         owner = self.srv.locks.get(ds)
         if owner is not None and owner != self.sid:
             raise RpcError("in-use", f"{ds} 已被会话 {owner} 锁定", "protocol", {"session-id": owner})
+        hb = self._hub()
+        if ds in ("running", "candidate") and hb is not None:
+            holder = hb.cfg_holder()
+            if holder is not None and holder["key"] != self.hkey:
+                from .hub import locked_text
+
+                raise RpcError("in-use", locked_text(holder), "protocol", {"session-id": 0})
 
     def _apply(self, cmds: list[str], error_option: str = "stop-on-error") -> None:
         if not cmds:
@@ -1202,6 +1239,12 @@ class Session:
             raise RpcError("lock-denied", f"{ds} 已被会话 {owner} 锁定", "protocol", {"session-id": owner})
         if ds == "candidate" and self.srv.candidate is not None and self.srv.candidate != self._running():
             raise RpcError("lock-denied", "candidate 有未提交的修改，先 discard-changes", "protocol", {"session-id": 0})
+        hb = self._hub()
+        if ds == "running" and hb is not None and self.hkey:
+            # running 锁与命令行 configuration exclusive 是同一把锁：一边锁了另一边就改不了
+            err = hb.lock_cfg(self.hkey)
+            if err:
+                raise RpcError("lock-denied", err.removeprefix("Error: "), "protocol", {"session-id": 0})
         self.srv.locks[ds] = self.sid
         self.srv._dump()
         return None
@@ -1213,6 +1256,9 @@ class Session:
         self.srv.locks.pop(ds)
         if ds == "candidate":
             self.srv.candidate = None
+        hb = self._hub()
+        if ds == "running" and hb is not None and self.hkey:
+            hb.unlock_cfg(self.hkey)
         self.srv._dump()
         return None
 
@@ -1262,6 +1308,7 @@ class Session:
         except Exception:
             pass
         self.srv.unregister(target, dropped=True)
+        target._hub_close()
         return None
 
     def op_get_schema(self, op: ET.Element) -> ET.Element:

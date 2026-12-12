@@ -141,5 +141,286 @@ class LifecycleTest(unittest.TestCase):
         self.assertTrue(lifecycle.request_reboot(root))
 
 
+class SessionTest(unittest.TestCase):
+    """统一会话表、free user-interface、configuration exclusive（经管理通道，相当于多个 Console 同时登录）"""
+
+    def setUp(self):
+        from ge_ne import hub
+
+        self.hub = hub
+        self.root = tempfile.mkdtemp(prefix="wb-sess-")
+        self.node = chk._boot(self.root)
+        self.h = hub.register("sess-test", self.node)
+        hub.serve(self.h)
+        self.opened = []
+
+    def tearDown(self):
+        for r in self.opened:
+            r.close()
+        self.hub.unregister("sess-test")
+
+    def _login(self, user="admin"):
+        r = self.hub.connect(Path(self.root))
+        r.user = user
+        r.session = ("con", os.getpid())
+        r.prompt()  # 第一个带会话号的请求登记会话
+        self.opened.append(r)
+        return r
+
+    def test_display_users_lists_all_and_marks_self(self):
+        a, b = self._login("alice"), self._login("bob")
+        out = a.execute("display users")
+        self.assertIn("CON 0", out)
+        self.assertIn("CON 1", out)
+        mine = [ln for ln in out.splitlines() if ln.startswith("+")]
+        self.assertEqual(len(mine), 1)
+        self.assertIn("alice", mine[0])
+
+    def test_lock_blocks_other_sessions(self):
+        a, b = self._login("alice"), self._login("bob")
+        self.assertIn("锁定", a.execute("configuration exclusive"))
+        out = b.execute("system-view")
+        self.assertIn("locked by other user", out)
+        self.assertIn("alice", out)
+        self.assertIn("locked by other user", b.execute("save"))
+        self.assertNotIn("Error", b.execute("display version"))  # 查看不受影响
+        self.assertIn("alice", b.execute("display configuration-occupied user"))
+        self.assertIn("Error", b.execute("undo configuration exclusive"))  # 不是锁定者不能解
+        a.execute("system-view")
+        self.assertNotIn("Error", a.execute("sysname LOCKED-BY-A"))
+        a.execute("return")
+        a.execute("undo configuration exclusive")
+        b.execute("system-view")
+        self.assertNotIn("Error", b.execute("sysname FREE-AGAIN"))
+
+    def test_lock_released_when_holder_leaves(self):
+        a, b = self._login("alice"), self._login("bob")
+        a.execute("configuration exclusive")
+        a.close()
+        self.opened.remove(a)
+        for _ in range(50):
+            if self.h.cfg_holder() is None:
+                break
+            time.sleep(0.05)
+        self.assertNotIn("Error", b.execute("system-view"))
+
+    def test_session_already_in_system_view_is_blocked(self):
+        a, b = self._login("alice"), self._login("bob")
+        b.execute("system-view")
+        a.execute("configuration exclusive")
+        self.assertIn("locked by other user", b.execute("sysname X"))
+        self.assertEqual(b.execute("quit"), "")  # 退出视图不拦
+
+    def test_free_user_interface(self):
+        a, b = self._login("alice"), self._login("bob")
+        self.assertIn("Error", a.execute("free user-interface console 0"))  # 不能踢自己
+        b.execute("configuration exclusive")
+        a.interactive = True
+        a.execute("free user-interface console 1")
+        self.assertIn("[Y/N]", a.prompt())
+        self.assertIn("强制下线", a.execute("y"))
+        with self.assertRaises(ConnectionError):
+            for _ in range(20):
+                b.prompt()
+                time.sleep(0.05)
+        self.assertIsNone(self.h.cfg_holder())  # 被踢的人持有的锁随之释放
+        self.assertNotIn("CON 1", a.execute("display users"))
+        audit = (Path(self.root) / "audit.log").read_text(encoding="utf-8") if (Path(self.root) / "audit.log").exists() else ""
+        self.assertIn("free user-interface", audit + "".join(
+            p.read_text(encoding="utf-8") for p in Path(self.root).glob("audit*")))
+
+    def test_free_needs_management_level(self):
+        a, b = self._login("alice"), self._login("bob")
+        a.level = 2
+        self.assertIn("Error", a.execute("free user-interface console 1"))
+        self.assertIn("Error", a.execute("configuration exclusive"))
+
+    def test_lock_not_in_config_record(self):
+        a = self._login("alice")
+        a.execute("configuration exclusive")
+        a.execute("undo configuration exclusive")
+        self.assertNotIn("exclusive", " ".join(self.node.applied_cli))
+
+    def test_web_style_session_cannot_lock_and_is_blocked(self):
+        a = self._login("alice")
+        w = self.h.shell()  # Web 请求：没有会话号
+        self.assertIn("Error", w.execute("configuration exclusive"))
+        a.execute("configuration exclusive")
+        self.assertIn("locked by other user", w.execute("system-view"))
+
+    def test_netconf_lock_is_the_same_lock(self):
+        from ge_ne import netconf
+
+        class Chan:
+            def settimeout(self, t): pass
+            def sendall(self, b): pass
+            def close(self): pass
+
+        base = 'xmlns="urn:ietf:params:xml:ns:netconf:base:1.0"'
+        lock = f'<rpc message-id="1" {base}><lock><target><running/></target></lock></rpc>'
+        unlock = f'<rpc message-id="2" {base}><unlock><target><running/></target></unlock></rpc>'
+        edit = (f'<rpc message-id="3" {base}><edit-config><target><running/></target><config>'
+                '<system xmlns="urn:ietf:params:xml:ns:yang:ietf-system"><hostname>NC-1</hostname></system>'
+                '</config></edit-config></rpc>')
+        a = self._login("alice")
+        nc = netconf.Session(Chan(), "sess-test", Path(self.root), "netadmin", "10.0.0.9:5000", 15)
+        try:
+            r = nc.handle(lock)
+            self.assertNotIn("rpc-error", r)
+            self.assertIn("NETCONF 0", a.execute("display users"))
+            self.assertIn("netadmin", a.execute("system-view"))  # NETCONF 锁住 running，命令行改不了
+            self.assertIn("Error", a.execute("configuration exclusive"))
+            self.assertNotIn("rpc-error", nc.handle(unlock))
+            self.assertNotIn("Error", a.execute("configuration exclusive"))
+            self.assertIn("lock-denied", nc.handle(lock))  # 命令行锁了，NETCONF 也锁不了、改不了
+            self.assertIn("in-use", nc.handle(edit))
+            a.execute("undo configuration exclusive")
+            self.assertNotIn("rpc-error", nc.handle(edit))
+        finally:
+            nc.srv.unregister(nc)
+            nc._hub_close()
+        self.assertNotIn("NETCONF", a.execute("display users"))
+
+    def test_vty_numbers_reuse_lowest_free(self):
+        k0 = self.h.open_session("vty", 10, "u0")
+        k1 = self.h.open_session("vty", 11, "u1")
+        self.h.close_session(k0)
+        k2 = self.h.open_session("vty", 12, "u2")
+        self.assertEqual(self.h.find_ui("vty", 0)["key"], k2)
+        self.assertEqual(self.h.find_ui("vty", 1)["key"], k1)
+        killed = []
+        k3 = self.h.open_session("vty", 13, "u3", kill=lambda: killed.append(1))
+        self.assertTrue(self.h.free(k3))
+        self.assertEqual(killed, [1])
+
+
+
+FRR_OK = """frr version 8.4.4
+hostname CPE-RT
+!
+interface ge001
+ ip address 10.0.0.1/24
+ ip address 10.0.1.1/24
+ ipv6 address 2001:db8::1/64
+exit
+!
+ip route 172.16.0.0/12 blackhole 60
+ip route 192.168.0.0/16 10.0.0.2 ge001 60
+!
+router ospf
+ ospf router-id 1.1.1.1
+exit
+!
+"""
+VPP_ADDR_OK = """host-ge001 (up):
+  L3 10.0.0.1/24
+  L3 10.0.1.1/24
+  L3 2001:db8::1/64
+local0 (dn):
+"""
+VPP_IF_OK = """              Name               Idx    State  MTU (L3/IP4/IP6/MPLS)     Counter          Count
+host-ge001                        1      up          9000/0/0/0
+local0                            0     down          0/0/0/0
+"""
+
+
+class ConsistencyTest(unittest.TestCase):
+    """配置库与 FRR/VPP 实际状态比对：模拟有人直接用 vtysh/vppctl 改了、组件没起来"""
+
+    def setUp(self):
+        from ge_ne.backend import DryBackend
+        from ge_ne.cli import Shell
+        from ge_ne.node import dry_node
+
+        self.n = dry_node()
+        self.sh = Shell(self.n)
+        self.sh.run_lines(["system-view", "interface GE0/0/1", "ip address 10.0.0.1 255.255.255.0",
+                           "ip address 10.0.1.1 24 sub", "ipv6 enable", "ipv6 address 2001:db8::1 64",
+                           "undo shutdown", "quit", "ip route-static 192.168.0.0 16 10.0.0.2",
+                           "ip route-static 172.16.0.0 12 NULL0", "ospf 1 router-id 1.1.1.1", "quit", "return"])
+        self.out = {"frr": FRR_OK, "addr": VPP_ADDR_OK, "if": VPP_IF_OK}
+        out = self.out
+
+        class Fake(DryBackend):
+            def vtysh(self, *cmds):
+                return out["frr"] if cmds == ("show running-config",) else ""
+
+            def vpp(self, line):
+                if line == "show interface address":
+                    return out["addr"]
+                if line == "show interface":
+                    return out["if"]
+                return super().vpp(line)
+
+        self.n.backend = Fake()
+        (self.n.root / "alarms.json").write_text("{}", encoding="utf-8")
+
+    def _run(self):
+        from ge_ne import consistency
+
+        return consistency.run_once(self.n)
+
+    def test_all_consistent(self):
+        res = self._run()
+        self.assertEqual(res["bad"], 0, res["items"])
+        self.assertEqual(res["unknown"], 0)
+        self.assertGreaterEqual(res["total"], 6)
+
+    def test_address_removed_in_vpp(self):
+        self.out["addr"] = VPP_ADDR_OK.replace("  L3 10.0.1.1/24\n", "")
+        res = self._run()
+        bad = [x["item"] for x in res["items"] if x["result"] == "不一致"]
+        self.assertEqual(bad, ["GE0/0/1 地址（VPP）"])
+
+    def test_extra_address_added_in_frr(self):
+        self.out["frr"] = FRR_OK.replace(" ip address 10.0.1.1/24\n", " ip address 10.0.1.1/24\n ip address 10.9.9.9/24\n")
+        res = self._run()
+        self.assertEqual([x["item"] for x in res["items"] if x["result"] == "不一致"], ["GE0/0/1 地址（FRR）"])
+
+    def test_route_and_protocol_missing_in_frr(self):
+        self.out["frr"] = FRR_OK.replace("ip route 192.168.0.0/16 10.0.0.2 ge001 60\n", "").replace(
+            "router ospf\n ospf router-id 1.1.1.1\nexit\n", "")
+        bad = {x["item"] for x in self._run()["items"] if x["result"] == "不一致"}
+        self.assertEqual(bad, {"静态路由 192.168.0.0/16 下一跳 10.0.0.2（FRR）", "OSPF 1 进程（FRR）"})
+
+    def test_admin_state_changed_in_vpp(self):
+        self.out["if"] = VPP_IF_OK.replace("1      up", "1      down")
+        bad = [x["item"] for x in self._run()["items"] if x["result"] == "不一致"]
+        self.assertEqual(bad, ["GE0/0/1 管理状态（VPP）"])
+
+    def test_component_down_is_unknown_not_mismatch(self):
+        self.out["frr"] = ""
+        self.out["addr"] = "vpp# connect: Connection refused"
+        res = self._run()
+        self.assertEqual(res["bad"], 0)
+        self.assertGreater(res["unknown"], 0)
+
+    def test_alarm_after_two_runs_and_clears(self):
+        import json as _json
+
+        from ge_ne import consistency
+
+        w = consistency.Watch(self.n)
+        self.out["addr"] = VPP_ADDR_OK.replace("  L3 10.0.1.1/24\n", "")
+        alarms = lambda: _json.loads((self.n.root / "alarms.json").read_text(encoding="utf-8"))  # noqa: E731
+        w.feed(self._run())
+        self.assertNotIn(consistency.ALARM_KEY, alarms())  # 一次不报（可能是回放中的瞬时状态）
+        w.feed(self._run())
+        self.assertIn(consistency.ALARM_KEY, alarms())
+        self.assertIn("GE0/0/1", alarms()[consistency.ALARM_KEY]["text"])
+        self.out["addr"] = VPP_ADDR_OK
+        w.feed(self._run())
+        self.assertNotIn(consistency.ALARM_KEY, alarms())
+
+    def test_display_command(self):
+        self.out["addr"] = VPP_ADDR_OK.replace("  L3 10.0.1.1/24\n", "")
+        out = self.sh.execute("display configuration consistency")
+        self.assertIn("不一致 1", out)
+        self.assertIn("GE0/0/1 地址（VPP）", out)
+        self.assertNotIn("OSPF 1 进程", out)  # 缺省只列有问题的
+        self.assertIn("OSPF 1 进程", self.sh.execute("display configuration consistency verbose"))
+        self.assertNotIn("consistency", " ".join(self.n.applied_cli))
+
+
 if __name__ == "__main__":
     unittest.main()

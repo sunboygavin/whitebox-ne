@@ -68,10 +68,28 @@ ok_prompt = expect(fd, ">")
 send(fd, "system-view\r"); expect(fd, "]")
 send(fd, "sysname VIA-CONSOLE\r"); expect(fd, "VIA-CONSOLE]")
 send(fd, "return\r"); expect(fd, "<VIA-CONSOLE>")
-send(fd, "display users\r"); ok_users = expect(fd, "CON0")
+send(fd, "display users\r"); ok_users = expect(fd, "CON 0")
 expect(fd, "<VIA-CONSOLE>")
 send(fd, "save\r"); ok_save = expect(fd, "[Y/N]")
 send(fd, "y\r"); expect(fd, "<VIA-CONSOLE>")
+# 第二个 Console 会话：配置锁跨进程生效，free user-interface 让对方进程立即退出
+pid2, fd2 = spawn([])
+expect(fd2, "Username:"); send(fd2, "admin\r"); expect(fd2, "Password:"); send(fd2, "Init@pass123\r")
+expect(fd2, "initial password"); send(fd2, "n\r"); expect(fd2, "<VIA-CONSOLE>")
+send(fd, "configuration exclusive\r"); expect(fd, "<VIA-CONSOLE>")
+send(fd2, "system-view\r"); ok_lock = expect(fd2, "locked by other user"); expect(fd2, "<VIA-CONSOLE>")
+send(fd, "undo configuration exclusive\r"); expect(fd, "<VIA-CONSOLE>")
+send(fd, "free user-interface console 1\r"); expect(fd, "[Y/N]")
+send(fd, "y\r"); ok_free = expect(fd, "强制下线") and expect(fd2, "本会话已被结束", 10)
+gone = False
+for _ in range(50):
+    if os.waitpid(pid2, os.WNOHANG)[0]:
+        gone = True
+        break
+    time.sleep(0.1)
+expect(fd, "<VIA-CONSOLE>")
+res["配置锁跨进程生效"] = ok_lock
+res["free user-interface 让对方立即退出"] = ok_free and gone
 send(fd, "quit\r"); time.sleep(0.5)
 res["Console 登录前提示与AAA认证"] = ok
 res["初始口令提示修改"] = ok_init
