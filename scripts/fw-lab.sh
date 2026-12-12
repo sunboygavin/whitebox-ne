@@ -137,7 +137,7 @@ else bad "NAT Server 不通"; fi
 # 再映射一个端口 8081 → 10.1.0.10:8081，但安全策略没放行：映射存在也必须被拒绝
 ip netns exec lan sh -c "cd '$EVID/www' && exec python3 -m http.server 8081 --bind 10.1.0.10" >/dev/null 2>&1 &
 cli fw1 "system-view" "interface GE0/0/0" "nat server protocol tcp global current-interface 8081 inside 10.1.0.10 8081" "return"
-for _ in $(seq 20); do ip netns exec lan curl -s -m 1 -o /dev/null http://10.1.0.10:8081/ && break; sleep 0.5; done
+for _ in $(seq 60); do ip netns exec lan curl -s -m 1 -o /dev/null http://10.1.0.10:8081/ && break; sleep 0.5; done   # 本机负载高时 python http.server 起来要十几秒
 if ip netns exec lan curl -s -m 2 -o /dev/null http://10.1.0.10:8081/; then
   if http_ok inet http://198.51.100.1:8081/; then bad "没有策略放行的 NAT Server 端口却能访问"
   else ok "NAT Server 映射了 8081 但安全策略未放行：被拒绝"; fi

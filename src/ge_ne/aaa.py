@@ -183,4 +183,8 @@ def mask_secret(line: str) -> str:
     line = re.sub(r"(password\s+(?:irreversible-cipher|cipher|simple)\s+)(\S+)", r"\1******", line)
     # IPsec 预共享密钥、SNMP 团体名/USM 口令同样不进审计
     line = re.sub(r"(pre-shared-key\s+(?:cipher|simple)\s+)(\S+)", r"\1******", line)
+    line = re.sub(r"(community\s+(?:read|write)\s+(?:(?:cipher|simple)\s+)?)(\S+)", r"\1******", line)
+    line = re.sub(r"(securityname\s+(?:cipher\s+)?)(\S+)", r"\1******", line)
+    line = re.sub(r"((?:authentication|privacy)-mode\s+\S+\s+(?:(?:cipher|simple)\s+)?)(\S+)", r"\1******", line)
+    line = re.sub(r"(radius-server\s+shared-key\s+(?:(?:cipher|simple)\s+)?)(\S+)", r"\1******", line)
     return line

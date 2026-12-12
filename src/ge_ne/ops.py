@@ -198,7 +198,9 @@ def handle_display(shell, what: str) -> str | None:
         text = saved_config(node)
         return text if text is not None else "Info: 没有启动配置。在用户视图执行 save"
     if w == ["history-command"]:
-        return "\n".join(f"  {x}" for x in shell.history[-10:])
+        from .aaa import mask_secret
+
+        return "\n".join(f"  {mask_secret(x)}" for x in shell.history[-10:])
     if w[0] == "diagnostic-information":
         parts = []
         for cmd in ("display version", "display clock", "display cpu-usage", "display memory-usage",

@@ -405,6 +405,16 @@ class CliDryTest(unittest.TestCase):
         self.assertEqual(shell.execute("undo description"), "")
         self.assertNotIn("description", shell.execute("display this"))
 
+    def test_secrets_masked_in_logs(self):
+        from ge_ne.aaa import mask_secret
+
+        for ln in ("snmp-agent community read cipher NetRead@2026",
+                   "snmp-agent target-host trap address udp-domain 1.1.1.1 params securityname NetRead@2026 v2c",
+                   "snmp-agent usm-user v3 u1 authentication-mode sha2-256 cipher NetRead@2026",
+                   "local-user a password irreversible-cipher NetRead@2026",
+                   "pre-shared-key cipher NetRead@2026"):
+            self.assertNotIn("NetRead@2026", mask_secret(ln), ln)
+
     def test_nonexistent_physical_port_rejected(self):
         node = Node(load_profile("routing"), DryBackend(), tempfile.mkdtemp())
         node.phys_ports = ["GE0/0/0", "GE0/0/1"]
