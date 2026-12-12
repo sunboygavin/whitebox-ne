@@ -7,6 +7,7 @@ import json
 import os
 import re
 import shlex
+import time
 import sys
 from pathlib import Path
 
@@ -93,6 +94,28 @@ class Shell:
         return "\n".join(out)
 
     def execute(self, line: str, source: str = "cli") -> str:
+        """执行一条命令。任何内部异常都不能让命令行退出：转成 Error 返回，并把调用栈记到 cli-internal.log。"""
+        try:
+            return self._execute_guarded(line, source)
+        except Exception as exc:  # noqa: BLE001
+            ref = self._log_internal(line, exc)
+            return f"Error: 内部错误（{type(exc).__name__}），命令没有执行完成。详情已记录（{ref}），请把该文件交给开发人员。"
+
+    def _log_internal(self, line: str, exc: BaseException) -> str:
+        import traceback
+
+        path = self.node.root / "cli-internal.log"
+        try:
+            from .aaa import mask_secret
+
+            with path.open("a", encoding="utf-8") as fh:
+                fh.write(f"==== {time.strftime('%F %T')} view={self.view} line={mask_secret(line)!r}\n")
+                fh.write("".join(traceback.format_exception(type(exc), exc, exc.__traceback__)))
+        except Exception:
+            pass
+        return str(path)
+
+    def _execute_guarded(self, line: str, source: str = "cli") -> str:
         self._applied_line = ""
         if line.strip() and source not in ("internal", "diag"):
             self.history = (self.history + [line.strip()])[-10:]
@@ -111,6 +134,10 @@ class Shell:
             result = f"Error: {exc.detail}"
         except (CommandError, ValueError) as exc:
             result = f"Error: {exc}"
+        except (IndexError, KeyError) as exc:
+            # 处理函数按位置取参数越界：多半是引号把几个词并成了一个。按参数错误报给用户，调用栈仍记下来
+            self._log_internal(line, exc)
+            result = "Error: Wrong parameter found at '^' position.（参数个数或格式不对；含空格的参数用一对引号括起来）"
         if result != "__EXIT__":
             self._after(line, result or "", source)
         return result
@@ -159,10 +186,24 @@ class Shell:
         return frrmap.gen_view(view or self.view, self.ctx)
 
     def help(self, line: str) -> str:
+        try:
+            return self._help_impl(line)
+        except Exception as exc:  # noqa: BLE001
+            self._log_internal(line, exc)
+            return "Error: 帮助信息生成失败（已记录）"
+
+    def _help_impl(self, line: str) -> str:
         """line 以 ? 结尾：dis? 列关键字，display ? 列下一级"""
         return cmdtree.format_help(cmdtree.help_lines(self.view, line, self.gview()))
 
     def complete(self, line: str) -> list[str]:
+        try:
+            return self._complete_impl(line)
+        except Exception as exc:  # noqa: BLE001
+            self._log_internal(line, exc)
+            return []
+
+    def _complete_impl(self, line: str) -> list[str]:
         return cmdtree.complete(self.view, line, self.gview())
 
     def _resolve(self, line: str) -> tuple[str, str]:
@@ -1500,6 +1541,12 @@ class Shell:
         return None
 
     def _diagnose(self, line: str) -> str:
+        try:
+            return self._diagnose_impl(line)
+        except (IndexError, KeyError, ValueError) as exc:
+            return f"Error: diagnose 参数错误或对象不存在（{exc}）"
+
+    def _diagnose_impl(self, line: str) -> str:
         parts = shlex.split(line)
         n = self.node
         if parts[:3] == ["diagnose", "apn", "inject"] or (len(parts) >= 3 and parts[0] == "diagnose" and parts[1] == "apn"):
@@ -1725,7 +1772,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("-c", dest="cmds", action="append", default=[])
     parser.add_argument("-f", dest="file")
     args = parser.parse_args(argv)
-    shell = attach(args.name)
+    try:
+        shell = attach(args.name)
+    except Exception as exc:  # noqa: BLE001
+        print(f"Error: 连接网元 {args.name} 失败：{exc}。确认网元已启动（display 运行状态：systemctl status whitebox-ne@{args.name}）")
+        return 1
     lines: list[str] = []
     if args.file:
         lines.extend(Path(args.file).read_text(encoding="utf-8").splitlines())
@@ -1744,6 +1795,9 @@ def main(argv: list[str] | None = None) -> int:
             except EOFError:
                 print()
                 return 0
+            except KeyboardInterrupt:
+                print()
+                continue
             text = shell.execute(line.strip())
             if text == "__EXIT__":
                 return 0

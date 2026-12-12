@@ -590,8 +590,8 @@ USER = [
     "screen-length 0 [ temporary ]",
     "diagnose apn inject <STRING>",
     "diagnose ifit flow <STRING> [ count <1-1000> ]",
-    "diagnose ipsec <STRING>",
-    "diagnose acl <STRING>",
+    "diagnose ipsec <TEXT>",
+    "diagnose acl <TEXT>",
     "diagnose nat66 src <X:X::X:X> dst <X:X::X:X>",
     "diagnose ztna <STRING> <0-100> [ <STRING> ]",
     "diagnose alg <STRING>",
@@ -965,8 +965,8 @@ def _kwh(k: str) -> str:
 def help_lines(view: str, line: str, gview: str | None = "") -> list[tuple[str, str]]:
     """line 以 ? 结尾。返回 (词, 说明) 列表"""
     body = line[:-1] if line.endswith("?") else line
-    partial = not body.endswith(" ") and body != ""
     tokens = body.split()
+    partial = bool(tokens) and not body[-1:].isspace()
     if partial:
         head, frag = tokens[:-1], tokens[-1]
     else:
@@ -1016,17 +1016,23 @@ def expand(view: str, line: str, gview: str | None = "") -> tuple[str, str]:
         return line, ""
     m = walk(view, tokens, gview)
     if m.ok:
+        if m.node is not None and not m.node.terminal and not tokens[-1].endswith("?"):
+            # 命令没输完：与 VRP 一致报 Incomplete，不让半截命令进到处理函数
+            return line, _caret(line, tokens, len(tokens), "Error: Incomplete command found at '^' position.")
         return " ".join(m.expanded), ""
     if m.ambiguous:
         return line, _caret(line, tokens, m.error_pos, "Error: Ambiguous command found at '^' position.")
     if m.error_pos == 0:
         return line, _caret(line, tokens, 0, "Error: Unrecognized command found at '^' position.")
-    # 首词可识别、后面不在命令树里：交给原有解析（兼容老命令写法），已识别部分仍展开
-    rest = tokens[len(m.expanded):]
-    return " ".join(m.expanded + rest), ""
+    # 首词可识别、后面某个词不在命令树里：报错并指出位置（与 VRP 一致），不再放行到处理函数
+    if m.error_pos >= len(tokens):
+        return line, _caret(line, tokens, len(tokens), "Error: Incomplete command found at '^' position.")
+    return line, _caret(line, tokens, m.error_pos, "Error: Wrong parameter found at '^' position.")
 
 
 def _caret(line: str, tokens: list[str], pos: int, msg: str) -> str:
+    if pos >= len(tokens):
+        return " " * len(line.rstrip()) + "^\n" + msg
     col = 0
     idx = 0
     for i, t in enumerate(tokens):
