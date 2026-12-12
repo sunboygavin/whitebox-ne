@@ -73,6 +73,7 @@ start_ne() {
     NE_PORT_ATTACH=veth-host-peer NE_VPP_HEAP=256M NE_VPP_PLUGINS=core NE_FACTORY_RESET=1 \
     setsid nohup "$ROOT/scripts/start-ne.sh" security "$1" >"$EVID/start-$1.log" 2>&1 &
 }
+"$ROOT/scripts/lab-license.sh" sec1 sec2 | tee -a "$REPORT"   # 安全能力按 License 打开
 start_ne sec1 s; start_ne sec2 t
 for n in sec1 sec2; do wait_for 120 "$n 启动" grep -q "started $n" "$EVID/start-$n.log"; done
 if [[ $FAIL -ne 0 ]]; then tail -20 "$EVID"/start-*.log | tee -a "$REPORT"; exit 1; fi

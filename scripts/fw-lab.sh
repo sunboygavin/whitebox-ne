@@ -67,6 +67,7 @@ cleanup
 [[ "${1:-}" == "--clean" ]] && exit 0
 
 log "===== 1. 启动安全版网元 ====="
+"$ROOT/scripts/lab-license.sh" fw1 | tee -a "$REPORT"   # 安全能力按 License 打开
 NE_DATAPATH=cpbridge NE_BOOTSTRAP=empty NE_PORT_COUNT=2 NE_PORT_PEER_TAG=f \
   NE_PORT_ATTACH=veth-host-peer NE_VPP_HEAP=256M NE_VPP_PLUGINS=core NE_FACTORY_RESET=1 \
   setsid nohup "$ROOT/scripts/start-ne.sh" security fw1 >"$EVID/start-fw1.log" 2>&1 &
