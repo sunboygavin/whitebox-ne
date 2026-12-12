@@ -392,6 +392,12 @@ class SpecTest(unittest.TestCase):
 
 
 class CliDryTest(unittest.TestCase):
+    def test_empty_line_does_not_crash(self):
+        for blank in ("", "   ", "\t  ", "\n"):
+            shell = Shell(Node(load_profile("routing"), DryBackend(), tempfile.mkdtemp()))
+            self.assertEqual(shell.execute(blank), "", repr(blank))
+            self.assertEqual(shell.execute(blank, source="internal"), "", repr(blank))
+
     def test_routing_bootstrap_and_security_gate(self):
         os.environ["NE_PROFILE"] = "routing"
         profile = load_profile("routing")

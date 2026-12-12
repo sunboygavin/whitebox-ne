@@ -181,6 +181,8 @@ class Shell:
         return line, err
 
     def _execute(self, line: str) -> str:
+        if not line.strip():
+            return ""
         if line in ("help",):
             return self._help()
         if line.endswith("?"):
