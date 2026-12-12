@@ -4,7 +4,9 @@
   netconf + protocol inbound ssh port N / snetconf server enable），每 2 秒对账一次。
 - 监听套接字建在管理网络命名空间里：宿主机方式为宿主机命名空间（NE_HOST_NETNS，
   缺省 whitebox-host），容器方式就是容器自己的命名空间。网元的数据口命名空间不对外。
-- 认证用 AAA 本地用户（aaa.py），STelnet 会话按用户级别限制命令。
+- 认证走 AAA（aaa.py）：本地用户，或按域的认证方案用 RADIUS / HWTACACS 服务器；也支持公钥登录
+  （ssh user X authentication-type rsa/ecc/password-rsa/password-ecc/all，sshkey.py）。
+  STelnet 会话按用户级别限制命令，配了 authorization-cmd 时每条命令再问 HWTACACS 服务器。
 - 主机密钥首次启动生成，存在 /var/lib/whitebox/<网元>/ssh_host_*_key。
 """
 
@@ -174,33 +176,83 @@ class _Server(paramiko.ServerInterface if paramiko else object):
         self.event = threading.Event()
         self.exec_cmd = ""
         self.auth = None
+        self.pw_ok = ""  # password-rsa/password-ecc：口令已通过、还要验公钥的用户名
+        self.pk_user = ""  # 只用公钥登录的用户名
 
     def get_allowed_auths(self, username):
-        return "password"
+        from . import sshkey
 
-    def get_banner(self):
-        """登录前提示（header login information），与华为一致在输入口令前显示"""
-        text = _mgmt(self.ctx.root).get("header", {}).get("login")
-        return ((text.replace("\n", "\r\n") + "\r\n"), "en-US") if text else (None, None)
+        return sshkey.allowed(sshkey.auth_type(self.ctx.root, username), self.pw_ok == username)
 
-    def check_auth_password(self, username, password):
+    def _ready(self, username) -> bool:
         from . import lifecycle
 
         if not lifecycle.is_ready(self.ctx.root):
             # 与真实设备一致：系统还没起来（配置没恢复完）不接受登录，免得登进去看到半份配置
             self.ctx.log(f"ssh login {username}@{self.peer} refused: system not ready")
-            return paramiko.AUTH_FAILED
-        r = aaa.authenticate(self.ctx.root, username, password, "ssh",
-                             peer=self.peer.rsplit(":", 1)[0], via="SSH")
-        self.ctx.log(f"ssh login {username}@{self.peer} {'ok' if r.ok else 'fail: ' + r.reason}")
+            return False
+        return True
+
+    def _log_login(self, username, ok: bool, reason: str, how: str) -> None:
+        self.ctx.log(f"ssh login {username}@{self.peer} ({how}) {'ok' if ok else 'fail: ' + reason}")
         try:
             from .oam import syslog
 
-            syslog(self.ctx.root, "notification" if r.ok else "warning", "SSH",
-                   f"SSH user login {'succeeded' if r.ok else 'failed'}. (UserName={username}, "
-                   f"IpAddress={self.peer.rsplit(':', 1)[0]}{'' if r.ok else ', Reason=' + r.reason})")
+            syslog(self.ctx.root, "notification" if ok else "warning", "SSH",
+                   f"SSH user login {'succeeded' if ok else 'failed'}. (UserName={username}, "
+                   f"IpAddress={self.peer.rsplit(':', 1)[0]}, AuthType={how}{'' if ok else ', Reason=' + reason})")
         except Exception:
             pass
+
+    def check_auth_publickey(self, username, key):
+        """公钥登录：ssh user X authentication-type rsa/ecc/password-rsa/password-ecc/all + assign 的公钥。
+        paramiko 会先不带签名问“这把公钥行不行”，再带签名验一次（签名由 paramiko 校验），所以这里不能有副作用：
+        登录记录、日志在认证完成后（_conn 里）再写。password-rsa/password-ecc 要求先过口令再验公钥。"""
+        from . import sshkey
+
+        if not self._ready(username):
+            return paramiko.AUTH_FAILED
+        if aaa.locked_for(self.ctx.root, username):
+            return paramiko.AUTH_FAILED
+        if not sshkey.key_matches(self.ctx.root, username, key.get_name(), key.get_base64()):
+            return paramiko.AUTH_FAILED
+        mode = sshkey.auth_type(self.ctx.root, username)
+        if mode.startswith("password-"):
+            if self.pw_ok != username or self.auth is None:
+                return paramiko.AUTH_FAILED
+            self.user, self.level = username, self.auth.level
+            return paramiko.AUTH_SUCCESSFUL
+        ok, level, _reason = sshkey.key_login_level(self.ctx.root, username)
+        if not ok:
+            return paramiko.AUTH_FAILED
+        self.user, self.level, self.pk_user = username, level, username
+        return paramiko.AUTH_SUCCESSFUL
+
+    def key_login_done(self) -> None:
+        """认证完成后（公钥方式）补登录记录与日志"""
+        if self.pk_user and self.auth is None:
+            self.auth = aaa._login_ok(self.ctx.root, self.pk_user, self.level, self.peer.rsplit(":", 1)[0], "SSH")
+            self._log_login(self.pk_user, True, "", "publickey")
+        elif self.pw_ok and self.auth is not None:
+            self._log_login(self.pw_ok, True, "", "password+publickey")
+
+    def check_auth_password(self, username, password):
+        from . import sshkey
+
+        if not self._ready(username):
+            return paramiko.AUTH_FAILED
+        mode = sshkey.auth_type(self.ctx.root, username)
+        if mode in ("rsa", "ecc"):
+            self._log_login(username, False, f"ssh user 认证方式为 {mode}，只能用公钥登录", "password")
+            return paramiko.AUTH_FAILED
+        r = aaa.authenticate(self.ctx.root, username, password, "ssh",
+                             peer=self.peer.rsplit(":", 1)[0], via="SSH")
+        if r.ok and mode.startswith("password-"):
+            # 口令通过，还要验公钥（与华为 password-rsa / password-ecc 一致，两样都要）
+            self.ctx.log(f"ssh login {username}@{self.peer} password ok, waiting for public key")
+            self.pw_ok, self.auth, self.level = username, r, r.level
+            return paramiko.AUTH_PARTIALLY_SUCCESSFUL
+        self._log_login(username, r.ok, r.reason, "password")
         if r.ok:
             self.user = username
             self.level = r.level
@@ -336,6 +388,7 @@ class Manager:
             chan = t.accept(30)
             if chan is None:
                 return
+            srv.key_login_done()
             if not srv.event.wait(15):
                 chan.close()
                 return
@@ -369,6 +422,9 @@ class Manager:
                 return
             srv.sid = sid
             self._dump()
+            from . import remoteauth
+
+            acct = remoteauth.acct_start(self.root, self._auth_ctx(srv, peer))
             hkey = None
             hb = _hub_of(self.name)
             if hb is not None and srv.kind in ("cli", "exec"):
@@ -386,6 +442,7 @@ class Manager:
                 else:
                     self._cli(chan, srv, sid)
             finally:
+                remoteauth.acct_stop(self.root, acct)
                 if hkey is not None:
                     hb.close_session(hkey)
                 with self.lock:
@@ -413,12 +470,20 @@ class Manager:
         except Exception:
             return 600
 
+    @staticmethod
+    def _auth_ctx(srv: "_Server", peer: str) -> dict | None:
+        if srv.auth is None:
+            return None
+        return {"user": srv.user, "domain": getattr(srv.auth, "domain", "") or "default_admin",
+                "peer": peer.rsplit(":", 1)[0], "level": srv.level, "method": getattr(srv.auth, "method", "local")}
+
     def _shell(self, srv: _Server):
         from .cli import attach
 
         sh = attach(self.name)
         sh.user = srv.user
         sh.level = srv.level
+        sh.auth = self._auth_ctx(srv, srv.peer)
         sh.source = f"ssh:{srv.user}@{srv.peer.rsplit(':', 1)[0]}"
         return sh
 

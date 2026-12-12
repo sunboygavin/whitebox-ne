@@ -780,6 +780,13 @@ KW_HELP.update({k: v for k, v in _cons.KW_HELP.items() if k not in KW_HELP})
 COMMON += _cons.DISPLAY_PATTERNS
 
 from . import license as _lic  # noqa: E402
+from . import remoteauth as _ra  # noqa: E402
+from . import sshkey as _sk  # noqa: E402
+
+KW_HELP.update({k: v for k, v in _ra.KW_HELP.items() if k not in KW_HELP})
+KW_HELP.update({k: v for k, v in _sk.KW_HELP.items() if k not in KW_HELP})
+SYSTEM += _ra.SYSTEM_PATTERNS + _sk.SYSTEM_PATTERNS
+COMMON += _ra.DISPLAY_PATTERNS + _ra.USER_PATTERNS + _sk.DISPLAY_PATTERNS
 
 KW_HELP.update({k: v for k, v in _lic.KW_HELP.items() if k not in KW_HELP})
 USER += _lic.USER_PATTERNS
@@ -801,10 +808,13 @@ VIEWS: dict[str, list[str]] = {
     "user": USER,
     "diagnose": DIAGNOSE,
     "system": SYSTEM,
-    "aaa": _mgmtcli.AAA_PATTERNS,
+    "aaa": _mgmtcli.AAA_PATTERNS + _ra.AAA_PATTERNS,
     "ui-vty": _mgmtcli.VTY_PATTERNS,
     "ui-con": _mgmtcli.CONSOLE_PATTERNS,
     "netconf": _mgmtcli.NETCONF_PATTERNS,
+    **_ra.VIEWS,
+    "pubkey": _sk.PUBKEY_PATTERNS,
+    "pubkey-code": _sk.CODE_PATTERNS,
     "interface": INTERFACE,
     "ospf": OSPF,
     "ospf-area": OSPF_AREA,

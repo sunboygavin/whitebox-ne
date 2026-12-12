@@ -32,6 +32,8 @@ class Shell:
         self.interactive = False
         self.pending: dict | None = None
         self.session: tuple | None = None  # ("con", pid) / ("vty", 会话号)，display users 标 + 用
+        # 登录认证上下文 {"user", "domain", "peer"}：命令行授权（authorization-cmd）、记账按它找域的方案
+        self.auth: dict | None = None
         self.on_reboot = None  # reboot 确认后的动作（necli/sshd 设置）；缺省直接通知主程序
 
     @property
@@ -118,6 +120,11 @@ class Shell:
             return f"[{name}-ipsec-profile-{self.ctx.get('ipsec_profile')}]"
         if v == "bfd-sess":
             return f"[{name}-bfd-{self.ctx.get('bfd')}]"
+        from . import remoteauth, sshkey
+
+        sub = remoteauth.prompt(v, self.ctx) or sshkey.prompt(v, self.ctx)
+        if sub:
+            return f"[{name}-{sub}]"
         return f"[{name}-{v}]"
 
     def run_lines(self, lines: list[str], source: str = "cli", progress=None) -> str:
@@ -195,6 +202,17 @@ class Shell:
             full, err = self._resolve(line.strip())
             if not err and not aaa.level_allows(self.level, full, self.view):
                 result = "Error: Unrecognized command found at '^' position.（用户级别不足）"
+                self._after(line, result, source)
+                return result
+        if self.auth and line.strip() and not line.strip().endswith("?") \
+                and source not in ("internal", "diag", "startup", "bootstrap"):
+            # 命令行授权（authorization-cmd 级别 hwtacacs [local]）：每条命令先问 HWTACACS 服务器
+            from . import remoteauth
+
+            full, err = self._resolve(line.strip())
+            deny = "" if err else remoteauth.authorize_cmd(self.node, self.auth, self.level, full)
+            if deny:
+                result = f"Error: {deny}"
                 self._after(line, result, source)
                 return result
         guard = self._cfg_guard(line.strip(), source)
@@ -449,6 +467,10 @@ class Shell:
             out = ops.handle_user(self, line)
             if out is not None:
                 return out
+        if line.split()[0] == "test-aaa":
+            from . import remoteauth
+
+            return remoteauth.test_aaa(self, shlex.split(line))
         if self.view == "user":
             return "Error: 请先进入 system-view"
         return self._config(line)
@@ -1574,6 +1596,13 @@ class Shell:
             "aaa": lambda b: b[0] == "aaa",
             "netconf": lambda b: b[0] == "netconf",
             "ui-vty": lambda b: b[0].startswith("user-interface vty"),
+            "aaa-authen": lambda b: b[0] == "aaa",
+            "aaa-author": lambda b: b[0] == "aaa",
+            "aaa-acct": lambda b: b[0] == "aaa",
+            "aaa-domain": lambda b: b[0] == "aaa",
+            "radius-tmpl": lambda b: b[0] == f"radius-server template {self.ctx.get('radius_tmpl')}",
+            "hwtacacs-tmpl": lambda b: b[0] == f"hwtacacs-server template {self.ctx.get('hwtacacs_tmpl')}",
+            "pubkey": lambda b: b[0].endswith(f"peer-public-key {self.ctx.get('pk_name')} encoding-type openssh"),
             "bgp": lambda b: b[0].startswith("bgp "),
             "isis": lambda b: b[0].startswith("isis "),
             "ospf": lambda b: b[0].startswith("ospf "),
@@ -1980,8 +2009,11 @@ def _console_login(shell: Shell) -> bool:
                    f"{'' if res.ok else ', Reason=' + res.reason})")
             if res.ok:
                 shell.user, shell.level = user, res.level
+                shell.auth = {"user": user, "domain": res.domain or "default_admin", "peer": "console",
+                              "level": res.level, "method": res.method}
                 break
-            print(f"Error: Local authentication is rejected.（{res.reason}）")
+            kind = "Local authentication" if res.method == "local" else "Authentication"
+            print(f"Error: {kind} is rejected.（{res.reason}）")
         else:
             return False
     elif mode == "password":
@@ -2140,6 +2172,10 @@ def _main_session(shell, args, tty: bool) -> int:
             return 1
         shell.interactive = True
         reg = _register_console(shell)
+        from . import remoteauth
+
+        acct = remoteauth.acct_start(shell.root if hasattr(shell, "root") else shell.node.root,
+                                     getattr(shell, "auth", None))
         import signal
 
         signal.signal(signal.SIGTERM, _on_freed)  # free user-interface console：停在等输入时也能立即退出
@@ -2169,6 +2205,7 @@ def _main_session(shell, args, tty: bool) -> int:
                 if text:
                     print(align_caret(prompt, line, text))
         finally:
+            remoteauth.acct_stop(shell.root if hasattr(shell, "root") else shell.node.root, acct, wait=5)
             if reg is not None:
                 try:
                     reg.unlink()

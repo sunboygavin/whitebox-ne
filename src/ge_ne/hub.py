@@ -357,7 +357,7 @@ def _send(f, obj: dict) -> None:
 
 
 def _apply_ident(sh: Shell, req: dict) -> None:
-    for key in ("user", "level", "source", "interactive"):
+    for key in ("user", "level", "source", "interactive", "auth"):
         if key in req:
             setattr(sh, key, req[key])
     if "session" in req:
@@ -416,6 +416,7 @@ class RemoteShell:
         self.source = "cli"
         self.interactive = False
         self.session: tuple | None = None
+        self.auth: dict | None = None
         self._node = None
         self.info = self._call("hello")
 
@@ -442,7 +443,8 @@ class RemoteShell:
     # ---- 调用
     def _call(self, op: str, **kw) -> dict:
         req = {"op": op, "user": self.user, "level": self.level, "source": self.source,
-               "interactive": self.interactive, "session": list(self.session) if self.session else None, **kw}
+               "interactive": self.interactive, "session": list(self.session) if self.session else None,
+               "auth": self.auth, **kw}
         try:
             self._f.write((json.dumps(req, ensure_ascii=False) + "\n").encode("utf-8"))
             self._f.flush()

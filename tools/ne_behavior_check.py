@@ -452,6 +452,118 @@ def c_consistency_no_false_alarm() -> tuple[bool, str]:
     return ok, "组件没起来记为无法读取，不误报不一致" if ok else f"误报 {res['bad']} 处不一致"
 
 
+
+# ---------------------------------------------------------------- 集中认证
+def _fakes():
+    """测试用假 RADIUS / HWTACACS 服务器（tests/fakeaaa.py）；源码里没有 radius/tacacs 模块时导入失败，记为不支持"""
+    tests = str(Path(__file__).resolve().parents[1] / "tests")
+    if tests not in sys.path:
+        sys.path.append(tests)
+    import fakeaaa
+
+    return fakeaaa
+
+
+def _central(root: str, rad_port: int, tac_port: int) -> Node:
+    n = _boot(root)
+    out = Shell(n).run_lines([
+        "system-view",
+        "radius-server template rd1", "radius-server shared-key cipher Rad#Key123",
+        f"radius-server authentication 127.0.0.1 {rad_port}", "radius-server timeout 1",
+        "radius-server retransmit 1", "quit",
+        "hwtacacs-server template tac", f"hwtacacs-server authentication 127.0.0.1 {tac_port}",
+        f"hwtacacs-server authorization 127.0.0.1 {tac_port}", "hwtacacs-server shared-key cipher Tac#Key123",
+        "quit", "aaa",
+        "authentication-scheme rad", "authentication-mode radius local",
+        "authentication-scheme tac", "authentication-mode hwtacacs local",
+        "authorization-scheme tac", "authorization-mode hwtacacs local", "authorization-cmd 15 hwtacacs local",
+        "domain default_admin", "authentication-scheme rad", "radius-server rd1",
+        "domain ops", "authentication-scheme tac", "authorization-scheme tac", "hwtacacs-server tac",
+        "return"])
+    if "Error" in out:
+        raise RuntimeError(out.strip().splitlines()[-1][:60])
+    return n
+
+
+def c_radius_login() -> tuple[bool, str]:
+    from ge_ne import aaa
+
+    f = _fakes()
+    rad = f.FakeRadius("Rad#Key123", {"alice": "Alice@1234"}, {"alice": 3})
+    try:
+        root = _root()
+        _central(root, rad.port, f.dead_port())
+        good = aaa.authenticate(Path(root), "alice", "Alice@1234", "stelnet")
+        bad = aaa.authenticate(Path(root), "alice", "nope", "stelnet")
+        local = aaa.authenticate(Path(root), "admin", PW, "stelnet")  # 服务器上没有 admin：拒绝即拒绝，不回落本地
+    finally:
+        rad.close()
+    ok = good.ok and good.level == 3 and not bad.ok and not local.ok
+    return ok, (f"服务器认证通过、按服务器下发级别 {good.level} 登录；口令错和服务器拒绝都不回落本地" if ok
+                else f"结果不符：{good.ok}/{good.level} {bad.ok} {local.ok}")
+
+
+def c_radius_fallback() -> tuple[bool, str]:
+    from ge_ne import aaa
+
+    f = _fakes()
+    root = _root()
+    _central(root, f.dead_port(), f.dead_port())
+    r = aaa.authenticate(Path(root), "admin", PW, "stelnet")
+    ok = r.ok and r.level == 15
+    return ok, "认证服务器都不通时回落本地账号，管理员还能登录" if ok else f"服务器不通后登录不了：{r.reason}"
+
+
+def c_tacacs_cmd_author() -> tuple[bool, str]:
+    f = _fakes()
+    tac = f.FakeTacacs("Tac#Key123", {"ops1@ops": "Ops#12345"}, {"ops1@ops": 15}, deny_cmds={"reboot"})
+    try:
+        n = _central(_root(), f.dead_port(), tac.port)
+        from ge_ne import aaa
+
+        r = aaa.authenticate(Path(n.root), "ops1@ops", "Ops#12345", "stelnet")
+        sh = Shell(n)
+        sh.user, sh.level, sh.auth = "ops1@ops", r.level, {"user": "ops1@ops", "domain": "ops"}
+        disp, boot = sh.execute("display version"), sh.execute("reboot")
+    finally:
+        tac.close()
+    ok = r.ok and r.level == 15 and "Error" not in disp and "授权失败" in boot
+    return ok, ("HWTACACS 登录拿到级别 15；每条命令送服务器授权，reboot 被服务器拒绝" if ok
+                else f"结果不符：{r.ok}/{r.level} {disp[:30]!r} {boot[:40]!r}")
+
+
+def c_shared_key_cipher() -> tuple[bool, str]:
+    f = _fakes()
+    root = _root()
+    n = _central(root, f.dead_port(), f.dead_port())
+    files = [n.running_config(), "\n".join(n.applied_cli)] + [
+        p.read_text(encoding="utf-8", errors="replace") for p in Path(root).rglob("*") if p.is_file()
+        and p.suffix in (".json", ".log", ".txt", "")]
+    leak = any("Rad#Key123" in t or "Tac#Key123" in t for t in files)
+    ok = not leak and "shared-key cipher %^%#" in n.running_config()
+    return ok, "共享密钥只以密文保存和显示，审计日志里也是 ******" if ok else "共享密钥有明文落盘"
+
+
+def c_ssh_pubkey() -> tuple[bool, str]:
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric import rsa
+
+    from ge_ne import sshkey
+
+    pub = rsa.generate_private_key(public_exponent=65537, key_size=2048).public_key().public_bytes(
+        serialization.Encoding.OpenSSH, serialization.PublicFormat.OpenSSH).decode()
+    other = rsa.generate_private_key(public_exponent=65537, key_size=2048).public_key().public_bytes(
+        serialization.Encoding.OpenSSH, serialization.PublicFormat.OpenSSH).decode()
+    n = _boot(_root())
+    out = Shell(n).run_lines(["system-view", "rsa peer-public-key k1 encoding-type openssh", "public-key-code begin",
+                              pub, "public-key-code end", "peer-public-key end",
+                              "ssh user ops authentication-type rsa", "ssh user ops assign rsa-key k1", "return"])
+    t, b = pub.split()[:2]
+    ok = ("Error" not in out and sshkey.allowed(sshkey.auth_type(Path(n.root), "ops"), False) == "publickey"
+          and sshkey.key_matches(Path(n.root), "ops", t, b) and not sshkey.key_matches(Path(n.root), "ops", *other.split()[:2]))
+    return ok, "可给 SSH 用户绑定 RSA/ECC 公钥，只认绑定的那把钥匙，不再要口令" if ok else "不支持 SSH 公钥登录"
+
+
 CHECKS = [
     ("配置融合", "两个会话同时配置不互相覆盖", c_concurrent),
     ("配置融合", "necli 经管理通道由主程序执行", c_bus),
@@ -476,6 +588,11 @@ CHECKS = [
     ("一致性", "发现被直接改掉的转发面状态", c_consistency_detect),
     ("一致性", "持续不一致报告警、恢复后清除", c_consistency_alarm),
     ("一致性", "组件没起来不误报", c_consistency_no_false_alarm),
+    ("集中认证", "RADIUS 登录并按服务器下发级别", c_radius_login),
+    ("集中认证", "认证服务器不通时回落本地账号", c_radius_fallback),
+    ("集中认证", "HWTACACS 逐条命令授权", c_tacacs_cmd_author),
+    ("集中认证", "共享密钥只存密文", c_shared_key_cipher),
+    ("集中认证", "SSH 公钥登录", c_ssh_pubkey),
 ]
 
 

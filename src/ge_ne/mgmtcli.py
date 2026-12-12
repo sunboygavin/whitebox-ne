@@ -22,7 +22,6 @@ SYSTEM_PATTERNS = [
     "ssh server port <1-65535>",
     "undo ssh server port",
     "ssh user <STRING>",
-    "ssh user <STRING> authentication-type password",
     "ssh user <STRING> service-type { stelnet | snetconf | all }",
     "undo ssh user <STRING>",
     "user-interface vty <0-4> [ <0-4> ]",
@@ -121,6 +120,12 @@ def _shell_view_entry(shell, view: str, ctx: dict | None = None) -> str:
 
 
 def handle_config(shell, parts: list[str], raw: str) -> str | None:
+    from . import remoteauth, sshkey
+
+    for mod in (remoteauth, sshkey):
+        out = mod.handle_config(shell, parts, raw)
+        if out is not None:
+            return out
     node = shell.node
     v = shell.view
     a = aaa.ensure_aaa(node)
@@ -150,11 +155,7 @@ def handle_config(shell, parts: list[str], raw: str) -> str | None:
                 node.save()
                 return ""
             su = a["ssh_users"].setdefault(user, {"auth": "password", "service": "all"})
-            if len(p) >= 5 and p[3] == "authentication-type":
-                if p[4] != "password":
-                    return "Error: 目前只支持 password 认证"
-                su["auth"] = "password"
-            elif len(p) >= 5 and p[3] == "service-type":
+            if len(p) >= 5 and p[3] == "service-type":
                 su["service"] = p[4]
             node.save()
             return ""
@@ -315,11 +316,25 @@ def handle_config(shell, parts: list[str], raw: str) -> str | None:
 
 
 def running_config(node) -> list[str]:
+    from . import remoteauth, sshkey
+
     a = aaa.ensure_aaa(node)
     m = aaa.ensure_mgmt(node)
     lines: list[str] = []
-    if a["users"]:
+    top, inner = remoteauth.running_config(node)
+    lines += top
+    if inner:
         lines.append("aaa")
+        lines += inner
+        if not a["users"] and a.get("wrong_password"):
+            wp = a["wrong_password"]
+            lines.append(f" local-user wrong-password retry-interval {wp['interval']} retry-time {wp['times']} "
+                         f"block-time {wp['block']}")
+        if not a["users"]:
+            lines.append("#")
+    if a["users"]:
+        if not inner:
+            lines.append("aaa")
         for name in sorted(a["users"]):
             u = a["users"][name]
             lines.append(f" local-user {name} password irreversible-cipher {u.get('hash', '')}")
@@ -333,7 +348,7 @@ def running_config(node) -> list[str]:
             lines.append(f" local-user wrong-password retry-interval {wp['interval']} retry-time {wp['times']} "
                          f"block-time {wp['block']}")
         lines.append("#")
-    elif a.get("wrong_password"):
+    elif a.get("wrong_password") and not inner:
         wp = a["wrong_password"]
         lines += ["aaa", f" local-user wrong-password retry-interval {wp['interval']} retry-time {wp['times']} "
                          f"block-time {wp['block']}", "#"]
@@ -349,10 +364,17 @@ def running_config(node) -> list[str]:
         lines.append("snetconf server enable")
     if int(m.get("ssh_port") or 22) != 22:
         lines.append(f"ssh server port {m['ssh_port']}")
+    keys = sshkey.running_config(node)
+    if keys and lines and lines[-1] != "#":
+        lines.append("#")
+    lines += keys
     for name in sorted(a["ssh_users"]):
         su = a["ssh_users"][name]
         lines.append(f"ssh user {name}")
         lines.append(f"ssh user {name} authentication-type {su.get('auth', 'password')}")
+        if su.get("key"):
+            kind = (a.get("peer_keys") or {}).get(su["key"], {}).get("kind", "rsa")
+            lines.append(f"ssh user {name} assign {kind}-key {su['key']}")
         lines.append(f"ssh user {name} service-type {su.get('service', 'all')}")
     if m.get("stelnet") or a["ssh_users"]:
         lines.append("#")
@@ -395,6 +417,12 @@ def _sessions(node) -> dict:
 
 
 def handle_display(shell, what: str) -> str | None:
+    from . import remoteauth, sshkey
+
+    for mod in (remoteauth, sshkey):
+        out = mod.handle_display(shell, what)
+        if out is not None:
+            return out
     node = shell.node
     w = what.split()
     a = aaa.ensure_aaa(node)
@@ -475,8 +503,8 @@ def handle_display(shell, what: str) -> str | None:
         for name, su in sorted(a["ssh_users"].items()):
             if only and name != only:
                 continue
-            rows += [f" User Name             : {name}", " Authentication type   : password",
-                     " User public key name  : -", f" Sftp directory        : -",
+            rows += [f" User Name             : {name}", f" Authentication type   : {su.get('auth', 'password')}",
+                     f" User public key name  : {su.get('key') or '-'}", " Sftp directory        : -",
                      f" Service type          : {su.get('service', 'all')}", ""]
         return "\n".join(rows) or "Info: 没有配置 SSH 用户（未配置时 AAA 用户可同时使用 STelnet 与 NETCONF）"
     if w[:2] == ["netconf", "session"]:
@@ -526,8 +554,7 @@ def handle_display(shell, what: str) -> str | None:
     if w[:2] == ["aaa", "configuration"]:
         return "\n".join([
             "  Domain-name-delimiter              : @",
-            "  Authentication scheme              : default (local)",
-            "  Authorization scheme               : default (local)",
+        ] + remoteauth.summary(a) + [
             f"  Local users                        : {len(a['users'])}",
             f"  Wrong-password retry-interval      : {aaa.lock_policy(a)['interval']} minute(s)",
             f"  Wrong-password retry-time          : {aaa.lock_policy(a)['times']}",

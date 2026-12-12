@@ -104,8 +104,10 @@ def ensure_mgmt(node) -> dict:
 
 class AuthResult:
     def __init__(self, ok: bool, level: int = 0, reason: str = "", last: dict | None = None,
-                 failed_since: int = 0, must_change: bool = False):
+                 failed_since: int = 0, must_change: bool = False, method: str = "local", domain: str = ""):
         self.ok = ok
+        self.method = method  # local / radius / hwtacacs：哪种方式认证通过的
+        self.domain = domain  # 用户所在 AAA 域（记账、命令授权按域的方案）
         self.level = level
         self.reason = reason
         self.last = last  # 上一次成功登录 {"ts", "ip", "via"}，首次登录为 None
@@ -206,20 +208,104 @@ def is_initial(root: Path, user: str, stored_hash: str) -> bool:
 
 def authenticate(root: Path, user: str, password: str, service: str, peer: str = "", via: str = "") -> AuthResult:
     """service: stelnet / snetconf / http / terminal。从磁盘读最新配置（会话进程与 CLI 进程分离）。
-    peer/via 用于登录记录（来源地址、登录方式），可不填。"""
+    peer/via 用于登录记录（来源地址、登录方式），可不填。
+
+    按用户所在域（用户@域，不带域时 default_admin）的认证方案依次尝试 hwtacacs / radius / local：
+    远端服务器不通才换下一种，服务器明确拒绝就失败（与华为一致）。没配方案时只认本地用户。"""
     try:
         state = json.loads((root / "state.json").read_text(encoding="utf-8"))
     except Exception:
         return AuthResult(False, reason="配置不可读")
-    aaa = state.get("aaa") or {}
-    users = aaa.get("users") or {}
-    u = users.get(user)
-    pol = lock_policy(aaa)
+    aaa_cfg = state.get("aaa") or {}
+    from . import remoteauth
+
+    p = remoteauth.plan(aaa_cfg, user)
+    if p.error:
+        return AuthResult(False, reason=p.error)
+    if p.modes == ["local"]:
+        res = _authenticate_local(root, state, p.bare, password, service, peer, via)
+        res.domain = p.domain
+        return res
+    left = locked_for(root, user)
+    if left:
+        return AuthResult(False, reason=f"用户已被锁定（还剩 {left // 60 + 1} 分钟）")
+    unreachable = []
+    for mode in p.modes:
+        if mode == "local":
+            res = _authenticate_local(root, state, p.bare, password, service, peer, via)
+            res.domain = p.domain
+            if unreachable:
+                res.reason = (res.reason + "；" if res.reason else "") + "远端服务器不通，已回落本地认证"
+            return res
+        out = remoteauth.remote_login(root, state, p, mode, password, peer)
+        if out.status == "accept":
+            if service in ("stelnet", "snetconf"):
+                su = (aaa_cfg.get("ssh_users") or {}).get(user) or (aaa_cfg.get("ssh_users") or {}).get(p.bare)
+                if su and su.get("service") not in (service, "all"):
+                    return AuthResult(False, reason=f"ssh user 未开通 {service}")
+            return _login_ok(root, user, out.level, peer, via or service, method=mode, domain=p.domain)
+        if out.status == "reject":
+            msg = _login_fail(root, user, aaa_cfg, known=True)
+            extra = out.reason if out.reason and not out.reason.endswith("拒绝") else ""
+            return AuthResult(False, reason=f"{mode.upper()} 服务器拒绝" + (f"（{extra}）" if extra else "")
+                              + (f"；{msg}" if "锁定" in msg else ""), method=mode, domain=p.domain)
+        unreachable.append(out.reason)
+    return AuthResult(False, reason="认证服务器都不通：" + "；".join(r for r in unreachable if r), domain=p.domain)
+
+
+def _login_ok(root: Path, user: str, level: int, peer: str, via: str, method: str = "local", domain: str = "",
+              must_change: bool = False) -> AuthResult:
+    fails = _fails(root)
+    if user in fails:
+        fails.pop(user, None)
+        _save_fails(root, fails)
+    logins = login_records(root)
+    lr = logins.get(user) or {}
+    res = AuthResult(True, int(level), last=lr.get("last"), failed_since=int(lr.get("failed_since", 0)),
+                     must_change=must_change, method=method, domain=domain)
+    logins[user] = {"last": {"ts": time.time(), "ip": peer or "-", "via": via}, "failed_since": 0}
+    try:
+        _save_login(root, logins)
+    except OSError:
+        pass
+    return res
+
+
+def _login_fail(root: Path, user: str, aaa_cfg: dict, known: bool) -> str:
+    """记一次失败，返回给用户看的原因（达到次数时锁定）"""
+    pol = lock_policy(aaa_cfg)
     fails = _fails(root)
     rec = fails.get(user) or {}
     now = time.time()
-    if rec.get("until", 0) > now:
-        return AuthResult(False, reason=f"用户已被锁定（还剩 {int(rec['until'] - now) // 60 + 1} 分钟）")
+    window = float(pol["interval"]) * 60
+    times = [t for t in (rec.get("t") or []) if now - t < window] + [now]
+    if len(times) >= int(pol["times"]):
+        rec = {"t": [], "until": now + float(pol["block"]) * 60}
+    else:
+        rec = {"t": times, "until": 0}
+    fails[user] = rec
+    _save_fails(root, fails)
+    if known:
+        logins = login_records(root)
+        lr = logins.setdefault(user, {})
+        lr["failed_since"] = int(lr.get("failed_since", 0)) + 1
+        try:
+            _save_login(root, logins)
+        except OSError:
+            pass
+    if rec.get("until"):
+        return f"用户名或口令错误，已连续失败 {pol['times']} 次，锁定 {pol['block']} 分钟"
+    return "用户名或口令错误"
+
+
+def _authenticate_local(root: Path, state: dict, user: str, password: str, service: str, peer: str = "",
+                        via: str = "") -> AuthResult:
+    aaa = state.get("aaa") or {}
+    users = aaa.get("users") or {}
+    u = users.get(user)
+    left = locked_for(root, user)
+    if left:
+        return AuthResult(False, reason=f"用户已被锁定（还剩 {left // 60 + 1} 分钟）")
     ok = bool(u) and u.get("state", "active") == "active" and verify_password(password, u.get("hash", ""))
     if ok:
         need = "ssh" if service in ("stelnet", "snetconf") else service
@@ -229,41 +315,11 @@ def authenticate(root: Path, user: str, password: str, service: str, peer: str =
             su = (aaa.get("ssh_users") or {}).get(user)
             if su and su.get("service") not in (service, "all"):
                 return AuthResult(False, reason=f"ssh user 未开通 {service}")
-        if user in fails:
-            fails.pop(user, None)
-            _save_fails(root, fails)
-        logins = login_records(root)
-        lr = logins.get(user) or {}
-        res = AuthResult(True, int(u.get("level", 0)), last=lr.get("last"),
-                         failed_since=int(lr.get("failed_since", 0)),
+        return _login_ok(root, user, int(u.get("level", 0)), peer, via or service,
                          must_change=is_initial(root, user, u.get("hash", "")))
-        logins[user] = {"last": {"ts": now, "ip": peer or "-", "via": via or service}, "failed_since": 0}
-        try:
-            _save_login(root, logins)
-        except OSError:
-            pass
-        return res
     if u and u.get("state", "active") != "active" and verify_password(password, u.get("hash", "")):
         return AuthResult(False, reason="用户已被阻塞（state block）")
-    window = float(pol["interval"]) * 60
-    times = [t for t in (rec.get("t") or []) if now - t < window] + [now]
-    if len(times) >= int(pol["times"]):
-        rec = {"t": [], "until": now + float(pol["block"]) * 60}
-    else:
-        rec = {"t": times, "until": 0}
-    fails[user] = rec
-    _save_fails(root, fails)
-    if u:
-        logins = login_records(root)
-        lr = logins.setdefault(user, {})
-        lr["failed_since"] = int(lr.get("failed_since", 0)) + 1
-        try:
-            _save_login(root, logins)
-        except OSError:
-            pass
-    if rec.get("until"):
-        return AuthResult(False, reason=f"用户名或口令错误，已连续失败 {pol['times']} 次，锁定 {pol['block']} 分钟")
-    return AuthResult(False, reason="用户名或口令错误")
+    return AuthResult(False, reason=_login_fail(root, user, aaa, known=bool(u)))
 
 
 def login_banner(res: AuthResult, tz_fmt=None) -> list[str]:
@@ -294,11 +350,14 @@ def level_allows(level: int, line: str, view: str) -> bool:
     if level >= 1 and first == "display":
         return True
     if level >= 2 and first not in ("save", "reset", "reboot", "aaa", "local-user", "user-interface",
-                                    "stelnet", "ssh", "netconf", "undo", "free", "configuration", "license"):
+                                    "stelnet", "ssh", "netconf", "undo", "free", "configuration", "license",
+                                    "radius-server", "hwtacacs-server", "test-aaa", "rsa", "ecc",
+                                    "peer-public-key", "public-key-code"):
         return True
     if level >= 2 and first == "undo" and len(w) > 1 and w[1] not in (
-            "local-user", "stelnet", "ssh", "netconf", "user-interface", "configuration"):
-        return view != "aaa"
+            "local-user", "stelnet", "ssh", "netconf", "user-interface", "configuration",
+            "radius-server", "hwtacacs-server", "rsa", "ecc", "peer-public-key", "public-key-code"):
+        return not view.startswith(("aaa", "radius", "hwtacacs", "pubkey"))
     return False
 
 
@@ -309,6 +368,9 @@ def mask_secret(line: str) -> str:
     line = re.sub(r"(pre-shared-key\s+(?:cipher|simple)\s+)(\S+)", r"\1******", line)
     line = re.sub(r"(community\s+(?:read|write)\s+(?:(?:cipher|simple)\s+)?)(\S+)", r"\1******", line)
     line = re.sub(r"(securityname\s+(?:cipher\s+)?)(\S+)", r"\1******", line)
-    line = re.sub(r"((?:authentication|privacy)-mode\s+\S+\s+(?:(?:cipher|simple)\s+)?)(\S+)", r"\1******", line)
-    line = re.sub(r"(radius-server\s+shared-key\s+(?:(?:cipher|simple)\s+)?)(\S+)", r"\1******", line)
+    if "usm-user" in line:  # SNMPv3 用户口令（AAA 的 authentication-mode radius local 不是口令）
+        line = re.sub(r"((?:authentication|privacy)-mode\s+\S+\s+(?:(?:cipher|simple)\s+)?)(\S+)", r"\1******", line)
+    line = re.sub(r"((?:radius|hwtacacs)-server\s+shared-key\s+(?:(?:cipher|simple)\s+)?)(\S+)", r"\1******", line)
+    # test-aaa 用户 口令 ...：口令不进审计
+    line = re.sub(r"^(\s*test-aaa\s+\S+\s+)(\S+)", r"\1******", line)
     return line
