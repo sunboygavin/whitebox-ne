@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import argparse
+import glob
 import json
 import os
 import re
 import shlex
+import socket
 import time
 import sys
 from pathlib import Path
@@ -1633,9 +1635,46 @@ def _config_blocks(text: str) -> list[list[str]]:
     return blocks
 
 
-def attach(name: str) -> Shell:
+class NeStoppedError(RuntimeError):
+    """网元已停止：状态文件残留但底层进程不在。"""
+
+
+def _sock_reachable(path: str | None, timeout: float = 0.5) -> bool:
+    if not path:
+        return False
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sk:
+            sk.settimeout(timeout)
+            sk.connect(path)
+        return True
+    except OSError:
+        return False
+
+
+def ne_alive(runtime: dict) -> bool:
+    """VPP 控制 socket 或 FRR vty 任一可连 => 网元在跑。
+
+    不能用 runtime.json 里的 PID 判活：Docker 方案的 PID 是容器内编号
+    （supervisor_pid=1 / vpp_pid=10），在宿主机上对应 systemd 等无关进程。
+    """
+    if _sock_reachable(runtime.get("vpp_sock")):
+        return True
+    inst = runtime.get("frr") or ""
+    return any(_sock_reachable(p) for p in glob.glob(f"/var/run/frr/{inst}/*.vty"))
+
+
+def attach(name: str, *, offline: bool = False) -> Shell:
     root = Path("/var/lib/whitebox") / name
-    runtime = json.loads((root / "runtime.json").read_text(encoding="utf-8"))
+    try:
+        runtime = json.loads((root / "runtime.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise NeStoppedError(f"网元 {name} 没有有效状态文件（{exc}）") from exc
+    if not offline and not ne_alive(runtime):
+        raise NeStoppedError(
+            f"网元 {name} 已停止（VPP socket 与 FRR vty 均不可连接）；"
+            f"启动：systemctl start whitebox-ne@{name}，"
+            f"或仅查看残留配置：necli --name {name} --offline"
+        )
     # 命令进程通常在宿主机，IP 配置要进网元 netns；容器内 netns 为空。
     inside = os.environ.get("NE_INSIDE") == "1" or os.environ.get("NE_IN_CONTAINER") == "1"
     netns = None if inside else runtime.get("netns")
@@ -1783,11 +1822,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--name", default=os.environ.get("NE_NAME", "cpe-routing"))
     parser.add_argument("-c", dest="cmds", action="append", default=[])
     parser.add_argument("-f", dest="file")
+    parser.add_argument("--offline", action="store_true",
+                        help="网元已停止时仅查看残留配置（只读；不下发、不探测底层）")
     args = parser.parse_args(argv)
     try:
-        shell = attach(args.name)
+        shell = attach(args.name, offline=args.offline)
     except Exception as exc:  # noqa: BLE001
-        print(f"Error: 连接网元 {args.name} 失败：{exc}。确认网元已启动（display 运行状态：systemctl status whitebox-ne@{args.name}）")
+        print(f"Error: 连接网元 {args.name} 失败：{exc}")
         return 1
     lines: list[str] = []
     if args.file:
