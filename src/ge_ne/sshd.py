@@ -352,7 +352,9 @@ class Manager:
                 break
             if res:
                 out.append(res)
-                if res.startswith("Error"):
+                from .node import is_error
+
+                if is_error(res):
                     rc = 1
         chan.sendall(("\n".join(out) + "\n").replace("\n", "\r\n").encode())
         chan.send_exit_status(rc)
@@ -367,15 +369,21 @@ class Manager:
         io = _ChanIO(chan)
         io.write("\r\nInfo: The max number of VTY users is 5, the number of current VTY users online is "
                  f"{len([x for x in self.sessions.values() if x['type'] == 'cli'])}.\r\n")
-        io.write(f"      The current login time is {time.strftime('%Y-%m-%d %H:%M:%S')}.\r\n")
+        from .oam import local_now
+
+        io.write(f"      The current login time is {local_now(getattr(sh.node, 'oam', None)).strftime('%Y-%m-%d %H:%M:%S')}.\r\n")
         editor = VrpLineEditor(sh, io)
         try:
             while True:
-                line = editor.read(sh.prompt())
+                prompt = sh.prompt()
+                line = editor.read(prompt)
                 res = sh.execute(line.strip(), source=sh.source)
                 if res == "__EXIT__":
                     break
                 if res:
+                    from .cli import align_caret
+
+                    res = align_caret(prompt, line, res)
                     io.write(res.replace("\n", "\r\n") + "\r\n")
         except (EOFError, socket.timeout, OSError):
             pass

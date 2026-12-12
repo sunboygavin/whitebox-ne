@@ -32,7 +32,7 @@ run_profile() {
   log "===== start ${name} ====="
   sudo "$ROOT/scripts/stop-ne.sh" "$name" >/dev/null 2>&1 || true
   sudo rm -rf "/var/log/whitebox/${name}" "/var/lib/whitebox/${name}"
-  sudo "$ROOT/scripts/start-ne.sh" "$profile" "$name" >"${ROOT}/build/${name}.log" 2>&1 &
+  sudo NE_BOOTSTRAP="${NE_BOOTSTRAP:-demo}" "$ROOT/scripts/start-ne.sh" "$profile" "$name" >"${ROOT}/build/${name}.log" 2>&1 &
   local pid=$!
   if ! wait_ready "$name" "$pid"; then
     log "---- ${name} log ----"
@@ -166,7 +166,7 @@ PY
       return 1
     fi
     sudo "$ROOT/scripts/stop-ne.sh" "$name" >>"$REPORT" 2>&1 || true
-    sudo "$ROOT/scripts/start-ne.sh" "$profile" "$name" >"${ROOT}/build/${name}-restart.log" 2>&1 &
+    sudo NE_BOOTSTRAP="${NE_BOOTSTRAP:-demo}" "$ROOT/scripts/start-ne.sh" "$profile" "$name" >"${ROOT}/build/${name}-restart.log" 2>&1 &
     local pid2=$!
     if ! wait_ready "$name" "$pid2"; then
       tail -40 "${ROOT}/build/${name}-restart.log" | tee -a "$REPORT"

@@ -9,8 +9,9 @@ def lines(profile: str, datapath: str | None = None) -> list[str]:
     # NE_FRR_MINIMAL=1 只起 zebra/staticd/bgpd。ospf/isis/bfd/rip 没有守护进程，
     # 下发会让启动配置失败。静态路由、BGP、VRF、SRv6 仍在。
     minimal = os.environ.get("NE_FRR_MINIMAL") == "1"
-    if os.environ.get("NE_BOOTSTRAP") == "empty":
-        # 只设设备名，其余由使用者下发（联调脚本、批量开局用）
+    if os.environ.get("NE_BOOTSTRAP", "empty") != "demo":
+        # 出厂缺省：只设设备名，接口/路由/协议全部由使用者下发（与华为设备出厂一致）。
+        # NE_BOOTSTRAP=demo 才灌下面的演示配置（冒烟测试、单元测试用）
         return [
             "system-view",
             f"sysname {'CPE-SEC' if profile == 'security' else 'CPE-RT'}",

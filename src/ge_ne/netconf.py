@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+from .node import is_error as _is_error
 import copy
 import datetime
 import ipaddress
@@ -1115,7 +1116,7 @@ class Session:
         sh.execute("system-view", source=f"netconf:{self.user}")
         for c in cmds:
             res = sh.execute(c, source=f"netconf:{self.user}")
-            if res and res.startswith("Error"):
+            if res and _is_error(res):
                 errors.append(f"{c}: {res.splitlines()[-1]}")
                 if error_option == "stop-on-error":
                     break
@@ -1294,7 +1295,7 @@ class Session:
             res = sh.execute(c, source=f"netconf:{self.user}")
             if res == "__EXIT__":
                 break
-            if res and res.startswith("Error"):
+            if res and _is_error(res):
                 nerr += 1
             outs.append(f"<{sh.node.sysname}>{c}" if sh.view == "user" else c)
             if res:

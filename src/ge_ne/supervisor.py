@@ -119,10 +119,43 @@ class Supervisor:
         self.dirty_seen = 0.0
         self.events: list[str] = []
         self.stopping = False
+        self._carry_over()
 
+    def _carry_over(self) -> None:
+        """热重启（VPP 挂掉后整机重起）或启动重试是 exec 新进程：把同一次开机里的事件、
+        各进程重启次数接上，display process 才看得到发生过什么"""
+        if os.environ.get("NE_RECOVER") != "1":
+            return
+        try:
+            old = json.loads((self.root / "process.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return
+        if old.get("boot_id") != boot_id():
+            return
+        self.events = list(old.get("events") or [])[-50:]
+        prev = {r.get("name"): r for r in old.get("children") or []}
+        now = time.time()
+        for c in self.children:
+            r = prev.get(c.name) or {}
+            n = int(r.get("restarts") or 0)
+            c.restarts = [now - 600] * max(0, n - int(r.get("restarts_5min") or 0)) + \
+                [now] * int(r.get("restarts_5min") or 0)
+            if r.get("last_exit"):
+                c.last_exit = r["last_exit"]
     # ------------------------------------------------------------ 工具
+    def _now(self) -> str:
+        """本地时间（按 clock timezone），10 秒缓存一次时区"""
+        if time.time() - getattr(self, "_tz_at", 0) > 10:
+            from .oam import local_now_root
+
+            self._tz = local_now_root(self.root).utcoffset()
+            self._tz_at = time.time()
+        import datetime as _dt
+
+        return _dt.datetime.now(_dt.timezone(self._tz)).strftime("%F %T")
+
     def note(self, text: str) -> None:
-        line = f"{time.strftime('%F %T')} {text}"
+        line = f"{self._now()} {text}"
         self.events = (self.events + [line])[-50:]
         try:
             with (self.log_dir / "supervisor.log").open("a", encoding="utf-8") as fh:
@@ -142,7 +175,8 @@ class Supervisor:
             data = json.loads(p.read_text(encoding="utf-8")) if p.exists() else {}
         except ValueError:
             data = {}
-        data[key] = {"severity": "major", "text": text, "time": time.strftime("%F %T")}
+        data[key] = {"severity": "major", "text": text, "time": time.strftime("%F %T"),
+                     "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
         p.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
 
     def clear_alarm(self, key: str) -> None:
@@ -169,7 +203,7 @@ class Supervisor:
                          "restarts": len(c.restarts), "restarts_5min": len([t for t in c.restarts if now - t < FLAP_WINDOW]),
                          "last_exit": c.last_exit, "critical": c.critical})
         data = {"supervisor_pid": os.getpid(), "since": self.since, "boot_id": boot_id(), "children": rows,
-                "threads": self._threads(), "events": self.events[-20:], "updated": time.strftime("%F %T")}
+                "threads": self._threads(), "events": self.events[-20:], "updated": self._now()}
         tmp = self.root / "process.json.tmp"
         tmp.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
         tmp.replace(self.root / "process.json")
@@ -181,11 +215,17 @@ class Supervisor:
         out = []
         for want, label in (("sshd", "SSH/NETCONF"), ("oam", "SNMP/Syslog/NTP"), ("telemetry", "遥测")):
             out.append({"name": label, "state": "running" if want in names else "stopped"})
+        # Web 管理：线程在、且已在管理命名空间监听才算 running（端口占用等会在线程里重试）
+        state = "stopped"
+        if "mgmt-web" in names:
+            from . import mgmt
+            state = mgmt.WEB_STATE
+        out.append({"name": "Web(HTTPS)", "state": state})
         return out
 
     # ------------------------------------------------------------ 主循环
     def run(self) -> None:
-        self.since = time.strftime("%F %T")
+        self.since = self._now()
         for c in self.children:
             c.state = "running" if c.alive() else "stopped"
         self.mark_running()
@@ -249,7 +289,63 @@ class Supervisor:
             self.health()
         # 4. FRR 配置落盘
         self.persist_frr()
+        # 5. 告警历史：各模块只维护活动告警表 alarms.json，这里统一比对出产生/恢复事件
+        self.track_alarms()
         self.dump()
+
+    def track_alarms(self) -> None:
+        path = self.root / "alarms.json"
+        try:
+            cur = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+        except (OSError, ValueError):
+            return
+        prev = getattr(self, "_alarm_prev", None)
+        hist = self.root / "alarm-history.jsonl"
+        if prev is None:
+            # 主程序刚起：上次退出前的活动告警不重复记“产生”，只记本次新出现的
+            prev = {}
+            if hist.exists():
+                try:
+                    for ln in hist.read_text(encoding="utf-8").splitlines()[-500:]:
+                        e = json.loads(ln)
+                        if e.get("event") == "raise":
+                            prev[e["key"]] = e
+                        else:
+                            prev.pop(e.get("key"), None)
+                    self._alarm_seq = max([json.loads(x).get("seq", 0) for x in
+                                           hist.read_text(encoding="utf-8").splitlines()[-1:]] + [0])
+                except (OSError, ValueError, KeyError):
+                    prev = {}
+        events = []
+        now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        for k, v in cur.items():
+            if k not in prev:
+                events.append({"event": "raise", "key": k, "severity": v.get("severity"), "text": v.get("text"),
+                               "ts": v.get("ts") or now})
+        for k, v in prev.items():
+            if k not in cur:
+                events.append({"event": "clear", "key": k, "severity": v.get("severity"), "text": v.get("text"),
+                               "ts": now})
+        self._alarm_prev = {k: dict(v, key=k) for k, v in cur.items()}
+        if not events:
+            return
+        seq = getattr(self, "_alarm_seq", 0)
+        lines = []
+        for e in events:
+            seq += 1
+            e["seq"] = seq
+            lines.append(json.dumps(e, ensure_ascii=False))
+        self._alarm_seq = seq
+        try:
+            old = hist.read_text(encoding="utf-8").splitlines() if hist.exists() else []
+            keep = (old + lines)[-1000:]
+            if len(old) + len(lines) > 1000:
+                hist.write_text("\n".join(keep) + "\n", encoding="utf-8")
+            else:
+                with hist.open("a", encoding="utf-8") as fh:
+                    fh.write("\n".join(lines) + "\n")
+        except OSError:
+            pass
 
     def _flap(self, c: Child) -> bool:
         now = time.time()
@@ -408,6 +504,11 @@ class Supervisor:
 
     # ------------------------------------------------------------ 热重启
     def hot_restart(self, why: str) -> None:
+        self.vpp.restarts.append(time.time())
+        try:
+            self.dump()  # 新进程从 process.json 接上重启次数与事件
+        except Exception:  # noqa: BLE001
+            pass
         state = self.root / "state.json"
         try:
             cur = json.loads(state.read_text(encoding="utf-8"))
@@ -436,3 +537,4 @@ class Supervisor:
         sys.stderr.flush()
         env.pop("NE_FACTORY_RESET", None)
         os.execvpe(self.recover_argv[0], self.recover_argv, env)
+

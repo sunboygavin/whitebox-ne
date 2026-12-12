@@ -160,7 +160,9 @@ class Shell:
         from .aaa import mask_secret
 
         self.node.audit(source, mask_secret(line), result)
-        if result.startswith("Error:"):
+        from .node import is_error
+
+        if is_error(result):
             return
         if line == "save" or line.startswith("display") or line.startswith("diagnose"):
             return
@@ -221,6 +223,8 @@ class Shell:
             key = v
         else:
             return
+        if self.view != v:
+            return  # 进入子视图（如 OSPF area）的命令由各自渲染器输出，不另记
         full, _ = cmdtree.expand(v, line, self.gview())
         if full.split()[:1] in (["quit"], ["return"], ["display"]):
             return
@@ -229,7 +233,11 @@ class Shell:
             body = full[5:]
             ext[:] = [x for x in ext if not (x == body or x.startswith(body + " "))]
         else:
-            ext[:] = [x for x in ext if x != full]
+            from .node import _SINGLE_HEADS, cfg_head
+
+            head = cfg_head(full)
+            single = _SINGLE_HEADS.get(head) == len(head.split())
+            ext[:] = [x for x in ext if x != full and not (single and cfg_head(x) == head)]
             ext.append(full)
         if not ext:
             self.node.cfg_extra.pop(key, None)
@@ -369,7 +377,9 @@ class Shell:
             return handled
         handled = self._srv6_evpn(parts)
         if handled is not None:
-            if not handled.startswith("Error:"):
+            from .node import is_error
+
+            if not is_error(handled):
                 self.node.save()
             return handled
         if parts[0] == "sysname" and len(parts) >= 2:
@@ -390,6 +400,15 @@ class Shell:
             self.node.save()
             return ""
         if parts[0] == "interface" and len(parts) >= 2:
+            from .ports import parse_interface
+
+            want = parse_interface(parts[1])
+            phys = getattr(self.node, "phys_ports", None) or []
+            if want["kind"] == "ge" and phys:
+                parent = want["huawei"].split(".")[0]
+                # 开机时登记了本设备的物理口：不存在的物理口（或其子接口）与华为一样直接报错，不凭空创建
+                if parent not in phys:
+                    return f"Error: 接口 {parent} 不存在（本设备物理口：{phys[0]} ~ {phys[-1]}）"
             spec = self.node.ensure_if(parts[1])
             self.ctx["if"] = spec["huawei"]
             self.ctx["spec"] = spec
@@ -695,7 +714,8 @@ class Shell:
             return ""
         if parts[:2] == ["dns", "server"]:
             self.node.require("dns")
-            self.node.dns["servers"].append(parts[2])
+            if parts[2] not in self.node.dns["servers"]:
+                self.node.dns["servers"].append(parts[2])
             self.node.save()
             return ""
         if parts == ["dhcp", "enable"]:
@@ -747,7 +767,8 @@ class Shell:
         if self.view == "ztna":
             body = self.ctx["ztna_body"]
             if parts[0] == "user":
-                body["users"].append(parts[1])
+                if parts[1] not in body["users"]:
+                    body["users"].append(parts[1])
             elif parts[0] == "min-score":
                 body["min_score"] = int(parts[1])
             elif parts[0] == "action":
@@ -777,7 +798,10 @@ class Shell:
         if parts[0] == "description":
             self.node.set_description(spec, " ".join(parts[1:]).strip('"'))
         elif parts[:2] == ["ip", "address"] and parts[2] != "dhcp-alloc":
-            self.node.set_ipv4(spec, parts[2], parts[3])
+            if parts[4:5] == ["sub"]:
+                self.node.add_ipv4_sub(spec, parts[2], parts[3])
+            else:
+                self.node.set_ipv4(spec, parts[2], parts[3])
         elif parts[:3] == ["ip", "address", "dhcp-alloc"]:
             self.node.require("dhcp")
             self.node.ifs[spec["huawei"]]["dhcp"] = "client"
@@ -789,7 +813,12 @@ class Shell:
                 addr, plen = token, parts[3]
             self.node.set_ipv6(spec, addr, int(plen))
         elif parts[:3] == ["undo", "ip", "address"]:
-            self.node.undo_ipv4(spec)
+            if parts[5:6] == ["sub"]:
+                self.node.undo_ipv4_sub(spec, parts[3], parts[4])
+            elif len(parts) >= 5:
+                self.node.undo_ipv4(spec, parts[3], parts[4])
+            else:
+                self.node.undo_ipv4(spec)
         elif parts == ["undo", "description"]:
             self.node.set_description(spec, "")
         elif parts[:3] == ["undo", "ipv6", "address"]:
@@ -1164,7 +1193,9 @@ class Shell:
         except re.error as exc:
             return f"Error: 正则表达式错误: {exc}"
         out = self._execute(head)
-        if out.startswith("Error"):
+        from .node import is_error
+
+        if is_error(out):
             return out
         lines = out.splitlines()
         if kind == "include":
@@ -1274,8 +1305,9 @@ class Shell:
         if what == "device":
             return n.device_text()
         if what == "clock":
-            import datetime
-            return datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            from . import hwdisplay
+
+            return hwdisplay.clock(n)
         if what in ("ip routing-table", "ip routing-table"):
             return b.vtysh("show ip route") or n.running_config()
         if what == "ipv6 routing-table":
@@ -1384,13 +1416,13 @@ class Shell:
             lines = path.read_text(encoding="utf-8").splitlines()[-40:]
             return "\n".join(lines)
         if what in ("alarm", "alarm active", "trapbuffer"):
-            path = n.root / "alarms.json"
-            if not path.exists():
-                return "Info: 当前无活动告警"
-            data = json.loads(path.read_text(encoding="utf-8"))
-            if not data:
-                return "Info: 当前无活动告警"
-            return "\n".join(f"{k} [{v.get('severity')}] {v.get('ts')} {v.get('text')}" for k, v in data.items())
+            from . import hwdisplay
+
+            return hwdisplay.alarm_active(n)
+        if what == "alarm history":
+            from . import hwdisplay
+
+            return hwdisplay.alarm_history(n)
         if what in ("cpu", "memory"):
             return b.vtysh("show memory") if what == "memory" else "CPU: virtualized, see host"
         return f"Error: 不支持的 display {what}"
@@ -1637,6 +1669,20 @@ class _TtyIO:
         sys.stdout.flush()
 
 
+def align_caret(prompt: str, raw: str, out: str) -> str:
+    """交互终端里 ^ 要对准屏幕上的字符：命令解析给出的列号不含提示符和行首空格，这里补上（与华为一致）"""
+    if not out:
+        return out
+    first, sep, rest = out.partition("\n")
+    if first.strip() != "^":
+        return out
+    import unicodedata
+
+    width = sum(2 if unicodedata.east_asian_width(ch) in "WF" else 1 for ch in prompt)
+    lead = len(raw) - len(raw.lstrip())
+    return " " * (width + lead) + first + sep + rest
+
+
 class VrpLineEditor:
     """VRP 体验的行编辑：输入 ? 立即显示帮助（不用回车），Tab 补全，上下键翻历史。
     io 提供 getch()/write()；缺省为本地终端，SSH 会话传入通道适配器。"""
@@ -1764,11 +1810,12 @@ def main(argv: list[str] | None = None) -> int:
             except KeyboardInterrupt:
                 print()
                 continue
+            prompt = shell.prompt()
             text = shell.execute(line.strip())
             if text == "__EXIT__":
                 return 0
             if text:
-                print(text)
+                print(align_caret(prompt, line, text))
     else:
         text = shell.run_lines(sys.stdin.read().splitlines())
         if text:

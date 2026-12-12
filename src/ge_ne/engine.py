@@ -1,19 +1,14 @@
 """控制面之外、需要在网元内可执行的数据面逻辑。
 
-VPP 负责 SRv6 / IPsec(AES,DES,3DES) / NAT66 / NAT64 / ACL / QoS / BFD。
-这里实现：APN DOH、IFIT（RFC 8321 染色）、国密 ESP、ALG、零信任判定、
-内容安全示例引擎、以及与 VPP 平行的可单测报文处理。
+VPP 负责 SRv6 / IPsec（见 ipsec.py）/ NAT / ACL / QoS / BFD。
+这里实现：APN DOH、IFIT（RFC 8321 染色）、ALG、零信任判定、内容安全示例引擎。
 """
 
 from __future__ import annotations
 
-import hashlib
 import struct
 from dataclasses import dataclass, field
 
-from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
-
-from . import gm
 from .profile import (
     APN_CAPACITY,
     APP_PROTOCOL_TARGET,
@@ -21,16 +16,10 @@ from .profile import (
     CVE_SIGNATURE_TARGET,
     IFIT_HEAD_CAPACITY,
     IFIT_PERIODS,
-    IPSEC_POLICY_CAPACITY,
-    IPSEC_TUNNEL_CAPACITY,
     IPS_SIGNATURE_TARGET,
     URL_CLOUD_TARGET,
 )
 
-try:
-    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-except ImportError:  # pragma: no cover
-    AESGCM = None
 
 
 def _checksum(data: bytes) -> int:
@@ -115,9 +104,6 @@ class DataEngine:
         self.policies: list[SecurityPolicy] = []
         self.zones: dict[str, list[str]] = {}
         self.time_ranges: dict[str, dict] = {}
-        self.ipsec_proposals: dict[str, dict] = {}
-        self.ipsec_policies: dict[str, dict] = {}
-        self.sas: list[dict] = []
         self.nat66: list[dict] = []
         self.nat64_prefix = ""
         self.nat64_pool: list[str] = []
@@ -230,54 +216,6 @@ class DataEngine:
         q["red"] += 1
         return "red"
 
-    # ----- IPsec -----
-    def add_proposal(self, name: str, **fields) -> None:
-        self.ipsec_proposals[name] = fields
-
-    def add_policy(self, name: str, **fields) -> None:
-        if name not in self.ipsec_policies and len(self.ipsec_policies) >= IPSEC_POLICY_CAPACITY:
-            raise ValueError(f"IPsec 策略已达数联CPE 上限 {IPSEC_POLICY_CAPACITY}")
-        self.ipsec_policies[name] = fields
-
-    def add_sa(self, sa: dict) -> None:
-        self.sas = [item for item in self.sas if item.get("name") != sa.get("name")]
-        if len(self.sas) >= IPSEC_TUNNEL_CAPACITY:
-            raise ValueError(f"IPsec 隧道已达数联CPE 上限 {IPSEC_TUNNEL_CAPACITY}")
-        self.sas.append(sa)
-
-    def esp_protect(self, proposal: str, payload: bytes) -> bytes:
-        prop = self.ipsec_proposals[proposal]
-        alg = prop["encryption"]
-        mode = prop.get("mode", "tunnel")
-        key = bytes.fromhex(prop["key"])
-        spi = int(prop.get("spi", 1))
-        seq = int(prop.get("seq", 1))
-        prop["seq"] = seq + 1
-        iv = hashlib.sha256(f"{proposal}:{seq}".encode()).digest()[: _iv_len(alg)]
-        ct, icv = _encrypt(alg, key, iv, payload)
-        # SPI | SEQ | IV | ciphertext | ICV | mode tag
-        blob = struct.pack("!II", spi, seq) + iv + ct + icv
-        return bytes([1 if mode == "tunnel" else 0, len(alg)]) + alg.encode() + blob
-
-    def esp_unprotect(self, proposal: str, blob: bytes) -> bytes:
-        prop = self.ipsec_proposals[proposal]
-        alg = prop["encryption"]
-        key = bytes.fromhex(prop["key"])
-        # skip mode byte + alg
-        alen = blob[1]
-        rest = blob[2 + alen :]
-        spi, seq = struct.unpack("!II", rest[:8])
-        iv_len = _iv_len(alg)
-        iv = rest[8 : 8 + iv_len]
-        icv_len = _icv_len(alg)
-        ct = rest[8 + iv_len : -icv_len] if icv_len else rest[8 + iv_len :]
-        icv = rest[-icv_len:] if icv_len else b""
-        plain = _decrypt(alg, key, iv, ct, icv)
-        if spi != int(prop.get("spi", 1)):
-            raise ValueError("SPI mismatch")
-        return plain
-
-    # ----- NAT -----
     def add_nat66(self, local: str, external: str) -> None:
         self.nat66.append({"local": local, "external": external, "hits": 0})
 
@@ -419,69 +357,6 @@ def _prefix_has(rule: str, ip: str) -> bool:
         return rule == ip
     net, bits = rule.split("/")
     return ip.startswith(".".join(net.split(".")[: max(1, int(bits) // 8)])) or ip == net
-
-
-def _iv_len(alg: str) -> int:
-    if alg.startswith("aes-gcm") or alg.startswith("sm4") or alg.startswith("aes-cbc"):
-        return 16
-    return 8
-
-
-def _icv_len(alg: str) -> int:
-    if alg.startswith("aes-gcm"):
-        return 16
-    if alg.startswith("sm4"):
-        return 32
-    return 0
-
-
-def _encrypt(alg: str, key: bytes, iv: bytes, data: bytes) -> tuple[bytes, bytes]:
-    if alg == "sm4-cbc":
-        ct = gm.sm4_cbc_encrypt(key, iv[:16], data)
-        return ct, gm.sm3(key + iv + ct)
-    if alg.startswith("aes-gcm"):
-        if AESGCM is None:
-            raise RuntimeError("AESGCM unavailable")
-        # AESGCM wants 12-byte nonce; fold iv.
-        nonce = iv[:12]
-        ct_tag = AESGCM(key).encrypt(nonce, data, None)
-        return ct_tag[:-16], ct_tag[-16:]
-    cipher_alg, block = _block_alg(alg, key)
-    pad_n = block - (len(data) % block)
-    padded = data + bytes([pad_n]) * pad_n
-    enc = Cipher(cipher_alg, modes.CBC(iv[:block])).encryptor()
-    return enc.update(padded) + enc.finalize(), b""
-
-
-def _decrypt(alg: str, key: bytes, iv: bytes, ct: bytes, icv: bytes) -> bytes:
-    if alg == "sm4-cbc":
-        if gm.sm3(key + iv + ct) != icv:
-            raise ValueError("SM3 ICV mismatch")
-        return gm.sm4_cbc_decrypt(key, iv[:16], ct)
-    if alg.startswith("aes-gcm"):
-        nonce = iv[:12]
-        return AESGCM(key).decrypt(nonce, ct + icv, None)
-    cipher_alg, block = _block_alg(alg, key)
-    dec = Cipher(cipher_alg, modes.CBC(iv[:block])).decryptor()
-    plain = dec.update(ct) + dec.finalize()
-    n = plain[-1]
-    return plain[:-n]
-
-
-def _block_alg(alg: str, key: bytes):
-    if alg == "des-cbc":
-        # 单 DES：24 字节 K1=K2=K3 的 3DES 等价实现，cryptography 仍提供 TripleDES。
-        k = key[:8]
-        return algorithms.TripleDES(k + k + k), 8
-    if alg == "3des-cbc":
-        return algorithms.TripleDES(key[:24]), 8
-    if alg == "aes-cbc-128":
-        return algorithms.AES(key[:16]), 16
-    if alg == "aes-cbc-192":
-        return algorithms.AES(key[:24]), 16
-    if alg == "aes-cbc-256":
-        return algorithms.AES(key[:32]), 16
-    raise ValueError(f"unsupported alg {alg}")
 
 
 SAMPLE_SIGNATURES = [

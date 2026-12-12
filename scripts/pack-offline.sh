@@ -74,7 +74,7 @@ cp tests/live_mgmt.py tests/live_oam.py tests/live_supervisor.py tests/perf_pg.p
 cp tools/audit_cli.py tools/audit_cli.txt "$PKG/app/tools/"
 cp docker/entrypoint-cpe.sh "$PKG/app/docker/"
 mkdir -p "$PKG/app/packaging" && cp -a packaging/. "$PKG/app/packaging/"
-cp docker-compose.cpe.yml docker-compose.dual.yml README.md "$PKG/app/" 2>/dev/null || true
+cp docker-compose.cpe.yml README.md "$PKG/app/" 2>/dev/null || true
 chmod +x "$PKG/install.sh" "$PKG/app/scripts/"*.sh "$PKG/app/scripts/necli"
 
 cat > "$PKG/README.txt" <<EOF

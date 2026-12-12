@@ -172,7 +172,13 @@ def handle_display(shell, what: str) -> str | None:
             rows.append(f"{c['name']:<12} {str(c.get('pid') or '-'):<8} {c['state']:<11} {c['uptime']:<10} "
                         f"{c['restarts']:<9} {c['restarts_5min']:<15} {c.get('last_exit') or '-'}")
         rows.append("")
-        rows += [f"{t['name']:<16} {t['state']}" for t in data.get("threads") or []]
+        import unicodedata
+
+        def _pad(text: str, width: int) -> str:  # 中文占两列，按显示宽度补齐
+            w = sum(2 if unicodedata.east_asian_width(ch) in "WF" else 1 for ch in text)
+            return text + " " * max(1, width - w)
+
+        rows += [f"{_pad(t['name'], 17)}{t['state']}" for t in data.get("threads") or []]
         if data.get("events"):
             rows += ["", "Recent events:"] + [f"  {e}" for e in data["events"][-10:]]
         return "\n".join(rows)

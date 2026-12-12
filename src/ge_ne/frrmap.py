@@ -42,6 +42,11 @@ ENTER = [
 ]
 
 
+# FRR 的隐藏简写别名（show ip ro = show ip route）。华为没有这个关键字，暴露出来会让
+# "dis ip ro" 落到 FRR 原生输出而不是 display ip routing-table
+_HIDDEN_ALIASES = {"display ip ro", "display ipv6 ro"}
+
+
 @lru_cache(maxsize=1)
 def table() -> dict:
     try:
@@ -63,6 +68,8 @@ def gen_view(view: str, ctx: dict) -> str | None:
 def entries_for(gview: str) -> tuple:
     out = []
     for i, e in enumerate(table()["entries"]):
+        if e["hw"] in _HIDDEN_ALIASES:
+            continue
         if e["v"] == gview:
             out.append((i, e["hw"]))
         elif e["v"] == "user" and gview != "user" and e["hw"].startswith("display "):

@@ -552,7 +552,9 @@ def ip_interface_brief(node, v6: bool) -> str:
 
 def interface_detail(node, names: list[str]) -> str:
     oper = vpp_ifs(node)
-    now = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    from .oam import local_now
+
+    now = local_now(getattr(node, "oam", None)).strftime("%Y-%m-%d %H:%M:%S")
     blocks = []
     for name in names:
         st = node.ifs[name]
@@ -570,6 +572,8 @@ def interface_detail(node, names: list[str]) -> str:
             lines.append(f"Binding vpn-instance: {st['vrf']}")
         if st.get("ipv4"):
             lines.append(f"Internet Address is {st['ipv4']}")
+            for s_ in st.get("ipv4_sub") or []:
+                lines.append(f"Internet Address is {s_} Sub")
         else:
             lines.append("Internet protocol processing : disabled")
         if st.get("ipv6"):
@@ -740,11 +744,20 @@ def version(node) -> str:
     ])
 
 
-def clock() -> str:
-    now = datetime.datetime.now().astimezone()
+def clock(node=None) -> str:
+    """按 clock timezone 配置显示（与华为一致：显示本地时间与时区名、偏移）"""
+    tz = ((getattr(node, "oam", None) or {}).get("timezone") if node is not None else None) or None
+    if tz:
+        sec = int(tz.get("offset", 0))
+        zone = datetime.timezone(datetime.timedelta(seconds=sec))
+        now = datetime.datetime.now(zone)
+        name = tz.get("name") or "UTC"
+    else:
+        now = datetime.datetime.now().astimezone()
+        name = "Default Zone Name"
     off = now.strftime("%z")
     return "\n".join([now.strftime("%Y-%m-%d %H:%M:%S") + f"{off[:3]}:{off[3:]}", now.strftime("%A"),
-                      f"Time Zone(Default Zone Name) : UTC{off[:3]}:{off[3:]}"])
+                      f"Time Zone({name}) : UTC{off[:3]}:{off[3:]}"])
 
 
 def _cpu_pct() -> float:
@@ -833,7 +846,7 @@ def handle(shell, what: str) -> str | None:
         if w[0] == "version":
             return version(n)
         if w[0] == "clock":
-            return clock()
+            return clock(n)
         if w[0] == "cpu-usage":
             return cpu_usage(n)
         if w[0] == "memory-usage":
@@ -899,3 +912,57 @@ def handle(shell, what: str) -> str | None:
     except Exception as exc:  # noqa: BLE001
         return f"Error: 读取运行状态失败: {exc}"
     return None
+
+
+def _local_ts(node, iso: str) -> str:
+    """告警时间（UTC ISO）按 clock timezone 转成本地时间显示"""
+    try:
+        t = datetime.datetime.strptime(iso, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=datetime.timezone.utc)
+    except (TypeError, ValueError):
+        return iso or "-"
+    tz = ((getattr(node, "oam", None) or {}).get("timezone") if node is not None else None) or None
+    zone = datetime.timezone(datetime.timedelta(seconds=int(tz.get("offset", 0)))) if tz else None
+    return t.astimezone(zone).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def alarm_active(node) -> str:
+    import json as _json
+
+    path = node.root / "alarms.json"
+    try:
+        data = _json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+    except ValueError:
+        data = {}
+    if not data:
+        return "Info: 当前无活动告警"
+    rows = ["Sequence  Severity  Date Time            AlarmName                Description",
+            "-" * 96]
+    for i, (k, v) in enumerate(sorted(data.items(), key=lambda kv: kv[1].get("ts") or ""), 1):
+        rows.append(f"{i:<9} {str(v.get('severity') or '-').capitalize():<9} {_local_ts(node, v.get('ts')):<20} "
+                    f"{k:<24} {v.get('text') or ''}")
+    rows.append(f"Total {len(data)} active alarm(s)")
+    return "\n".join(rows)
+
+
+def alarm_history(node, limit: int = 50) -> str:
+    import json as _json
+
+    path = node.root / "alarm-history.jsonl"
+    events = []
+    if path.exists():
+        for ln in path.read_text(encoding="utf-8").splitlines():
+            try:
+                events.append(_json.loads(ln))
+            except ValueError:
+                continue
+    if not events:
+        return "Info: 没有历史告警记录"
+    events = events[-limit:]
+    rows = ["Sequence  Event    Severity  Date Time            AlarmName                Description",
+            "-" * 104]
+    for e in events:
+        rows.append(f"{e.get('seq', '-'):<9} {('Raise' if e.get('event') == 'raise' else 'Clear'):<8} "
+                    f"{str(e.get('severity') or '-').capitalize():<9} {_local_ts(node, e.get('ts')):<20} "
+                    f"{e.get('key', ''):<24} {e.get('text') or ''}")
+    rows.append(f"Total {len(events)} record(s)（最近 {limit} 条）")
+    return "\n".join(rows)

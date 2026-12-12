@@ -166,14 +166,49 @@ def _alarms(name: str, root: Path) -> None:
         time.sleep(5)
 
 
+WEB_STATE = "starting"  # running / retrying，display process 显示
+
+
+def web_port() -> int:
+    try:
+        return int(__import__("os").environ.get("NE_MGMT_WEB_PORT", "8080"))
+    except ValueError:
+        return 8080
+
+
 def _web(name: str, root: Path) -> None:
+    """Web 管理线程不能因为一次端口占用/证书错误就永久消失：出错记日志、5 秒后重试。"""
+    import time as _t
+
+    last = ""
+    while True:
+        try:
+            _web_serve(name, root)
+        except Exception as exc:  # noqa: BLE001
+            global WEB_STATE
+            WEB_STATE = "retrying"
+            msg = f"mgmt-web :{web_port()} error: {exc!r}, retry in 5s"
+            if msg != last:
+                try:
+                    with (root / "ne.log").open("a", encoding="utf-8") as fh:
+                        fh.write(msg + "\n")
+                except OSError:
+                    pass
+                last = msg
+            _t.sleep(5)
+
+
+def _web_serve(name: str, root: Path) -> None:
     cert_path, key_path = ensure_tls(root)
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.load_cert_chain(cert_path, key_path)
-    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    sock.bind(("0.0.0.0", 8080))
-    sock.listen(16)
+    # 与 SSH/NETCONF 一样监听在管理命名空间（宿主机方式为 whitebox-host），
+    # 不能建在网元自己的命名空间里，否则外部到不了
+    from .sshd import _listen
+
+    sock = _listen(web_port())
+    global WEB_STATE
+    WEB_STATE = "running"
     while True:
         raw, _ = sock.accept()
         try:

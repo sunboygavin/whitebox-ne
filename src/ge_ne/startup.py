@@ -339,11 +339,28 @@ def _wait_vpp(sock: str, timeout: float = 20) -> None:
     raise SystemExit(f"VPP 没有起来 ({sock}): {last}")
 
 
+def port_mac(linux: str, phys: bool = False) -> str:
+    """VPP 接口的 MAC 必须稳定：热重启后 MAC 变了，邻居设备的 ARP 表要等老化才能恢复（运营商网络里可达数分钟）。
+    物理口用网卡自己的 MAC；veth 口用网元名+接口名算出的固定本地管理地址。"""
+    if phys:
+        try:
+            mac = Path(f"/sys/class/net/{linux}/address").read_text().strip()
+            if mac and mac != "00:00:00:00:00:00":
+                return mac
+        except OSError:
+            pass
+    import hashlib
+
+    h = hashlib.sha1(f"{os.environ.get('NE_NAME', '')}/{linux}".encode()).digest()
+    return "02:fe:" + ":".join(f"{b:02x}" for b in h[:4])
+
+
 def _same_netns_as_pid1() -> bool:
     try:
         return os.readlink("/proc/self/ns/net") == os.readlink("/proc/1/ns/net")
     except OSError:
-        return True
+        # 读不了 PID 1（受限内核/沙箱）：start-ne.sh 宿主机方式会传 NE_HOST_NETNS，据此判断不是容器
+        return not os.environ.get("NE_HOST_NETNS")
 
 
 def _uplink() -> str | None:
@@ -388,7 +405,7 @@ def _create_ports(backend: LiveBackend) -> str:
             here = subprocess.run(["ip", "link", "show", peer], capture_output=True, text=True)
             if here.returncode != 0:
                 backend.ip("link", "set", linux, "up")
-                created = backend.vpp(f"create host-interface name {linux}").strip()
+                created = backend.vpp(f"create host-interface name {linux} hw-addr {port_mac(linux)}").strip()
                 if created and "unknown" in created.lower():
                     raise SystemExit(f"VPP 无法挂接 {linux}: {created}")
                 if getattr(backend, "datapath", "") == DATAPATH_CPBRIDGE:
@@ -428,10 +445,12 @@ def _create_ports(backend: LiveBackend) -> str:
                 except Exception as exc:
                     if "File exists" not in str(exc):
                         raise
-                backend.ip("link", "set", peer, "up")
+                # 热重启时对端可能已被移到别的命名空间/网桥，不在本地就不动它
+                if subprocess.run(["ip", "link", "show", peer], capture_output=True).returncode == 0:
+                    backend.ip("link", "set", peer, "up")
                 mode = "veth-internal"
         backend.ip("link", "set", linux, "up")
-        created = backend.vpp(f"create host-interface name {linux}").strip()
+        created = backend.vpp(f"create host-interface name {linux} hw-addr {port_mac(linux)}").strip()
         if created and "unknown" in created.lower():
             raise SystemExit(f"VPP 无法挂接 {linux}: {created}")
         if getattr(backend, "datapath", "") == DATAPATH_CPBRIDGE:
@@ -484,7 +503,7 @@ def _attach_phys(backend: LiveBackend) -> str:
             subprocess.run(["ip", "link", "set", dev, "name", linux], capture_output=True)
             backend.ip("link", "set", linux, "up")
             if drv == "af_packet":
-                out = backend.vpp(f"create host-interface name {linux}")
+                out = backend.vpp(f"create host-interface name {linux} hw-addr {port_mac(linux, phys=True)}")
             else:
                 out = backend.vpp(f"create interface af_xdp host-if {linux} num-rx-queues all name {vif}")
             if not out.strip() or "error" in out.lower() or "unknown" in out.lower():
@@ -580,6 +599,15 @@ def start(profile_name: str, name: str, foreground: bool) -> None:
     (root / "supervisor.pid").write_text(str(os.getpid()), encoding="utf-8")
 
     node = Node(profile, backend, str(root))
+    # 物理口开机就在（与华为一致：display interface brief 能看到全部端口，没配置的也列出来）
+    from .ports import parse_interface as _pi
+
+    if os.environ.get("NE_PORT_ATTACH") == "phys":
+        node.phys_ports = [_pi(_hw)["huawei"] for _hw, _dev in port_map()]
+    else:
+        node.phys_ports = [_spec["huawei"] for _spec in all_ge_ports()[:_port_count()]]
+    for _p in node.phys_ports:
+        node.ensure_if(_p)
     shell = Shell(node)
     startup_file = root / "startup-config.json"
     restored = False
@@ -644,7 +672,9 @@ def start(profile_name: str, name: str, foreground: bool) -> None:
     start_background(name, root, profile.name, profile.is_security)
     pw = (root / "mgmt.password").read_text(encoding="utf-8").strip()
     user = (root / "mgmt.user").read_text(encoding="utf-8").strip()
-    print(f"mgmt http://0.0.0.0:8080 user={user} password_file={root / 'mgmt.password'}")
+    from .mgmt import web_port
+
+    print(f"mgmt https://0.0.0.0:{web_port()} user={user} password_file={root / 'mgmt.password'}")
     del pw
     print(f"started {name} profile={profile.name} vpp={sock} frr=-N {name}", flush=True)
     if not foreground:

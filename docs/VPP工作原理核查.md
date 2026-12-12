@@ -80,7 +80,7 @@
 
 ## 3. legacy 模式的 SRv6 VPN 数据面为什么不工作
 
-上一轮在线测试（`docs/测试报告.md` 之前的版本）用的是 legacy 模式（FRR 走内核 + VPP linux-cp），只验证了 BGP 控制面。按原理逐项看：
+上一轮在线测试（12-11 之前的测试轮次）用的是 legacy 模式（FRR 走内核 + VPP linux-cp），只验证了 BGP 控制面。按原理逐项看：
 
 1. **SID 对不上**：BGP 发布的 VPN SID 是 locator 加转置的 function（例如报告里 `sid=2001:db8:a::`、label 8192，实际 SID 为 `2001:db8:a:0:200::` 一类），而 VPP 里装的是出厂静态的 `2001:db8:a::d4`。对端封装到的地址在本端没有 localsid，报文被丢弃。报告里写“两者层级不同，属预期”不成立。
 2. **解封装查错表**：静态 End.DT4 的表号是 0（全局表），VPN 路由在 VRF 里，解封装后查不到 VPN 前缀。

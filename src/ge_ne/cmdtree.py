@@ -23,6 +23,9 @@ from dataclasses import dataclass, field
 # 关键字说明（与华为帮助的语义对齐，中文描述）
 
 KW_HELP = {
+    "process": "进程状态（主程序守护）", "nat": "NAT 地址转换", "diagnostic-information": "诊断信息汇总",
+    "health": "健康状态", "history-command": "历史命令", "license": "License", "esn": "设备序列号", "elabel": "电子标签",
+    "fan": "风扇", "power": "电源", "temperature": "温度", "patch-information": "补丁信息", "ssh": "SSH", "startup": "启动文件",
     "binding": "绑定",
     "l2vpn-family": "L2VPN 地址族视图",
     "evpn": "EVPN",
@@ -576,6 +579,7 @@ COMMON = [
     "display module",
     "display audit",
     "display alarm [ active ]",
+    "display alarm history",
     "display trapbuffer",
     "display cpu-usage",
     "display memory-usage",
@@ -645,9 +649,9 @@ SYSTEM = [
 INTERFACE = [
     "description <TEXT>",
     "undo description",
-    "ip address <A.B.C.D> <MASK>",
+    "ip address <A.B.C.D> <MASK> [ sub ]",
     "ip address dhcp-alloc",
-    "undo ip address",
+    "undo ip address [ <A.B.C.D> <MASK> [ sub ] ]",
     "undo ipv6 address [ <X:X::X:X> [ <0-128> ] ]",
     "undo ipv6 address <PREFIX>",
     "undo mtu",
@@ -912,6 +916,11 @@ def _candidates(node: Node, tok: str) -> tuple[list[tuple[str, str]], bool]:
     kws = _kw_children(node)
     exact = [k for k in kws if k == tok]
     pref = [k for k in kws if k.startswith(tok.lower())]
+    if len(pref) > 1:
+        # 手写（华为）关键字只有一个以它开头时，优先于 FRR 全量生成的关键字（dis ip rou → routing-table）
+        native = [k for k in pref if node.children[k].on_native]
+        if len(native) == 1:
+            pref = native
     params = [p for p in _param_children(node) if p != "<TEXT>" and param_ok(p, tok)]
     typed = [p for p in params if p not in GENERIC]
     generic = [p for p in params if p in GENERIC]
@@ -924,10 +933,15 @@ def _candidates(node: Node, tok: str) -> tuple[list[tuple[str, str]], bool]:
         if not exact:
             cands.append((pref[0], pref[0]))
         cands += [(tok, p) for p in order(generic)]
+    elif not exact and not typed and len(pref) > 1:
+        # 同时是多个关键字的前缀（dis ip rou → routing-table / route-static ...）：与 VRP 一致报二义，
+        # 不把它当成任意字符串参数吞掉
+        return [], True
     else:
-        # 手写命令的参数优先（同一位置生成命令也有参数时）
-        cands += [(tok, p) for p in order(typed or generic)]
-        if typed:
+        # 手写命令的参数优先（同一位置生成命令也有参数时）。关键字完全匹配时不再回退成任意字符串参数
+        # （否则后面任何错误都会被"任意字符串"吞掉，变成把整行原样透传）
+        cands += [(tok, p) for p in order(typed or ([] if exact else generic))]
+        if typed and not exact:
             cands += [(tok, p) for p in order(generic)]
         if len(pref) == 1 and not exact:
             cands.append((pref[0], pref[0]))
@@ -946,7 +960,7 @@ def _walk(node: Node, tokens: list[str], i: int, out: list[str]) -> Match:
         if not others:
             return Match(True, out + tokens[i:], node.children["<TEXT>"])
     cands, ambiguous = _candidates(node, tok)
-    if "<TEXT>" in node.children and cands:
+    if "<TEXT>" in node.children and cands and not any(w == tok and k == tok for w, k in cands):
         cands.append(("\x00TEXT", "<TEXT>"))
     if not cands:
         return Match(False, out, node, i, ambiguous=ambiguous)

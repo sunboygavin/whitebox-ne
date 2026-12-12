@@ -167,7 +167,8 @@ class DryBackend:
     def vpp(self, line: str) -> str:
         self.calls.append(("vpp", line))
         if line.startswith("create host-interface"):
-            name = line.split()[-1]
+            w = line.split()
+            name = w[w.index("name") + 1] if "name" in w else w[-1]
             return f"host-{name}"
         if line.startswith("create sub-interfaces"):
             parts = line.split()

@@ -1,6 +1,6 @@
 # FRR 与 VPP 合一（cpbridge）开发说明
 
-网元默认运行在「合一」数据面模式（`NE_DATAPATH=cpbridge`）：FRR 只做控制面，VPP 是唯一的转发面，两者之间不经过 Linux 内核协议栈。L3EVPN / L3VPN over SRv6（BE、TE）只在合一模式下工作（第 7 节）。旧模式（FRR 走内核、管理面再往 VPP 补一遍）保留为 `NE_DATAPATH=legacy`，只给二层 EVPN 演示和旧的跨机脚本用，它的 SRv6 VPN 数据面不工作，原因见 `docs/VPP工作原理核查.md` 第 3 节。
+网元默认运行在「合一」数据面模式（`NE_DATAPATH=cpbridge`）：FRR 只做控制面，VPP 是唯一的转发面，两者之间不经过 Linux 内核协议栈。L3EVPN / L3VPN over SRv6（BE、TE）只在合一模式下工作（第 7 节）。旧模式（FRR 走内核、管理面再往 VPP 补一遍，`NE_DATAPATH=legacy`）**不再支持**：配套的跨机/二层演示脚本与文档已删除，代码路径仅为兼容保留，它的 SRv6 VPN 数据面不工作（见 `docs/VPP工作原理核查.md` 第 3 节）。
 
 ## 1. 总体结构
 

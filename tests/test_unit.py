@@ -19,12 +19,14 @@ from ge_ne.node import Node
 from ge_ne.profile import (
     APN_CAPACITY,
     IFIT_HEAD_CAPACITY,
-    IPSEC_TUNNEL_CAPACITY,
     SECURITY_MODULES,
     SID_CAPACITY,
     load_profile,
 )
 from ge_ne.spec_rows import ROWS
+
+# 这里的用例按演示出厂配置断言；生产缺省出厂配置为空（NE_BOOTSTRAP=empty）
+os.environ.setdefault("NE_BOOTSTRAP", "demo")
 
 
 class GmTest(unittest.TestCase):
@@ -91,35 +93,6 @@ class EngineTest(unittest.TestCase):
             fresh.add_ifit(IfitInstance(f"h{i}", "v", "i", "a", "b", 17, 1, 2, 30))
         with self.assertRaises(ValueError):
             fresh.add_ifit(IfitInstance("overflow", "v", "i", "a", "b", 17, 1, 2, 60))
-
-    def test_ipsec_all_algs_and_capacity(self):
-        eng = DataEngine(True)
-        algs = [
-            "des-cbc",
-            "3des-cbc",
-            "aes-cbc-128",
-            "aes-cbc-192",
-            "aes-cbc-256",
-            "aes-gcm-128",
-            "aes-gcm-192",
-            "aes-gcm-256",
-            "sm4-cbc",
-        ]
-        for mode in ("tunnel", "transport"):
-            for alg in algs:
-                name = f"{alg}-{mode}"
-                n = {"des-cbc": 8, "3des-cbc": 24, "aes-cbc-192": 24, "aes-cbc-256": 32,
-                     "aes-gcm-192": 24, "aes-gcm-256": 32}.get(alg, 16)
-                eng.add_proposal(name, encryption=alg, mode=mode, key=b"\x11" * n + b"\x22" * 8, spi=7)
-                eng.ipsec_proposals[name]["key"] = (b"\x11" * n).hex()
-                blob = eng.esp_protect(name, b"hello-cpe")
-                self.assertNotIn(b"hello-cpe", blob)
-                self.assertEqual(eng.esp_unprotect(name, blob), b"hello-cpe")
-                self.assertEqual(blob[0], 1 if mode == "tunnel" else 0)
-        for i in range(IPSEC_TUNNEL_CAPACITY):
-            eng.add_sa({"name": f"s{i}", "alg": "aes-gcm-128"})
-        with self.assertRaises(ValueError):
-            eng.add_sa({"name": "overflow", "alg": "aes-gcm-128"})
 
     def test_nat_acl_alg_ztna_ips(self):
         eng = DataEngine(True)
@@ -392,6 +365,57 @@ class CliDryTest(unittest.TestCase):
             shell = Shell(Node(load_profile("routing"), DryBackend(), tempfile.mkdtemp()))
             self.assertEqual(shell.execute(blank), "", repr(blank))
             self.assertEqual(shell.execute(blank, source="internal"), "", repr(blank))
+
+    def test_repeated_commands_are_idempotent(self):
+        """重复下发同一条配置（华为上幂等）不能在 current-configuration 里出现多份。"""
+        node = Node(load_profile("routing"), DryBackend(), tempfile.mkdtemp())
+        shell = Shell(node)
+        for c in ["system-view", "ospf 1 router-id 1.1.1.1", "area 0", "network 10.0.0.0 0.0.0.255",
+                  "network 10.0.0.0 0.0.0.255", "quit", "quit", "ospf 1", "area 0.0.0.0",
+                  "network 10.0.0.0 0.0.0.255", "quit", "area 1", "network 20.0.0.0 0.0.0.255", "return",
+                  "system-view", "bgp 65000", "peer 1.1.1.2 as-number 65001", "peer 1.1.1.2 as-number 65002",
+                  "return"]:
+            self.assertNotIn("Error", shell.execute(c), c)
+        cfg = shell.execute("display current-configuration")
+        self.assertEqual(cfg.count("network 10.0.0.0 0.0.0.255"), 1, cfg)
+        self.assertEqual(cfg.count(" area "), 2, cfg)  # 0.0.0.0 和 0.0.0.1，不多出 "area 0"
+        self.assertIn("area 0.0.0.1\n  network 20.0.0.0", cfg)
+        self.assertEqual(cfg.count("peer 1.1.1.2 as-number"), 1, cfg)
+        self.assertIn("peer 1.1.1.2 as-number 65002", cfg)
+
+    def test_failed_commands_not_recorded_and_secondary_address(self):
+        """带 ^ 定位的报错也是失败：不能进回放记录、不能出现在配置里。从地址 sub 与华为一致。"""
+        node = Node(load_profile("routing"), DryBackend(), tempfile.mkdtemp())
+        shell = Shell(node)
+        for c in ["system-view", "interface GE0/0/1", "description A", "description B", "mtu 1400", "mtu 1500",
+                  "ip address 10.1.1.1 255.255.255.0", "ip address 10.2.2.1 255.255.255.0 sub", "foo bar",
+                  "isis cost abc", "quit", "ospf 1 router-id 1.1.1.1", "nonsense", "return"]:
+            shell.execute(c)
+        self.assertNotIn("foo", " ".join(node.applied_cli))
+        self.assertNotIn("nonsense", " ".join(node.applied_cli))
+        cfg = shell.execute("display current-configuration")
+        for bad in ("foo", "nonsense", "isis cost abc", "description A", "mtu 1400"):
+            self.assertNotIn(bad, cfg)
+        self.assertIn(" ip address 10.2.2.1 255.255.255.0 sub", cfg)
+        self.assertEqual(cfg.count(" description "), 1, cfg)
+        shell.execute("system-view")
+        shell.execute("interface GE0/0/1")
+        self.assertIn("从地址", shell.execute("undo ip address 10.1.1.1 255.255.255.0"))
+        self.assertEqual(shell.execute("undo ip address 10.2.2.1 255.255.255.0 sub"), "")
+        self.assertEqual(shell.execute("undo description"), "")
+        self.assertNotIn("description", shell.execute("display this"))
+
+    def test_nonexistent_physical_port_rejected(self):
+        node = Node(load_profile("routing"), DryBackend(), tempfile.mkdtemp())
+        node.phys_ports = ["GE0/0/0", "GE0/0/1"]
+        shell = Shell(node)
+        shell.execute("system-view")
+        for bad in ("interface GE0/0/9", "interface GE0/0/9.100", "interface GigabitEthernet0/0/7"):
+            out = shell.execute(bad)
+            self.assertIn("不存在", out, bad)
+            self.assertEqual(shell.view, "system", bad)
+        self.assertEqual(shell.execute("interface GE0/0/1"), "")
+        self.assertEqual(shell.view, "interface")
 
     def test_routing_bootstrap_and_security_gate(self):
         os.environ["NE_PROFILE"] = "routing"

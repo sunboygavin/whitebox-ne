@@ -7,7 +7,7 @@
 #   sudo ./install.sh check                只做架构与完整性检查
 #
 # 先校验：包的架构（ARCH 文件）必须等于本机 dpkg 架构，SHA256SUMS 必须全部通过。
-# 环境变量（docker 模式）：WEB_PORT（路由默认 8787，安全默认 18081）、NE_VPP_HEAP、NE_NAME
+# 环境变量（docker 模式）：WEB_PORT（路由默认 8787，安全默认 18081）、SSH_PORT（2222 / 12222）、NE_VPP_HEAP、NE_NAME
 set -euo pipefail
 MODE="${1:-}"
 HERE="$(cd "$(dirname "$0")" && pwd)"
@@ -109,15 +109,15 @@ docker_mode() {
   local img_arch
   img_arch="$(docker image inspect --format '{{.Architecture}}' whitebox-cpe:latest)"
   [[ "$img_arch" == "$(dpkg --print-architecture)" ]] || die "镜像架构 $img_arch 与本机不符"
-  local NAME WEB_PORT HEAP PLUGINS BGP_PORT NETCONF_PORT SNMP_PORT METRICS_PORT EXTRA=()
+  local NAME WEB_PORT HEAP PLUGINS BGP_PORT NETCONF_PORT SNMP_PORT METRICS_PORT SSH_PORT EXTRA=()
   if [[ "$PROFILE" == "security" ]]; then
     NAME="${NE_NAME:-cpe-security}"; WEB_PORT="${WEB_PORT:-18081}"; HEAP="${NE_VPP_HEAP:-512M}"
     PLUGINS="${NE_VPP_PLUGINS:-full}"; BGP_PORT="${BGP_PORT:-1179}"; NETCONF_PORT="${NETCONF_PORT:-1830}"
-    SNMP_PORT="${SNMP_PORT:-1161}"; METRICS_PORT="${METRICS_PORT:-9096}"; EXTRA=(-p "18443:18443/tcp")
+    SNMP_PORT="${SNMP_PORT:-1161}"; METRICS_PORT="${METRICS_PORT:-9096}"; SSH_PORT="${SSH_PORT:-12222}"; EXTRA=(-p "18443:18443/tcp")
   else
     NAME="${NE_NAME:-cpe-routing}"; WEB_PORT="${WEB_PORT:-8787}"; HEAP="${NE_VPP_HEAP:-256M}"
     PLUGINS="${NE_VPP_PLUGINS:-core}"; BGP_PORT="${BGP_PORT:-179}"; NETCONF_PORT="${NETCONF_PORT:-830}"
-    SNMP_PORT="${SNMP_PORT:-161}"; METRICS_PORT="${METRICS_PORT:-9095}"
+    SNMP_PORT="${SNMP_PORT:-161}"; METRICS_PORT="${METRICS_PORT:-9095}"; SSH_PORT="${SSH_PORT:-2222}"
   fi
   [[ "$WEB_PORT" != 8081 && "$BGP_PORT" != 8081 && "$NETCONF_PORT" != 8081 ]] || \
     die "宿主机 8081 已被占用。路由版用 8787，安全版用 18081，或设置 WEB_PORT"
@@ -130,10 +130,12 @@ docker_mode() {
     -e NE_VPP_HEAP="$HEAP" -e NE_VPP_PLUGINS="$PLUGINS" \
     -v /var/lib/whitebox:/var/lib/whitebox \
     -p "${WEB_PORT}:8080/tcp" -p "${BGP_PORT}:179/tcp" -p "${NETCONF_PORT}:830/tcp" \
-    -p "${SNMP_PORT}:161/udp" -p "${METRICS_PORT}:9095/tcp" "${EXTRA[@]}" \
+    -p "${SNMP_PORT}:161/udp" -p "${METRICS_PORT}:9095/tcp" -p "${SSH_PORT}:22/tcp" "${EXTRA[@]}" \
     whitebox-cpe:latest
   echo "已启动 ${NAME}  profile=${PROFILE}  heap=${HEAP}  plugins=${PLUGINS}"
   echo "CLI: docker exec -it ${NAME} python3 -m ge_ne.cli"
+  echo "Web: https://<本机地址>:${WEB_PORT}/  用户 admin，口令见 /var/lib/whitebox/${NAME}/mgmt.password"
+  echo "SSH: 在网元上 stelnet server enable 后 ssh -p ${SSH_PORT} <用户>@<本机地址>（容器内 SSH 端口保持缺省 22）"
 }
 
 case "$MODE" in

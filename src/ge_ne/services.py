@@ -81,10 +81,15 @@ def _serve_once(root: Path) -> None:
     _httpd_started = True
 
     def serve():
-        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        sock.bind(("0.0.0.0", 9095))
-        sock.listen(8)
+        # 与 SSH/Web 一样监听在管理命名空间（网元自己的命名空间外部到不了）；端口被占时重试
+        from .sshd import _listen
+
+        while True:
+            try:
+                sock = _listen(int(os.environ.get("NE_TELEMETRY_PORT", "9095")))
+                break
+            except (OSError, ValueError):
+                time.sleep(10)
         while True:
             conn, _ = sock.accept()
             try:

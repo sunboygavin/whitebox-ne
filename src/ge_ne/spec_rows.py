@@ -58,7 +58,7 @@ _add(S, 19, "基础软件规格", "SRv6支持要求", "ISISv6 SID 分发", "是"
 _add(S, 20, "基础软件规格", "SRv6支持要求", "SRv6 BE TI-LFA", "否", "feature_off", "tilfa", "FRR", "命令默认拒绝")
 _add(S, 21, "基础软件规格", "SRv6支持要求", "VPN FRR over SRv6 BE", "否", "feature_off", "vpn_frr", "FRR", "命令默认拒绝")
 _add(S, 22, "基础软件规格", "SRv6规格要求", "End.DT4/DT6 SID 个数", "128个", "capacity", "srv6", "VPP", "分配器上限 128，live 安装 DT4/DT6")
-_add(S, 23, "基础软件规格", "VPN支持要求", "本地 VRF 与 EVPN L3VPN over SRv6", "是", "feature_on", "vrf", "FRR+VPP", "ipv4 vpn + sid=；evpn vni Type-2（l2vpn.py）；sr policy 见 srv6-policy-check.sh；l3vpn apply 把 VPP localsid 对齐到 locator")
+_add(S, 23, "基础软件规格", "VPN支持要求", "本地 VRF 与 EVPN L3VPN over SRv6", "是", "feature_on", "vrf", "FRR+VPP", "ipv4 vpn + sid=；evpn vni Type-2（l2vpn.py）；SRv6-TE policy 见 srv6-evpn-lab.sh")
 _add(S, 24, "基础软件规格", "QoS支持要求", "带宽与 CIR/PIR", "是", "feature_on", "qos", "VPP", "qos car cir/pir 与 interface bandwidth；vpp policer")
 _add(S, 25, "基础软件规格", "OAM支持要求", "SNMP、Syslog、Netconf", "是", "feature_on", "snmp", "管理", "snmpd + 日志文件 + TCP/830 NETCONF get-config")
 _add(S, 26, "基础软件规格", "OAM支持要求", "Telemetry", "是", "feature_on", "telemetry", "管理", "50ms 采样写 telemetry.jsonl 与 :9095/metrics")

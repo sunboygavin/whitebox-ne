@@ -379,6 +379,24 @@ def _udp_sock(v6: bool) -> socket.socket:
     return box["s"]
 
 
+def local_now(oam_cfg: dict | None = None):
+    """按 clock timezone（state.json 里 oam.timezone）给出本地时间；没配置时用系统时区"""
+    import datetime as _dt
+
+    tz = (oam_cfg or {}).get("timezone") or None
+    if tz:
+        return _dt.datetime.now(_dt.timezone(_dt.timedelta(seconds=int(tz.get("offset", 0)))))
+    return _dt.datetime.now().astimezone()
+
+
+def local_now_root(root: Path):
+    try:
+        st = json.loads((root / "state.json").read_text(encoding="utf-8"))
+    except Exception:  # noqa: BLE001
+        st = {}
+    return local_now(st.get("oam"))
+
+
 def syslog(root: Path, severity: str, module: str, text: str, state: dict | None = None) -> None:
     """按 info-center 配置把一条日志发给各 loghost，并记到本地日志缓冲"""
     sev = SEVERITY.get(severity, 6)
@@ -389,7 +407,7 @@ def syslog(root: Path, severity: str, module: str, text: str, state: dict | None
     o = st.get("oam") or {}
     sy = o.get("syslog") or {"enabled": True, "hosts": []}
     host = st.get("sysname") or "WhiteBox"
-    ts = time.strftime("%b %d %Y %H:%M:%S")
+    ts = local_now(o).strftime("%b %d %Y %H:%M:%S")
     line = f"{ts} {host} %%01{module}/{sev}/LOG({severity[0].upper()}):{text}"
     try:
         with (root / "logbuffer.log").open("a", encoding="utf-8") as fh:

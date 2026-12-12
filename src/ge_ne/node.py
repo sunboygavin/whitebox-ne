@@ -22,7 +22,6 @@ from .profile import (
     IFIT_HEAD_CAPACITY,
     IFIT_PERIODS,
     IPSEC_POLICY_CAPACITY,
-    IPSEC_TUNNEL_CAPACITY,
     SID_CAPACITY,
     TELEMETRY_MIN_MS,
     FeatureDisabled,
@@ -84,6 +83,7 @@ class Node(Srv6EvpnMixin):
         self.ipsec: dict = {}
         self.firewall: dict = {}
         self.l2ext: dict = {}
+        self.phys_ports: list[str] = []
         self.cfg_extra: dict[str, list[str]] = {}
         self.vrrp: list[dict] = []
         self.gre: list[dict] = []
@@ -130,6 +130,7 @@ class Node(Srv6EvpnMixin):
             "ipsec": self.ipsec,
             "firewall": self.firewall,
             "l2ext": self.l2ext,
+            "phys_ports": self.phys_ports,
             "cfg_extra": self.cfg_extra,
             "vrrp": self.vrrp,
             "gre": self.gre,
@@ -158,7 +159,7 @@ class Node(Srv6EvpnMixin):
         self.note("startup-config saved")
 
     def audit(self, source: str, command: str, result: str) -> None:
-        ok = not (result or "").startswith("Error:")
+        ok = not is_error(result)
         rec = {
             "ts": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
             "source": source,
@@ -229,9 +230,6 @@ class Node(Srv6EvpnMixin):
             "acls": {
                 k: [vars(r) for r in rules] for k, rules in e.acls.items()
             },
-            "proposals": e.ipsec_proposals,
-            "policies": e.ipsec_policies,
-            "sas": e.sas,
             "nat66": e.nat66,
             "nat64_prefix": e.nat64_prefix,
             "nat64_pool": e.nat64_pool,
@@ -251,9 +249,6 @@ class Node(Srv6EvpnMixin):
             e.ifit[item["name"]] = IfitInstance(**item)
         for acl, rules in (blob.get("acls") or {}).items():
             e.acls[acl] = [AclRule(**r) for r in rules]
-        e.ipsec_proposals = blob.get("proposals") or {}
-        e.ipsec_policies = blob.get("policies") or {}
-        e.sas = blob.get("sas") or []
         e.nat66 = blob.get("nat66") or []
         e.nat64_prefix = blob.get("nat64_prefix") or ""
         e.nat64_pool = blob.get("nat64_pool") or []
@@ -357,7 +352,7 @@ class Node(Srv6EvpnMixin):
 
     def set_description(self, spec: dict, text: str) -> None:
         self.ifs[spec["huawei"]]["description"] = text
-        self.backend.frr_set(self.if_frr_ctx(spec), f"description {text}", "exit")
+        self.backend.frr_set(self.if_frr_ctx(spec), f"description {text}" if text else "no description", "exit")
 
     def set_admin(self, spec: dict, up: bool) -> None:
         self.ifs[spec["huawei"]]["admin_up"] = up
@@ -388,7 +383,16 @@ class Node(Srv6EvpnMixin):
     def set_ipv4(self, spec: dict, addr: str, mask: str) -> None:
         plen = prefix_len(mask)
         cidr = f"{addr}/{plen}"
-        self.ifs[spec["huawei"]]["ipv4"] = cidr
+        st = self.ifs[spec["huawei"]]
+        if cidr in (st.get("ipv4_sub") or []):
+            raise CommandError(f"{cidr} 已是本接口从地址，先 undo ip address {addr} {mask} sub")
+        old = st.get("ipv4")
+        if old and old != cidr:
+            # 华为：主地址只有一个，新地址覆盖旧地址（FRR 里旧地址要显式删掉，否则成了两个地址）
+            self.backend.frr_set(self.if_frr_ctx(spec), f"no ip address {old}", "exit")
+            if not self.cpbridge:
+                self.backend.ip("addr", "del", old, "dev", spec["linux"])
+        st["ipv4"] = cidr
         if self.cpbridge:
             self.backend.frr_set(self.if_frr_ctx(spec), f"ip address {cidr}", "exit")
             self.note(f"set {spec['huawei']} ipv4 {cidr}")
@@ -528,6 +532,11 @@ class Node(Srv6EvpnMixin):
         area_id = area if "." in area else f"{int(area)}.0.0.0" if area.isdigit() and int(area) > 255 else area
         if area.isdigit():
             area_id = f"0.0.0.{area}" if int(area) < 256 else area
+        # 华为同一 network 重复下发是幂等的；网段换区域则以新区域为准
+        for n in self.ospf["networks"]:
+            if n["cidr"] == cidr and n["area"] != area_id:
+                self.backend.frr_set("router ospf", f"no network {cidr} area {n['area']}", "exit")
+        self.ospf["networks"] = [n for n in self.ospf["networks"] if n["cidr"] != cidr]
         self.ospf["networks"].append({"cidr": cidr, "area": area_id})
         self.backend.frr_set("router ospf", f"network {cidr} area {area_id}", "exit")
 
@@ -550,7 +559,11 @@ class Node(Srv6EvpnMixin):
             self.require("bgp")
         if self.bgp is None:
             raise ValueError("先配置 bgp <as>")
-        self.bgp["peers"].append({"ip": ip, "asn": asn, "af": af})
+        old = next((p for p in self.bgp["peers"] if p["ip"] == ip), None)
+        if old is not None:
+            old.update(asn=asn, af=af)  # 重复 peer as-number：更新，不重复记录（属性保留）
+        else:
+            self.bgp["peers"].append({"ip": ip, "asn": asn, "af": af})
         self.backend.frr_set(
             f"router bgp {self.bgp['asn']}",
             f"neighbor {ip} remote-as {asn}",
@@ -705,11 +718,52 @@ class Node(Srv6EvpnMixin):
         self.ifs.pop(key)
         self.note(f"interface {key} deleted")
 
-    def undo_ipv4(self, spec: dict) -> None:
-        cidr = self.ifs[spec["huawei"]].get("ipv4")
+    def undo_ipv4(self, spec: dict, addr: str = "", mask: str = "") -> None:
+        st = self.ifs[spec["huawei"]]
+        cidr = st.get("ipv4")
+        if addr:
+            want = f"{addr}/{prefix_len(mask)}"
+            if want != cidr:
+                raise CommandError(f"接口上没有主地址 {addr} {mask}")
+            if st.get("ipv4_sub"):
+                raise CommandError("请先删除从地址（undo ip address <地址> <掩码> sub）")
+        else:
+            # 不带参数：主、从地址一起删（与华为一致）
+            for s_ in list(st.get("ipv4_sub") or []):
+                a, l_ = s_.split("/")
+                self.undo_ipv4_sub(spec, a, _len_to_mask(int(l_)))
         if not cidr:
             return
-        self.ifs[spec["huawei"]]["ipv4"] = ""
+        st["ipv4"] = ""
+        self.backend.frr_set(self.if_frr_ctx(spec), f"no ip address {cidr}", "exit")
+        if not self.cpbridge:
+            self.backend.ip("addr", "del", cidr, "dev", spec["linux"])
+
+    def add_ipv4_sub(self, spec: dict, addr: str, mask: str) -> None:
+        """从地址（ip address X M sub）：主地址之外的附加地址，华为每接口最多 255 个"""
+        st = self.ifs[spec["huawei"]]
+        if not st.get("ipv4"):
+            raise CommandError("请先配置主地址")
+        cidr = f"{addr}/{prefix_len(mask)}"
+        if cidr == st["ipv4"]:
+            raise CommandError(f"{cidr} 已是本接口主地址")
+        subs = st.setdefault("ipv4_sub", [])
+        if cidr in subs:
+            return
+        if len(subs) >= 255:
+            raise CommandError("从地址已达上限 255")
+        subs.append(cidr)
+        self.backend.frr_set(self.if_frr_ctx(spec), f"ip address {cidr}", "exit")
+        if not self.cpbridge:
+            self.backend.ip("addr", "add", cidr, "dev", spec["linux"])
+        self.note(f"set {spec['huawei']} ipv4 sub {cidr}")
+
+    def undo_ipv4_sub(self, spec: dict, addr: str, mask: str) -> None:
+        st = self.ifs[spec["huawei"]]
+        cidr = f"{addr}/{prefix_len(mask)}"
+        if cidr not in (st.get("ipv4_sub") or []):
+            raise CommandError(f"接口上没有从地址 {addr} {mask}")
+        st["ipv4_sub"].remove(cidr)
         self.backend.frr_set(self.if_frr_ctx(spec), f"no ip address {cidr}", "exit")
         if not self.cpbridge:
             self.backend.ip("addr", "del", cidr, "dev", spec["linux"])
@@ -739,7 +793,8 @@ class Node(Srv6EvpnMixin):
         self.require("isis")
         if self.isis is None:
             raise ValueError("先配置 isis")
-        self.isis["interfaces"].append(spec["huawei"])
+        if spec["huawei"] not in self.isis["interfaces"]:
+            self.isis["interfaces"].append(spec["huawei"])
         lines = [self.if_frr_ctx(spec), f"ip router isis {pid}"]
         if self.profile.on("isisv6"):
             lines.append(f"ipv6 router isis {pid}")
@@ -1086,7 +1141,8 @@ class Node(Srv6EvpnMixin):
                 lines.append(f"  opcode {op['opcode']} {op['behavior']} sid {op['sid']}")
         if self.isis:
             lines.append(f"isis {self.isis['id']}")
-            lines.append(f" network-entity {self.isis['net']}")
+            if self.isis.get("net"):
+                lines.append(f" network-entity {self.isis['net']}")
             lines.append(f" is-level {self.isis['level']}")
         if self.isis and self.isis.get("srv6_locator"):
             lines.append(f" segment-routing ipv6 locator {self.isis['srv6_locator']}")
@@ -1121,6 +1177,9 @@ class Node(Srv6EvpnMixin):
             if st.get("ipv4"):
                 addr, plen = st["ipv4"].split("/")
                 lines.append(f" ip address {addr} {_len_to_mask(int(plen))}")
+                for s_ in st.get("ipv4_sub") or []:
+                    a_, l_ = s_.split("/")
+                    lines.append(f" ip address {a_} {_len_to_mask(int(l_))} sub")
             if st.get("ipv6"):
                 a6, l6 = st["ipv6"].split("/")
                 lines.append(f" ipv6 address {a6} {l6}")
@@ -1254,8 +1313,8 @@ class Node(Srv6EvpnMixin):
                     body.append(lines[j])
                     j += 1
                 have = {b.strip() for b in body}
-                keys = {" ".join(b.split()[:2]) for b in have}
-                extra[key] = [x for x in extra[key] if " ".join(x.split()[:2]) not in keys or x in have]
+                keys = {cfg_head(b) for b in have}
+                extra[key] = [x for x in extra[key] if cfg_head(x) not in keys or x in have]
                 tail = [b for b in body if b.strip() in ("shutdown", "undo shutdown")]
                 out.extend(b for b in body if b not in tail)
                 out.extend(f" {x}" for x in extra.pop(key) if x not in have and x not in ("shutdown", "undo shutdown"))
@@ -1361,3 +1420,30 @@ def dry_node(profile_name: str = "routing") -> Node:
     os.environ["NE_PROFILE"] = profile_name
     profile = load_profile(profile_name)
     return Node(profile, DryBackend(), f"/tmp/wb-dry-{profile_name}")
+
+
+# 单值配置：同一视图里只能有一条，后下发的覆盖前面的（华为行为）。值为“命令头”的词数。
+_SINGLE_HEADS = {
+    "description": 1, "mtu": 1, "bandwidth": 1, "speed": 1, "duplex": 1, "negotiation": 1,
+    "ipv6 mtu": 2, "ip binding": 2, "isis cost": 2, "isis circuit-type": 2, "isis circuit-level": 2,
+    "isis timer": 3, "ospf cost": 2, "ospf network-type": 2, "ospf timer": 3, "ospf dr-priority": 2,
+    "qos car": 2, "arp expire-time": 2, "trust": 1, "is-level": 1, "cost-style": 1, "network-entity": 1,
+    "router-id": 1, "bandwidth-reference": 1, "preference": 1, "maximum": 2, "default-route-advertise": 1,
+    "frr": 1, "timer": 2, "spf-schedule-interval": 1, "lsp-gen-interval": 1, "silent-interface": 0,
+}
+
+
+def cfg_head(line: str) -> str:
+    """配置行的“键”：单值命令取命令头（description/mtu/isis cost …），其余取前两个词。"""
+    toks = line.split()
+    for n in (3, 2, 1):
+        head = " ".join(toks[:n])
+        if _SINGLE_HEADS.get(head) == n:
+            return head
+    return " ".join(toks[:2]) if len(toks) > 1 and not _SINGLE_HEADS.get(toks[0]) == 0 else line
+
+
+def is_error(text: str | None) -> bool:
+    """命令回显是否为错误。华为式报错先打一行 ^ 定位再打 Error:，所以不能只看开头。"""
+    t = (text or "").lstrip(" \t\r\n^")
+    return t.startswith("Error") or "\nError:" in (text or "")
