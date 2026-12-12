@@ -81,7 +81,9 @@ def main():
     sup_pid = data.get("supervisor_pid")
     check("全部进程 running", all(c["state"] == "running" for c in tbl.values()), tbl)
     out = necli(n, "display process")
-    check("display process", "vpp" in out and "bgpd" in out and "Restarts" in out, out)
+    # 显示按网元模块名（FWD 转发、RM 路由管理、BGP……），内部组件名不露出；组件原名在 diagnose 视图
+    check("display process（按模块显示，不露组件名）",
+          "FWD" in out and "BGP" in out and "Restarts" in out and "vpp" not in out and "bgpd" not in out, out)
     check("初始业务正常", service_ok(n))
 
     for daemon in ("bgpd", "isisd", "staticd", "bfdd", "zebra"):
