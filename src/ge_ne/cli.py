@@ -28,12 +28,30 @@ class Shell:
         self.source = "cli"
         self._applied_line = ""
         self.history: list[str] = []
+        # 交互会话（本机 necli 交互、SSH 命令行）：save/reboot 等要 [Y/N] 确认；脚本与 NETCONF 不问
+        self.interactive = False
+        self.pending: dict | None = None
+        self.session: tuple | None = None  # ("con", pid) / ("vty", 会话号)，display users 标 + 用
+        self.on_reboot = None  # reboot 确认后的动作（necli/sshd 设置）；缺省直接通知主程序
 
     @property
     def view(self) -> str:
         return self.stack[-1]
 
+    def locked(self):
+        """多条命令要连在一起执行（NETCONF 事务等）时用：主程序里的会话返回总线锁，独立 Shell 不需要锁"""
+        import contextlib
+
+        return contextlib.nullcontext()
+
+    def ask(self, question: str, yes, no="Info: 操作已取消。") -> str:
+        """交互会话里挂起一个 [Y/N] 确认：下一行输入作为回答。返回空串（问题由 prompt() 显示）"""
+        self.pending = {"q": question, "yes": yes, "no": no}
+        return ""
+
     def prompt(self) -> str:
+        if self.pending:
+            return self.pending["q"]
         name = self.node.sysname
         v = self.view
         if v == "user":
@@ -74,6 +92,8 @@ class Shell:
             return f"[{name}-route-policy]"
         if v == "bfd":
             return f"[{name}-bfd]"
+        if v == "ui-con":
+            return f"[{name}-ui-console0]"
         if v == "ui-vty":
             return f"[{name}-ui-vty{self.ctx.get('vty', '0 4').replace(' ', '-')}]"
         if v == "zone":
@@ -94,12 +114,19 @@ class Shell:
             return f"[{name}-bfd-{self.ctx.get('bfd')}]"
         return f"[{name}-{v}]"
 
-    def run_lines(self, lines: list[str], source: str = "cli") -> str:
+    def run_lines(self, lines: list[str], source: str = "cli", progress=None) -> str:
         out = []
+        done = 0
         for raw in lines:
             line = raw.strip()
             if not line or line.startswith("#") or line.startswith("!"):
                 continue
+            done += 1
+            if progress is not None and done % 50 == 0:
+                try:
+                    progress(done)
+                except Exception:  # noqa: BLE001
+                    pass
             text = self.execute(line, source=source)
             if text:
                 out.append(text)
@@ -109,6 +136,19 @@ class Shell:
 
     def execute(self, line: str, source: str = "cli") -> str:
         """执行一条命令。任何内部异常都不能让命令行退出：转成 Error 返回，并把调用栈记到 cli-internal.log。"""
+        if self.pending:
+            p, self.pending = self.pending, None
+            ans = "Y" if line.strip().lower() in ("y", "yes") else "N"
+            if ans == "Y":
+                try:
+                    res = p["yes"]()
+                except Exception as exc:  # noqa: BLE001
+                    ref = self._log_internal(f"<confirm> {p['q']}", exc)
+                    res = f"Error: 内部错误（{type(exc).__name__}），操作没有完成。详情已记录（{ref}）"
+            else:
+                res = p["no"]() if callable(p["no"]) else p["no"]
+            self.node.audit(source, f"{p['q']} {ans}", res or "")  # 确认的回答也进审计
+            return res
         try:
             return self._execute_guarded(line, source)
         except Exception as exc:  # noqa: BLE001
@@ -298,8 +338,17 @@ class Shell:
         if gen is not None:
             return gen
         if line == "save":
-            self.node.write_startup()
-            return "Info: 当前配置已写入启动配置，重启后按此恢复"
+            def _save() -> str:
+                self.node.write_startup()
+                self.node.audit(self.source, "save (confirmed)", "")
+                return "Info: 当前配置已写入启动配置，重启后按此恢复"
+
+            if self.interactive:
+                return self.ask("The current configuration will be written to the device. "
+                                "Are you sure to continue? [Y/N]:", _save)
+            return _save()
+        if line == "reboot":
+            return self._reboot()
         if line in ("screen-length 0", "screen-length 0 temporary"):
             return ""
         if line == "return" or line == "end":
@@ -345,6 +394,45 @@ class Shell:
         if self.view == "user":
             return "Error: 请先进入 system-view"
         return self._config(line)
+
+    def _reboot(self) -> str:
+        """与真实设备一致：先比较配置，有未保存的改动问要不要保存，再确认重启。脚本里执行不问、直接重启（不保存）。"""
+        from . import ops
+
+        def _go() -> str:
+            if self.on_reboot is not None:
+                return self.on_reboot()
+            from .lifecycle import request_reboot
+
+            err = request_reboot(self.node.root)
+            if err:
+                return f"Error: {err}"
+            self.node.note(f"reboot requested by {self.user} ({self.source})")
+            return "Info: system is rebooting, please wait..."
+
+        def _confirm_reboot() -> str:
+            return self.ask("System will reboot! Continue? [Y/N]:", _go)
+
+        if not self.interactive:
+            return _go()
+        saved = ops.saved_config(self.node)
+        dirty = saved is None or saved != self.node.running_config()
+        if not dirty:
+            return _confirm_reboot()
+
+        def _save_then() -> str:
+            self.node.write_startup()
+            self.node.audit(self.source, "save (before reboot)", "")
+            _confirm_reboot()
+            return "Info: Save the configuration successfully."
+
+        def _nosave() -> str:
+            _confirm_reboot()
+            return "Info: 不保存，未保存的配置在重启后丢失。"
+
+        self.ask("Warning: The current configuration has not been saved. Save it before reboot? [Y/N]:",
+                 _save_then, no=_nosave)
+        return "Info: The system is comparing the configuration, please wait."
 
     def _config(self, line: str) -> str:
         parts = shlex.split(line)
@@ -1633,8 +1721,30 @@ def _config_blocks(text: str) -> list[list[str]]:
     return blocks
 
 
-def attach(name: str) -> Shell:
-    root = Path("/var/lib/whitebox") / name
+def attach(name: str):
+    """接到网元上开一个会话。
+
+    - 在主程序里（SSH/NETCONF/Web/SNMP/IPsec）：共享主程序唯一的运行配置（hub）
+    - 在主程序外（necli）：经管理通道把命令交给主程序执行
+    - 主程序是不带管理通道的旧版本：退回直接读写配置（多人同时配置可能互相覆盖，necli 会提示）
+    """
+    from . import hub
+    from .lifecycle import root_of
+
+    h = hub.get(name)
+    if h is not None:
+        return h.shell()
+    root = root_of(name)
+    remote = hub.connect(root)
+    if remote is not None:
+        return remote
+    return attach_direct(name, root)
+
+
+def attach_direct(name: str, root: Path | None = None) -> Shell:
+    from .lifecycle import root_of
+
+    root = root or root_of(name)
     runtime = json.loads((root / "runtime.json").read_text(encoding="utf-8"))
     # 命令进程通常在宿主机，IP 配置要进网元 netns；容器内 netns 为空。
     inside = os.environ.get("NE_INSIDE") == "1" or os.environ.get("NE_IN_CONTAINER") == "1"
@@ -1647,14 +1757,21 @@ def attach(name: str) -> Shell:
 
 
 class _TtyIO:
-    """本地终端：raw 模式逐字符读"""
+    """本地终端：raw 模式逐字符读。timeout>0 时超过这么久没有输入抛 TimeoutError（Console 空闲超时）"""
 
-    def __init__(self):
+    def __init__(self, timeout: float = 0):
         self.fd = sys.stdin.fileno()
+        self.timeout = timeout
 
     def getch(self) -> str:
         data = b""
         while True:
+            if self.timeout and not data:
+                import select
+
+                r, _, _ = select.select([self.fd], [], [], self.timeout)
+                if not r:
+                    raise TimeoutError
             data += os.read(self.fd, 1)
             if not data:
                 raise EOFError
@@ -1687,10 +1804,11 @@ class VrpLineEditor:
     """VRP 体验的行编辑：输入 ? 立即显示帮助（不用回车），Tab 补全，上下键翻历史。
     io 提供 getch()/write()；缺省为本地终端，SSH 会话传入通道适配器。"""
 
-    def __init__(self, shell: "Shell", io=None):
+    def __init__(self, shell: "Shell", io=None, idle: float = 0):
         self.shell = shell
         self.history: list[str] = []
         self.io = io
+        self.idle = idle
 
     def _redraw(self, prompt: str, buf: str) -> None:
         self.io.write("\r\x1b[K" + prompt + buf)
@@ -1700,11 +1818,11 @@ class VrpLineEditor:
             import termios
             import tty
 
-            self.io = _TtyIO()
+            self.io = _TtyIO(self.idle)
             fd = self.io.fd
             old = termios.tcgetattr(fd)
             try:
-                tty.setraw(fd)
+                tty.setraw(fd, termios.TCSADRAIN)  # 不丢弃提前敲进来的字符（缺省 TCSAFLUSH 会清掉）
                 return self._read(prompt)
             finally:
                 termios.tcsetattr(fd, termios.TCSADRAIN, old)
@@ -1778,17 +1896,206 @@ class VrpLineEditor:
                 io.write(ch)
 
 
+def _gate(name: str, wait: float, tty: bool) -> int:
+    """与真实路由器一致：网元没起来不能登录；正在启动/恢复配置时等它就绪。返回 0 表示可以登录。"""
+    from . import lifecycle
+
+    root = lifecycle.root_of(name)
+    st = lifecycle.state(root)
+    if st["phase"] == "ready":
+        return 0
+    if st["phase"] in ("stopped", "absent", "stopping") or wait <= 0:
+        print(lifecycle.not_ready_message(name, st), file=sys.stderr)
+        return 1 if st["phase"] in ("stopped", "absent", "stopping") else 3
+
+    def show(cur: dict) -> None:
+        detail = f"（{cur['detail']}）" if cur.get("detail") else ""
+        msg = f"Info: 网元 {name} {cur['text']}{detail}，就绪后自动进入命令行……"
+        if tty:
+            sys.stderr.write("\r\x1b[K" + msg)
+            sys.stderr.flush()
+        else:
+            print(msg, file=sys.stderr, flush=True)
+
+    try:
+        st = lifecycle.wait_ready(root, wait, show)
+    except KeyboardInterrupt:
+        print("\nInfo: 已取消等待。", file=sys.stderr)
+        return 3
+    if tty:
+        sys.stderr.write("\n")
+    if st["phase"] == "ready":
+        if tty:
+            print("Info: 配置恢复完成，系统就绪。")
+        return 0
+    print(lifecycle.not_ready_message(name, st), file=sys.stderr)
+    return 1 if st["phase"] in ("stopped", "absent", "stopping") else 3
+
+
+def _console_login(shell: Shell) -> bool:
+    """Console 交互登录：按 user-interface console 0 的 authentication-mode 认证。返回 False 表示认证失败、退出。"""
+    import getpass
+
+    from . import aaa
+    from .oam import local_now, syslog
+
+    node = shell.node
+    m = aaa.ensure_mgmt(node)
+    con = m["console"]
+    hdr = (m.get("header") or {}).get("login")
+    if hdr:
+        print(hdr)
+    mode = con.get("auth", "none")
+    shell.level = int(con.get("level", 15))
+    res = None
+    if mode == "aaa":
+        for _ in range(3):
+            try:
+                user = input("Username:").strip()
+                pw = getpass.getpass("Password:")
+            except (EOFError, KeyboardInterrupt):
+                print()
+                return False
+            res = aaa.authenticate(node.root, user, pw, "terminal", peer="console", via="console")
+            syslog(node.root, "notification" if res.ok else "warning", "SHELL",
+                   f"Console user login {'succeeded' if res.ok else 'failed'}. (UserName={user}"
+                   f"{'' if res.ok else ', Reason=' + res.reason})")
+            if res.ok:
+                shell.user, shell.level = user, res.level
+                break
+            print(f"Error: Local authentication is rejected.（{res.reason}）")
+        else:
+            return False
+    elif mode == "password":
+        for _ in range(3):
+            try:
+                pw = getpass.getpass("Password:")
+            except (EOFError, KeyboardInterrupt):
+                print()
+                return False
+            if aaa.verify_password(pw, con.get("hash", "")):
+                break
+            print("Error: The password is invalid.")
+        else:
+            syslog(node.root, "warning", "SHELL", "Console user login failed. (Reason=wrong password)")
+            return False
+    shell.source = f"console:{shell.user}"
+    now = local_now(getattr(node, "oam", None))
+    print(f"Info: The current login time is {now.strftime('%Y-%m-%d %H:%M:%S')}.")
+    if res is not None:
+        for ln in aaa.login_banner(res):
+            print(ln)
+        if res.must_change and not _change_initial_password(shell, input, getpass.getpass, print):
+            return False
+    shdr = (m.get("header") or {}).get("shell")
+    if shdr:
+        print(shdr)
+    return True
+
+
+def _change_initial_password(shell: Shell, ask, ask_secret, say) -> bool:
+    """首次开局的管理员口令还没改：提示修改（与华为一致，可以暂不修改）。各登录方式共用，ask/ask_secret/say 由调用方提供。"""
+    from . import aaa
+    from .mgmtcli import change_own_password
+
+    try:
+        ans = ask("Warning: The password is the initial password. Change it now? [Y/N]:").strip().lower()
+    except (EOFError, KeyboardInterrupt):
+        return False
+    if ans not in ("y", "yes"):
+        say("Warning: 仍在使用初始口令，存在安全风险，请尽快修改。")
+        return True
+    for _ in range(3):
+        try:
+            old = ask_secret("Please enter old password:")
+            new = ask_secret("Please enter new password:")
+            again = ask_secret("Please confirm new password:")
+        except (EOFError, KeyboardInterrupt):
+            return False
+        if hasattr(shell, "refresh"):
+            shell.refresh()
+        u = (shell.node.aaa.get("users") or {}).get(shell.user) or {}
+        if not aaa.verify_password(old, u.get("hash", "")):
+            say("Error: The old password is incorrect.")
+            continue
+        if new != again:
+            say("Error: The two new passwords are different.")
+            continue
+        if new == old:
+            say("Error: The new password cannot be the same as the old one.")
+            continue
+        if hasattr(shell, "change_password"):  # necli：交给主程序改
+            err = shell.change_password(shell.user, new)
+        else:
+            err = change_own_password(shell, shell.user, new)
+        if err:
+            say(err)
+            continue
+        say("Info: Your password has been changed. Save the change to survive a reboot.")
+        return True
+    say("Warning: 口令没有修改成功，仍在使用初始口令。")
+    return True
+
+
+def _register_console(shell: Shell) -> Path | None:
+    from .mgmtcli import console_dir
+
+    d = console_dir(shell.node.root)
+    try:
+        d.mkdir(exist_ok=True)
+        f = d / f"{os.getpid()}.json"
+        rec = {"pid": os.getpid(), "user": shell.user, "since": time.strftime("%F %T"), "active": time.time(),
+               "auth": (shell.node.mgmt or {}).get("console", {}).get("auth", "none")}
+        f.write_text(json.dumps(rec), encoding="utf-8")
+        shell.session = ("con", os.getpid())
+        return f
+    except OSError:
+        return None
+
+
+def _touch_console(path: Path | None) -> None:
+    if path is None:
+        return
+    try:
+        rec = json.loads(path.read_text(encoding="utf-8"))
+        rec["active"] = time.time()
+        path.write_text(json.dumps(rec), encoding="utf-8")
+    except (OSError, ValueError):
+        pass
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="数联 CPE 华为风格 CLI")
     parser.add_argument("--name", default=os.environ.get("NE_NAME", "cpe-routing"))
     parser.add_argument("-c", dest="cmds", action="append", default=[])
     parser.add_argument("-f", dest="file")
+    parser.add_argument("--wait", type=float, default=float(os.environ.get("NE_CLI_WAIT", "600")),
+                        help="网元正在启动时最多等多少秒再登录（缺省 600；0 表示不等，直接报未就绪）")
+    parser.add_argument("--no-wait", action="store_true", help="同 --wait 0")
     args = parser.parse_args(argv)
+    tty = sys.stdin.isatty() and not args.cmds and not args.file
+    rc = _gate(args.name, 0 if args.no_wait else args.wait, sys.stderr.isatty())
+    if rc:
+        return rc
     try:
         shell = attach(args.name)
     except Exception as exc:  # noqa: BLE001
-        print(f"Error: 连接网元 {args.name} 失败：{exc}。确认网元已启动（display 运行状态：systemctl status whitebox-ne@{args.name}）")
+        print(f"Error: 连接网元 {args.name} 失败：{exc}。确认网元已启动（systemctl status whitebox-ne@{args.name}）")
         return 1
+    if not getattr(shell, "remote", False):
+        print("Warning: 网元主程序没有提供管理通道（版本较旧，重启网元后生效），本次直接读写配置；"
+              "此时多人同时配置可能互相覆盖。", file=sys.stderr)
+    try:
+        return _main_session(shell, args, tty)
+    except ConnectionError as exc:
+        print(f"\nInfo: 与网元的连接已断开：{exc}")
+        return 0
+    finally:
+        if hasattr(shell, "close"):
+            shell.close()
+
+
+def _main_session(shell, args, tty: bool) -> int:
     lines: list[str] = []
     if args.file:
         lines.extend(Path(args.file).read_text(encoding="utf-8").splitlines())
@@ -1798,24 +2105,43 @@ def main(argv: list[str] | None = None) -> int:
         if text:
             print(text)
         return 0
-    if sys.stdin.isatty():
+    if tty:
+        if not _console_login(shell):
+            print("Info: 登录失败，已退出。")
+            return 1
+        shell.interactive = True
+        reg = _register_console(shell)
+        from . import aaa as _aaa
+
+        idle = int(_aaa.ensure_mgmt(shell.node)["console"].get("idle_timeout", 600))
         print("WhiteBox CPE. Enter system-view to configure. quit to leave. ? 查看帮助，Tab 补全。")
-        editor = VrpLineEditor(shell)
-        while True:
-            try:
-                line = editor.read(shell.prompt())
-            except EOFError:
-                print()
-                return 0
-            except KeyboardInterrupt:
-                print()
-                continue
-            prompt = shell.prompt()
-            text = shell.execute(line.strip())
-            if text == "__EXIT__":
-                return 0
-            if text:
-                print(align_caret(prompt, line, text))
+        editor = VrpLineEditor(shell, idle=idle)
+        try:
+            while True:
+                try:
+                    line = editor.read(shell.prompt())
+                except EOFError:
+                    print()
+                    return 0
+                except TimeoutError:
+                    print("\nInfo: 空闲超时，已退出登录（user-interface console 0 / idle-timeout 可调整）。")
+                    return 0
+                except KeyboardInterrupt:
+                    print()
+                    continue
+                _touch_console(reg)
+                prompt = shell.prompt()
+                text = shell.execute(line.strip())
+                if text == "__EXIT__":
+                    return 0
+                if text:
+                    print(align_caret(prompt, line, text))
+        finally:
+            if reg is not None:
+                try:
+                    reg.unlink()
+                except OSError:
+                    pass
     else:
         text = shell.run_lines(sys.stdin.read().splitlines())
         if text:

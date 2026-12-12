@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import base64
 import datetime
+import hashlib
+import html
 import ipaddress
 import json
 import re
@@ -210,7 +212,8 @@ def _web_serve(name: str, root: Path) -> None:
     global WEB_STATE
     WEB_STATE = "running"
     while True:
-        raw, _ = sock.accept()
+        raw, addr = sock.accept()
+        peer = str(addr[0]).removeprefix("::ffff:")
         try:
             conn = context.wrap_socket(raw, server_side=True)
         except ssl.SSLError:
@@ -232,12 +235,30 @@ def _web_serve(name: str, root: Path) -> None:
             for h in header.split("\r\n")[1:]:
                 if h.lower().startswith("content-length:"):
                     length = int(h.split(":", 1)[1].strip())
+            if length > MAX_BODY:
+                _send(conn, 413, "request too large", {"Content-Type": "text/plain; charset=utf-8"})
+                continue
             while len(body) < length:
-                body += conn.recv(4096)
-            if not _authorized(header, root):
+                chunk = conn.recv(4096)
+                if not chunk:
+                    break
+                body += chunk
+            from . import lifecycle
+
+            if not lifecycle.is_ready(root):
+                # 与 SSH 一致：配置还没恢复完不让登录
+                st = lifecycle.state(root)
+                _send(conn, 503, f"system not ready: {st['text']} {st.get('detail', '')}".strip(),
+                      {"Content-Type": "text/plain; charset=utf-8", "Retry-After": "5"})
+                continue
+            who = _authorized(header, root, peer)
+            if who is None:
                 _send(conn, 401, "authentication required", {"WWW-Authenticate": 'Basic realm="cpe"'})
                 continue
-            status, payload, ctype = _route(method, path, body, name, root)
+            if method == "POST" and not _same_origin(header):
+                _send(conn, 403, "cross-site request refused", {"Content-Type": "text/plain; charset=utf-8"})
+                continue
+            status, payload, ctype = _route(method, path, body, name, root, who, peer)
             _send(conn, status, payload, {"Content-Type": ctype})
         except Exception as exc:
             try:
@@ -248,16 +269,76 @@ def _web_serve(name: str, root: Path) -> None:
             conn.close()
 
 
-def _authorized(header: str, root: Path) -> bool:
-    user, password = _creds(root)
-    token = base64.b64encode(f"{user}:{password}".encode()).decode()
+MAX_BODY = 1 << 20
+# 浏览器每个请求都带 Basic 认证；认证成功后缓存一会儿，免得每个请求都记一次登录、算一次 PBKDF2
+_AUTH_CACHE: dict[str, tuple[str, int, float]] = {}
+AUTH_CACHE_SECONDS = 300
+
+
+def _authorized(header: str, root: Path, peer: str = "") -> tuple[str, int] | None:
+    """Web 登录走 AAA 本地用户（service-type http），与 SSH/Console 同一套口令、级别和锁定策略。
+    返回 (用户名, 级别)，失败返回 None。"""
+    token = ""
     for line in header.split("\r\n"):
         if line.lower().startswith("authorization: basic "):
-            return line.split(" ", 2)[-1].strip() == token
-    return False
+            token = line.split(" ", 2)[-1].strip()
+    if not token:
+        return None
+    key = hashlib.sha256(f"{root}|{token}".encode()).hexdigest()
+    hit = _AUTH_CACHE.get(key)
+    if hit and hit[2] > time.time():
+        return hit[0], hit[1]
+    try:
+        user, _, password = base64.b64decode(token).decode("utf-8").partition(":")
+    except Exception:  # noqa: BLE001
+        return None
+    from . import aaa
+
+    try:
+        users = (json.loads((root / "state.json").read_text(encoding="utf-8")).get("aaa") or {}).get("users") or {}
+    except (OSError, ValueError):
+        users = {}
+    if not users:
+        # 还没有任何本地用户（老版本、开局前）：退回 mgmt.password
+        u0, p0 = _creds(root)
+        if p0 and secrets.compare_digest(f"{user}:{password}", f"{u0}:{p0}"):
+            return user, 15
+        return None
+    res = aaa.authenticate(root, user, password, "http", peer=peer, via="HTTPS")
+    try:
+        from .oam import syslog
+
+        if not hit:
+            syslog(root, "notification" if res.ok else "warning", "HTTP",
+                   f"Web user login {'succeeded' if res.ok else 'failed'}. (UserName={user}, IpAddress={peer}"
+                   f"{'' if res.ok else ', Reason=' + res.reason})")
+    except Exception:  # noqa: BLE001
+        pass
+    if not res.ok:
+        _AUTH_CACHE.pop(key, None)
+        return None
+    if len(_AUTH_CACHE) > 256:
+        _AUTH_CACHE.clear()
+    _AUTH_CACHE[key] = (user, res.level, time.time() + AUTH_CACHE_SECONDS)
+    return user, res.level
 
 
-def _route(method: str, path: str, body: bytes, name: str, root: Path) -> tuple[int, str, str]:
+def _same_origin(header: str) -> bool:
+    """POST 防跨站：带 Origin 时必须与 Host 一致（浏览器会对跨站表单自动带上缓存的 Basic 认证）"""
+    origin = host = ""
+    for line in header.split("\r\n"):
+        low = line.lower()
+        if low.startswith("origin:"):
+            origin = line.split(":", 1)[1].strip()
+        elif low.startswith("host:"):
+            host = line.split(":", 1)[1].strip()
+    if not origin:
+        return True  # 非浏览器客户端（curl、脚本）不带 Origin
+    return origin.split("://", 1)[-1].rstrip("/") == host
+
+
+def _route(method: str, path: str, body: bytes, name: str, root: Path,
+           who: tuple[str, int] = ("admin", 15), peer: str = "") -> tuple[int, str, str]:
     if path in ("/", "/index.html") and method == "GET":
         return 200, _page(name, root), "text/html; charset=utf-8"
     if path == "/api/audit" and method == "GET":
@@ -273,7 +354,10 @@ def _route(method: str, path: str, body: bytes, name: str, root: Path) -> tuple[
         from .cli import attach
 
         script = body.decode("utf-8", errors="replace")
-        output = attach(name).run_lines(script.splitlines(), source="web")
+        sh = attach(name)
+        sh.user, sh.level = who  # 按登录用户的级别限制命令，与 SSH 一致
+        sh.source = f"web:{who[0]}@{peer}" if peer else f"web:{who[0]}"
+        output = sh.run_lines(script.splitlines(), source=sh.source)
         return 200, output, "text/plain; charset=utf-8"
     return 404, "not found", "text/plain; charset=utf-8"
 
@@ -281,6 +365,7 @@ def _route(method: str, path: str, body: bytes, name: str, root: Path) -> tuple[
 def _page(name: str, root: Path) -> str:
     alarms = (root / "alarms.json").read_text(encoding="utf-8") if (root / "alarms.json").exists() else "{}"
     audit = (root / "audit.log").read_text(encoding="utf-8")[-2000:] if (root / "audit.log").exists() else ""
+    alarms, audit, name = html.escape(alarms), html.escape(audit), html.escape(name)  # 防存储型 XSS
     return f"""<!DOCTYPE html>
 <html lang="zh-CN"><head><meta charset="utf-8"><title>{name}</title>
 <style>body{{font-family:sans-serif;margin:24px}} textarea{{width:100%;height:8rem}} pre{{background:#f4f4f4;padding:12px;white-space:pre-wrap}}</style>

@@ -76,7 +76,10 @@ def saved_config(node) -> str | None:
     p = node.root / "startup-config.json"
     if not p.exists():
         return None
-    return render_state(node, json.loads(p.read_text(encoding="utf-8")))
+    try:
+        return render_state(node, json.loads(p.read_text(encoding="utf-8")))
+    except ValueError:
+        return None  # 启动配置损坏：按没有启动配置处理（下次启动退回备份，见 startup.load_startup）
 
 
 def handle_user(shell, line: str) -> str | None:
@@ -93,10 +96,17 @@ def handle_user(shell, line: str) -> str | None:
         return "Warning: The current configuration is not the same as the next startup configuration file.\n" + \
                "\n".join(diff)
     if w == ["reset", "saved-configuration"]:
-        p = node.root / "startup-config.json"
-        if p.exists():
-            p.unlink()
-        return "Info: 启动配置已清除，下次启动按出厂配置（当前运行配置不受影响）"
+        def _reset() -> str:
+            for name in ("startup-config.json", "startup-config.json.bak"):
+                p = node.root / name
+                if p.exists():
+                    p.unlink()
+            return "Info: 启动配置已清除，下次启动按出厂配置（当前运行配置不受影响）"
+
+        if getattr(shell, "interactive", False):
+            return shell.ask("Warning: The action will delete the saved configuration in the device. "
+                             "The configuration will be erased to reconfigure. Continue? [Y/N]:", _reset)
+        return _reset()
     if w[:2] == ["startup", "saved-configuration"]:
         return "Info: 本设备只有一份启动配置（save 写入），无需指定文件"
     if w[:3] == ["reset", "counters", "interface"]:

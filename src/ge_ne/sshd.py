@@ -109,6 +109,40 @@ def _host_keys(root: Path) -> list:
     return keys
 
 
+def _mgmt(root: Path) -> dict:
+    try:
+        state = json.loads((root / "state.json").read_text(encoding="utf-8"))
+    except Exception:  # noqa: BLE001
+        return {}
+    return state.get("mgmt") or {}
+
+
+def _read_line(io, prompt: str, secret: bool = False) -> str:
+    """在 SSH 通道上读一行（口令不回显）。用于登录后修改初始口令。"""
+    io.write(prompt)
+    buf = ""
+    while True:
+        ch = io.getch()
+        if ch in ("\r", "\n"):
+            io.write("\r\n")
+            return buf
+        if ch == "\x03":
+            io.write("\r\n")
+            raise KeyboardInterrupt
+        if ch == "\x04" and not buf:
+            raise EOFError
+        if ch in ("\x7f", "\x08"):
+            if buf:
+                buf = buf[:-1]
+                if not secret:
+                    io.write("\b \b")
+            continue
+        if ch.isprintable():
+            buf += ch
+            if not secret:
+                io.write(ch)
+
+
 def _desired(root: Path) -> dict[int, dict]:
     """从配置算出应当监听的端口及各端口提供的服务"""
     try:
@@ -139,12 +173,25 @@ class _Server(paramiko.ServerInterface if paramiko else object):
         self.kind = ""
         self.event = threading.Event()
         self.exec_cmd = ""
+        self.auth = None
 
     def get_allowed_auths(self, username):
         return "password"
 
+    def get_banner(self):
+        """登录前提示（header login information），与华为一致在输入口令前显示"""
+        text = _mgmt(self.ctx.root).get("header", {}).get("login")
+        return ((text.replace("\n", "\r\n") + "\r\n"), "en-US") if text else (None, None)
+
     def check_auth_password(self, username, password):
-        r = aaa.authenticate(self.ctx.root, username, password, "ssh")
+        from . import lifecycle
+
+        if not lifecycle.is_ready(self.ctx.root):
+            # 与真实设备一致：系统还没起来（配置没恢复完）不接受登录，免得登进去看到半份配置
+            self.ctx.log(f"ssh login {username}@{self.peer} refused: system not ready")
+            return paramiko.AUTH_FAILED
+        r = aaa.authenticate(self.ctx.root, username, password, "ssh",
+                             peer=self.peer.rsplit(":", 1)[0], via="SSH")
         self.ctx.log(f"ssh login {username}@{self.peer} {'ok' if r.ok else 'fail: ' + r.reason}")
         try:
             from .oam import syslog
@@ -157,6 +204,7 @@ class _Server(paramiko.ServerInterface if paramiko else object):
         if r.ok:
             self.user = username
             self.level = r.level
+            self.auth = r
             return paramiko.AUTH_SUCCESSFUL
         return paramiko.AUTH_FAILED
 
@@ -292,10 +340,34 @@ class Manager:
                 chan.close()
                 return
             with self.lock:
-                sid = self.next_sid
-                self.next_sid += 1
-                self.sessions[sid] = {"id": sid, "type": srv.kind, "user": srv.user, "peer": peer, "port": port,
-                                      "since": time.strftime("%F %T"), "level": srv.level}
+                if srv.kind in ("cli", "exec"):
+                    vty_max = int(_mgmt(self.root).get("max_vty") or 5)
+                    vty_now = len([x for x in self.sessions.values() if x["type"] in ("cli", "exec")])
+                    if vty_now >= vty_max:
+                        busy = True
+                    else:
+                        busy = False
+                else:
+                    busy = False
+                if not busy:
+                    sid = self.next_sid
+                    self.next_sid += 1
+                    self.sessions[sid] = {"id": sid, "type": srv.kind, "user": srv.user, "peer": peer,
+                                          "port": port, "since": time.strftime("%F %T"), "level": srv.level,
+                                          "active": time.time()}
+            if busy:
+                # 与华为 user-interface maximum-vty 一致：VTY 满了拒绝新登录
+                self.log(f"session {peer} refused: VTY full ({vty_max})")
+                try:
+                    chan.sendall(f"Error: The number of VTY users has reached the maximum ({vty_max}). "
+                                 "Try again later.\r\n".encode())
+                    if srv.kind == "exec":
+                        chan.send_exit_status(1)
+                    chan.close()
+                except Exception:  # noqa: BLE001
+                    pass
+                return
+            srv.sid = sid
             self._dump()
             try:
                 if srv.kind == "netconf":
@@ -306,7 +378,7 @@ class Manager:
                 elif srv.kind == "exec":
                     self._exec(chan, srv)
                 else:
-                    self._cli(chan, srv)
+                    self._cli(chan, srv, sid)
             finally:
                 with self.lock:
                     self.sessions.pop(sid, None)
@@ -360,23 +432,46 @@ class Manager:
         chan.send_exit_status(rc)
         chan.close()
 
-    def _cli(self, chan, srv: _Server) -> None:
-        from .cli import VrpLineEditor
+    def _touch(self, sid: int) -> None:
+        with self.lock:
+            if sid in self.sessions:
+                self.sessions[sid]["active"] = time.time()
+        self._dump()
+
+    def _cli(self, chan, srv: _Server, sid: int = 0) -> None:
+        from .cli import VrpLineEditor, _change_initial_password
 
         sh = self._shell(srv)
+        sh.interactive = True  # save / reboot 等危险命令要 Y/N 确认
+        sh.session = ("vty", sid)
         idle = self._vty_idle()
         chan.settimeout(idle if idle else None)
         io = _ChanIO(chan)
-        io.write("\r\nInfo: The max number of VTY users is 5, the number of current VTY users online is "
-                 f"{len([x for x in self.sessions.values() if x['type'] == 'cli'])}.\r\n")
+        m = _mgmt(self.root)
+        io.write(f"\r\nInfo: The max number of VTY users is {int(m.get('max_vty') or 5)}, the number of current "
+                 f"VTY users online is {len([x for x in self.sessions.values() if x['type'] in ('cli', 'exec')])}.\r\n")
         from .oam import local_now
 
         io.write(f"      The current login time is {local_now(getattr(sh.node, 'oam', None)).strftime('%Y-%m-%d %H:%M:%S')}.\r\n")
+        if srv.auth is not None:
+            for ln in aaa.login_banner(srv.auth):
+                io.write(ln + "\r\n")
+            if srv.auth.must_change:
+                ok = _change_initial_password(
+                    sh, lambda q: _read_line(io, q), lambda q: _read_line(io, q, secret=True),
+                    lambda t: io.write(t.replace("\n", "\r\n") + "\r\n"))
+                if not ok:
+                    chan.close()
+                    return
+        shdr = (m.get("header") or {}).get("shell")
+        if shdr:
+            io.write(shdr.replace("\n", "\r\n") + "\r\n")
         editor = VrpLineEditor(sh, io)
         try:
             while True:
                 prompt = sh.prompt()
                 line = editor.read(prompt)
+                self._touch(sid)
                 res = sh.execute(line.strip(), source=sh.source)
                 if res == "__EXIT__":
                     break
@@ -385,7 +480,12 @@ class Manager:
 
                     res = align_caret(prompt, line, res)
                     io.write(res.replace("\n", "\r\n") + "\r\n")
-        except (EOFError, socket.timeout, OSError):
+        except socket.timeout:
+            try:
+                io.write("\r\nInfo: 空闲超时，已断开（user-interface vty 0 4 / idle-timeout 可调整）。\r\n")
+            except Exception:  # noqa: BLE001
+                pass
+        except (EOFError, KeyboardInterrupt, OSError):
             pass
         finally:
             try:

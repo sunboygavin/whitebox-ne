@@ -256,6 +256,13 @@ class Supervisor:
 
     def tick(self) -> None:
         now = time.time()
+        # 0. reboot 命令（necli/SSH 经 SIGUSR1 通知）：按启动配置整套重启
+        from .lifecycle import REBOOT_REQUEST
+
+        if REBOOT_REQUEST.get("pending"):
+            REBOOT_REQUEST["pending"] = False
+            self.cold_restart(REBOOT_REQUEST.get("why") or "reboot")
+            return
         # 1. VPP
         if not self.vpp.alive():
             self.vpp.last_exit = self.vpp.exit_text() or "gone"
@@ -503,7 +510,59 @@ class Supervisor:
             self.dirty_seen = m
 
     # ------------------------------------------------------------ 热重启
+    def _stop_children(self) -> None:
+        for c in self.frr:
+            if c.alive():
+                c.proc.terminate()
+        end = time.time() + 5
+        for c in self.frr:
+            if c.proc is not None:
+                try:
+                    c.proc.wait(max(0.1, end - time.time()))
+                except subprocess.TimeoutExpired:
+                    c.proc.kill()
+        if self.vpp.alive():
+            self.vpp.proc.kill()
+
+    def cold_restart(self, why: str) -> None:
+        """reboot：与设备重启一致，丢弃未保存的配置，按启动配置重新拉起整套网元（主程序原地 exec，PID 不变）"""
+        from . import lifecycle
+
+        lifecycle.mark(self.root, "rebooting", why)
+        self.note(f"reboot requested ({why}); restarting the whole NE from startup configuration")
+        try:
+            from .oam import syslog
+
+            syslog(self.root, "warning", "SYSTEM", f"The system is rebooting. (Reason={why})")
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            self.dump()
+        except Exception:  # noqa: BLE001
+            pass
+        rt = self.root / "runtime.json"
+        try:
+            data = json.loads(rt.read_text(encoding="utf-8"))
+            data["clean_stop"] = True  # 下次启动走启动配置（startup-config.json），不是运行配置
+            rt.write_text(json.dumps(data, indent=2), encoding="utf-8")
+        except (OSError, ValueError):
+            pass
+        rec = self.root / "recover-config.json"
+        if rec.exists():
+            rec.unlink()
+        self._stop_children()
+        sd_notify("STATUS=rebooting")
+        env = dict(os.environ)
+        for k in ("NE_RECOVER", "NE_RECOVER_TRY", "NE_FACTORY_RESET"):
+            env.pop(k, None)
+        sys.stdout.flush()
+        sys.stderr.flush()
+        os.execvpe(self.recover_argv[0], self.recover_argv, env)
+
     def hot_restart(self, why: str) -> None:
+        from . import lifecycle
+
+        lifecycle.mark(self.root, "restarting", why)
         self.vpp.restarts.append(time.time())
         try:
             self.dump()  # 新进程从 process.json 接上重启次数与事件
@@ -513,10 +572,12 @@ class Supervisor:
         try:
             cur = json.loads(state.read_text(encoding="utf-8"))
             cli = cur.get("applied_cli") or []
+            snap_aaa = cur.get("aaa")
         except (OSError, ValueError):
-            cli = []
+            cli, snap_aaa = [], None
         (self.root / "recover-config.json").write_text(
-            json.dumps({"profile": self.profile, "applied_cli": cli, "why": why, "time": time.strftime("%F %T")},
+            json.dumps({"profile": self.profile, "applied_cli": cli, "aaa": snap_aaa, "why": why,
+                        "time": time.strftime("%F %T")},
                        ensure_ascii=False), encoding="utf-8")
         self.alarm("ne-hot-restart", f"网元热重启：{why}")
         for c in self.frr:

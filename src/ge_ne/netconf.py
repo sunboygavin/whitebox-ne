@@ -1113,14 +1113,15 @@ class Session:
             return
         sh = self._shell()
         errors = []
-        sh.execute("system-view", source=f"netconf:{self.user}")
-        for c in cmds:
-            res = sh.execute(c, source=f"netconf:{self.user}")
-            if res and _is_error(res):
-                errors.append(f"{c}: {res.splitlines()[-1]}")
-                if error_option == "stop-on-error":
-                    break
-        sh.execute("return", source=f"netconf:{self.user}")
+        with sh.locked():  # 一个 edit-config 里的命令连续执行，不与其他会话交错
+            sh.execute("system-view", source=f"netconf:{self.user}")
+            for c in cmds:
+                res = sh.execute(c, source=f"netconf:{self.user}")
+                if res and _is_error(res):
+                    errors.append(f"{c}: {res.splitlines()[-1]}")
+                    if error_option == "stop-on-error":
+                        break
+            sh.execute("return", source=f"netconf:{self.user}")
         if errors:
             raise RpcError("operation-failed", "；".join(errors), info={"bad-element": "config"})
 

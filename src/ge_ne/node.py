@@ -154,8 +154,18 @@ class Node(Srv6EvpnMixin):
         """把当前运行配置写入启动配置。重启只恢复这一份。"""
         self.save()
         target = self.root / "startup-config.json"
-        target.write_text((self.root / "state.json").read_text(encoding="utf-8"), encoding="utf-8")
-        os.chmod(target, 0o640)
+        # 与真实设备一致：保存过程中掉电不能把启动配置写坏。先写临时文件再原子替换，上一份留作 .bak
+        tmp = target.with_name(f".startup-config.json.{os.getpid()}.tmp")
+        tmp.write_text((self.root / "state.json").read_text(encoding="utf-8"), encoding="utf-8")
+        os.chmod(tmp, 0o640)
+        with open(tmp, "rb") as fh:
+            os.fsync(fh.fileno())
+        if target.exists():
+            try:
+                os.replace(target, target.with_name("startup-config.json.bak"))
+            except OSError:
+                pass
+        os.replace(tmp, target)
         self.note("startup-config saved")
 
     def audit(self, source: str, command: str, result: str) -> None:

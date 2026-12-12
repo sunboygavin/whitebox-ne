@@ -80,6 +80,10 @@ def mgmt_defaults() -> dict:
         "ssh_port": 22,
         "netconf": {"enabled": False, "port": 0, "idle_timeout": 0},
         "vty": {"auth": "aaa", "protocol": "ssh", "idle_timeout": 600, "level": 0},
+        # Console（本机 necli 交互登录）：缺省不认证、15 级，与本设备原行为一致；可改为 aaa / password
+        "console": {"auth": "none", "level": 15, "idle_timeout": 600},
+        "max_vty": 5,
+        "header": {},
     }
 
 
@@ -99,10 +103,25 @@ def ensure_mgmt(node) -> dict:
 
 
 class AuthResult:
-    def __init__(self, ok: bool, level: int = 0, reason: str = ""):
+    def __init__(self, ok: bool, level: int = 0, reason: str = "", last: dict | None = None,
+                 failed_since: int = 0, must_change: bool = False):
         self.ok = ok
         self.level = level
         self.reason = reason
+        self.last = last  # 上一次成功登录 {"ts", "ip", "via"}，首次登录为 None
+        self.failed_since = failed_since  # 上次成功登录以来的失败次数
+        self.must_change = must_change  # 仍在用初始口令，登录后提示修改
+
+
+# 与华为 local-user wrong-password retry-interval 一致：retry-interval 分钟内连续失败 retry-time 次，
+# 锁定 block-time 分钟。缺省沿用本设备原来的 5 分钟内 5 次、锁 5 分钟。
+LOCK_DEFAULT = {"interval": 5, "times": LOCK_THRESHOLD, "block": LOCK_SECONDS // 60}
+
+
+def lock_policy(aaa_cfg: dict | None) -> dict:
+    pol = dict(LOCK_DEFAULT)
+    pol.update((aaa_cfg or {}).get("wrong_password") or {})
+    return pol
 
 
 def _fail_path(root: Path) -> Path:
@@ -118,12 +137,76 @@ def _fails(root: Path) -> dict:
 
 def _save_fails(root: Path, data: dict) -> None:
     p = _fail_path(root)
+    tmp = p.with_name(f".aaa-fail.json.{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(data), encoding="utf-8")
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, p)
+
+
+def locked_for(root: Path, user: str) -> int:
+    """用户还要锁定多少秒（0 表示没锁）"""
+    rec = _fails(root).get(user) or {}
+    return max(0, int(rec.get("until", 0) - time.time()))
+
+
+def unlock(root: Path, user: str) -> bool:
+    """local-user X state active 解锁（与华为一致）。返回原来是否处于锁定。"""
+    fails = _fails(root)
+    rec = fails.pop(user, None)
+    if rec is None:
+        return False
+    _save_fails(root, fails)
+    return rec.get("until", 0) > time.time()
+
+
+# ---- 登录记录：上次登录时间/地址、期间失败次数（登录后提示，与华为一致）----
+def _login_path(root: Path) -> Path:
+    return root / "aaa-login.json"
+
+
+def login_records(root: Path) -> dict:
+    try:
+        return json.loads(_login_path(root).read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+
+
+def _save_login(root: Path, data: dict) -> None:
+    p = _login_path(root)
+    tmp = p.with_name(f".aaa-login.json.{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, p)
+
+
+# ---- 初始口令：首次开局自动建的管理员口令，登录后提示修改 ----
+def _initial_path(root: Path) -> Path:
+    return root / "aaa-initial.json"
+
+
+def mark_initial(root: Path, user: str, stored_hash: str) -> None:
+    try:
+        data = json.loads(_initial_path(root).read_text(encoding="utf-8"))
+    except Exception:
+        data = {}
+    data[user] = stored_hash
+    p = _initial_path(root)
     p.write_text(json.dumps(data), encoding="utf-8")
     os.chmod(p, 0o600)
 
 
-def authenticate(root: Path, user: str, password: str, service: str) -> AuthResult:
-    """service: stelnet / snetconf / http。从磁盘读最新配置（会话进程与 CLI 进程分离）。"""
+def is_initial(root: Path, user: str, stored_hash: str) -> bool:
+    """口令密文与开局时记下的一致：还没改过初始口令（改过口令后密文必然不同，配置回放也不影响判断）"""
+    try:
+        data = json.loads(_initial_path(root).read_text(encoding="utf-8"))
+    except Exception:
+        return False
+    return bool(stored_hash) and data.get(user) == stored_hash
+
+
+def authenticate(root: Path, user: str, password: str, service: str, peer: str = "", via: str = "") -> AuthResult:
+    """service: stelnet / snetconf / http / terminal。从磁盘读最新配置（会话进程与 CLI 进程分离）。
+    peer/via 用于登录记录（来源地址、登录方式），可不填。"""
     try:
         state = json.loads((root / "state.json").read_text(encoding="utf-8"))
     except Exception:
@@ -131,11 +214,12 @@ def authenticate(root: Path, user: str, password: str, service: str) -> AuthResu
     aaa = state.get("aaa") or {}
     users = aaa.get("users") or {}
     u = users.get(user)
+    pol = lock_policy(aaa)
     fails = _fails(root)
-    rec = fails.get(user) or {"n": 0, "until": 0}
+    rec = fails.get(user) or {}
     now = time.time()
     if rec.get("until", 0) > now:
-        return AuthResult(False, reason="用户已被锁定")
+        return AuthResult(False, reason=f"用户已被锁定（还剩 {int(rec['until'] - now) // 60 + 1} 分钟）")
     ok = bool(u) and u.get("state", "active") == "active" and verify_password(password, u.get("hash", ""))
     if ok:
         need = "ssh" if service in ("stelnet", "snetconf") else service
@@ -148,13 +232,51 @@ def authenticate(root: Path, user: str, password: str, service: str) -> AuthResu
         if user in fails:
             fails.pop(user, None)
             _save_fails(root, fails)
-        return AuthResult(True, int(u.get("level", 0)))
-    rec["n"] = rec.get("n", 0) + 1
-    if rec["n"] >= LOCK_THRESHOLD:
-        rec = {"n": 0, "until": now + LOCK_SECONDS}
+        logins = login_records(root)
+        lr = logins.get(user) or {}
+        res = AuthResult(True, int(u.get("level", 0)), last=lr.get("last"),
+                         failed_since=int(lr.get("failed_since", 0)),
+                         must_change=is_initial(root, user, u.get("hash", "")))
+        logins[user] = {"last": {"ts": now, "ip": peer or "-", "via": via or service}, "failed_since": 0}
+        try:
+            _save_login(root, logins)
+        except OSError:
+            pass
+        return res
+    if u and u.get("state", "active") != "active" and verify_password(password, u.get("hash", "")):
+        return AuthResult(False, reason="用户已被阻塞（state block）")
+    window = float(pol["interval"]) * 60
+    times = [t for t in (rec.get("t") or []) if now - t < window] + [now]
+    if len(times) >= int(pol["times"]):
+        rec = {"t": [], "until": now + float(pol["block"]) * 60}
+    else:
+        rec = {"t": times, "until": 0}
     fails[user] = rec
     _save_fails(root, fails)
+    if u:
+        logins = login_records(root)
+        lr = logins.setdefault(user, {})
+        lr["failed_since"] = int(lr.get("failed_since", 0)) + 1
+        try:
+            _save_login(root, logins)
+        except OSError:
+            pass
+    if rec.get("until"):
+        return AuthResult(False, reason=f"用户名或口令错误，已连续失败 {pol['times']} 次，锁定 {pol['block']} 分钟")
     return AuthResult(False, reason="用户名或口令错误")
+
+
+def login_banner(res: AuthResult, tz_fmt=None) -> list[str]:
+    """登录成功后的提示（上次登录、期间失败次数），各登录方式共用"""
+    out = []
+    fmt = tz_fmt or (lambda ts: time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(ts)))
+    if res.last:
+        out.append(f"      The last login time is {fmt(res.last.get('ts', 0))} from {res.last.get('ip', '-')} "
+                   f"through {str(res.last.get('via', '-')).upper()}.")
+    if res.failed_since:
+        out.append(f"Warning: There {'has' if res.failed_since == 1 else 'have'} been {res.failed_since} "
+                   f"unsuccessful login attempt{'' if res.failed_since == 1 else 's'} since the last successful login.")
+    return out
 
 
 def level_allows(level: int, line: str, view: str) -> bool:

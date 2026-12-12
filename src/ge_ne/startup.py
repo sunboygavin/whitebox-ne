@@ -514,6 +514,45 @@ def _attach_phys(backend: LiveBackend) -> str:
     return f"phys-{drv}"
 
 
+def _install_reboot_handler() -> None:
+    """reboot 命令给主程序发 SIGUSR1：主循环看到后按启动配置整套重启（不是热重启，未保存的配置丢弃）。
+    启动阶段就装好，免得信号在 Supervisor 接管前到达时按缺省动作把主程序杀掉。"""
+    # 标志放在 lifecycle 模块里：本模块以 python -m 运行时是 __main__，Supervisor 再 import 会是另一份
+    from .lifecycle import REBOOT_REQUEST
+
+    def _on_usr1(signum, frame):  # noqa: ARG001
+        REBOOT_REQUEST["pending"] = True
+        REBOOT_REQUEST["why"] = "reboot command"
+
+    signal.signal(signal.SIGUSR1, _on_usr1)
+
+
+def load_startup(root: Path, node=None) -> dict:
+    """读启动配置。文件损坏（保存时掉电等）时退回上一份 startup-config.json.bak 并告警，都坏了按出厂配置起，
+    不能让网元因为一个坏文件反复启动失败。"""
+    for name in ("startup-config.json", "startup-config.json.bak"):
+        p = root / name
+        if not p.exists():
+            continue
+        try:
+            data = json.loads(p.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            if node is not None:
+                node.raise_alarm("startup-config-corrupt", f"启动配置 {p.name} 损坏，已尝试上一份备份")
+            continue
+        if name.endswith(".bak") and node is not None:
+            node.raise_alarm("startup-config-corrupt", "启动配置损坏，已按上一次保存的备份恢复，请检查后重新 save")
+        return data
+    return {}
+
+
+def request_reboot(name: str) -> str:
+    """兼容旧调用：按网元名通知重启。见 lifecycle.request_reboot。"""
+    from . import lifecycle
+
+    return lifecycle.request_reboot(lifecycle.root_of(name))
+
+
 def start(profile_name: str, name: str, foreground: bool) -> None:
     if os.geteuid() != 0:
         raise SystemExit("启动网元需要 root（容器内默认 root，宿主机请用 sudo）")
@@ -524,6 +563,12 @@ def start(profile_name: str, name: str, foreground: bool) -> None:
     log_dir.mkdir(parents=True, exist_ok=True)
     Path("/run/vpp").mkdir(parents=True, exist_ok=True)
     Path("/var/run/frr").mkdir(parents=True, exist_ok=True)
+    from . import lifecycle
+
+    # 从这一刻起 necli / SSH / Web 看到的是“正在启动”，配置恢复完成前不放人登录（与真实设备一致）
+    lifecycle.mark(root, "starting", "拉起转发面")
+    if foreground:
+        _install_reboot_handler()
     subprocess.run(["sysctl", "-w", "net.ipv4.ip_forward=1"], capture_output=True)
     subprocess.run(["sysctl", "-w", "net.ipv6.conf.all.forwarding=1"], capture_output=True)
     subprocess.run(["ip", "link", "set", "lo", "up"], check=False)
@@ -614,18 +659,23 @@ def start(profile_name: str, name: str, foreground: bool) -> None:
     cmds = bootstrap_lines(profile.name, datapath)
     recover_file = root / "recover-config.json"
     source = "startup"
+    snap_aaa = None  # 恢复来源里的本地用户快照：回放后对一遍，旧版本没进配置记录的用户补回来
+    saved = {}
     if os.environ.get("NE_FACTORY_RESET") != "1" and startup_file.exists():
-        saved = json.loads(startup_file.read_text(encoding="utf-8"))
+        saved = load_startup(root, node)
         if saved.get("profile") == profile.name and saved.get("applied_cli"):
             cmds = list(saved["applied_cli"])
+            snap_aaa = saved.get("aaa")
             restored = True
     # 进程级恢复（不是开机）：用运行配置而不是启动配置，未保存的配置不丢
     # 恢厂只对"首次启动"有效：热重启/异常退出后的恢复一律按运行配置（否则带着 NE_FACTORY_RESET=1 的环境
     # 热重启会把配置全丢）
     if os.environ.get("NE_FACTORY_RESET") != "1" or os.environ.get("NE_RECOVER") == "1":
-        run_cli = None
+        run_cli, run_aaa = None, None
         if os.environ.get("NE_RECOVER") == "1" and recover_file.exists():
-            run_cli = json.loads(recover_file.read_text(encoding="utf-8")).get("applied_cli")
+            _rec = json.loads(recover_file.read_text(encoding="utf-8"))
+            run_cli = _rec.get("applied_cli")
+            run_aaa = _rec.get("aaa")
             source = "recover(hot-restart)"
         elif prev_rt.get("boot_id") == boot_id() and prev_rt.get("clean_stop") is False \
                 and (root / "state.json").exists():
@@ -633,13 +683,21 @@ def start(profile_name: str, name: str, foreground: bool) -> None:
                 st = json.loads((root / "state.json").read_text(encoding="utf-8"))
                 if st.get("profile") == profile.name:
                     run_cli = st.get("applied_cli")
+                    run_aaa = st.get("aaa")
                     source = "recover(unclean-exit)"
             except ValueError:
                 pass
         if run_cli:
             cmds = list(run_cli)
+            snap_aaa = run_aaa or snap_aaa
             restored = True
-    text = shell.run_lines(cmds, source="startup")
+    total = len([c for c in cmds if c.strip() and not c.strip().startswith(("#", "!"))])
+    lifecycle.mark(root, "restoring", f"0/{total}（{source if restored else 'factory'}）")
+
+    def _progress(done: int) -> None:
+        lifecycle.mark(root, "restoring", f"{done}/{total}（{source if restored else 'factory'}）")
+
+    text = shell.run_lines(cmds, source="startup", progress=_progress)
     (log_dir / "bootstrap.log").write_text(text or "", encoding="utf-8")
     errors = [ln for ln in (text or "").splitlines() if ln.startswith("Error:")]
     if errors:
@@ -663,12 +721,25 @@ def start(profile_name: str, name: str, foreground: bool) -> None:
         node.backend.frr_set(f"hostname {node.sysname}")
     except Exception:
         pass
-    from .mgmtcli import bootstrap_admin
+    from .mgmtcli import bootstrap_admin, restore_missing_users
+
+    if restored:
+        back = restore_missing_users(node, snap_aaa)
+        if back:
+            node.note(f"restored local-user not in applied_cli: {', '.join(back)}")
 
     # 没有任何本地用户时，用 mgmt.user / mgmt.password 建 15 级管理员（SSH/NETCONF/Web 共用）
     if bootstrap_admin(node, (root / "mgmt.user").read_text(encoding="utf-8").strip(),
                        (root / "mgmt.password").read_text(encoding="utf-8").strip()):
         node.note("bootstrap local-user from mgmt.password")
+    # 融合：从这里起本网元只有这一份运行配置。SSH/NETCONF/Web/SNMP 在本进程里共享它，necli 经管理通道接进来
+    from . import hub
+
+    _hub = hub.register(name, node)
+    try:
+        hub.serve(_hub)
+    except OSError as exc:
+        node.raise_alarm("mgmt-bus-fail", f"管理通道建立失败：{exc}；necli 将退回直接读写配置")
     start_background(name, root, profile.name, profile.is_security)
     pw = (root / "mgmt.password").read_text(encoding="utf-8").strip()
     user = (root / "mgmt.user").read_text(encoding="utf-8").strip()
@@ -677,6 +748,17 @@ def start(profile_name: str, name: str, foreground: bool) -> None:
     print(f"mgmt https://0.0.0.0:{web_port()} user={user} password_file={root / 'mgmt.password'}")
     del pw
     print(f"started {name} profile={profile.name} vpp={sock} frr=-N {name}", flush=True)
+    restored_note = f"{len(cmds)} 条配置，{len(errors)} 条失败" if errors else f"{len(cmds)} 条配置"
+    lifecycle.mark(root, "ready", f"配置已恢复（{source if restored else 'factory'}，{restored_note}）")
+    node.note(f"NE ready: config recovered from {source if restored else 'factory'}")
+    try:
+        from .oam import syslog
+
+        syslog(root, "notification", "SYSTEM",
+               f"The system is ready. (ConfigSource={source if restored else 'factory'}, Commands={len(cmds)}, "
+               f"Failed={len(errors)})")
+    except Exception:  # noqa: BLE001
+        pass
     if not foreground:
         return
     from .supervisor import Supervisor
@@ -738,7 +820,11 @@ def _kill_leftovers(name: str) -> None:
 
 
 def stop(name: str) -> None:
+    from . import lifecycle
+
     root = Path("/var/lib/whitebox") / name
+    if root.exists():
+        lifecycle.mark(root, "stopping")
     runtime_path = root / "runtime.json"
     if runtime_path.exists():
         runtime = json.loads(runtime_path.read_text(encoding="utf-8"))
@@ -774,6 +860,12 @@ def stop(name: str) -> None:
     # 只有在宿主机命名空间里才能删除 netns。容器里跳过。
     if os.environ.get("NE_IN_CONTAINER") != "1":
         subprocess.run(["ip", "netns", "del", netns], check=False)
+    if root.exists():
+        lifecycle.mark(root, "stopped", "正常停止", pid=0)
+        try:
+            (root / "mgmt.sock").unlink()  # 管理通道随主程序消失
+        except FileNotFoundError:
+            pass
     print(f"stopped {name}")
 
 
@@ -800,6 +892,9 @@ def main(argv: list[str] | None = None) -> int:
             delay = min(60, 5 * n)
             root = Path("/var/lib/whitebox") / name
             _raise_alarm_file(root, "ne-start-fail", f"网元启动失败（第 {n} 次），{delay} 秒后重试：{exc}"[:500])
+            from . import lifecycle
+
+            lifecycle.mark(root, "starting", f"启动失败（第 {n} 次），{delay} 秒后重试")
             print(f"启动失败（第 {n} 次），{delay} 秒后重试：{exc}", flush=True)
             _kill_leftovers(name)
             time.sleep(delay)

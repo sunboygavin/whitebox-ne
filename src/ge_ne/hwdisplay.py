@@ -110,6 +110,12 @@ def _dur(sec: float) -> str:
 
 
 def _ne_start(node) -> float:
+    """网元本次启动的时刻（reboot 后重新计时；热重启、进程拉起不清零）"""
+    from . import lifecycle
+
+    started = lifecycle.read(node.root).get("started")
+    if started:
+        return float(started)
     p = node.root / "runtime.json"
     try:
         return p.stat().st_mtime

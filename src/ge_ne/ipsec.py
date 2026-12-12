@@ -1337,6 +1337,12 @@ class IpsecService:
                 if v.get("kind") == "tunnel" and (v.get("tunnel") or {}).get("profile")}
         if not tuns:
             return
+        from . import hub
+
+        with hub.locked(self.name):  # 与命令行会话串行：先总线锁，再 IPsec 文件锁（与命令行同序，不会死锁）
+            self._tick(tuns)
+
+    def _tick(self, tuns: dict) -> None:
         node = self._node()
         # VPP 里 profile/隧道接口不见了（VPP 被重启、手工删除）：按配置重下，不等协商失败
         with _Lock(node):

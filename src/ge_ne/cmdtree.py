@@ -70,6 +70,7 @@ KW_HELP = {
     "display": "显示信息",
     "system-view": "进入系统视图",
     "save": "保存当前配置为启动配置",
+    "reboot": "重启网元（按启动配置恢复，未保存的配置丢失）",
     "quit": "退出当前视图",
     "return": "返回用户视图",
     "undo": "取消当前配置",
@@ -590,6 +591,7 @@ COMMON = [
 USER = [
     "system-view",
     "save",
+    "reboot",
     "screen-length 0 [ temporary ]",
     "diagnose apn inject <STRING>",
     "diagnose ifit flow <STRING> [ count <1-1000> ]",
@@ -772,6 +774,7 @@ VIEWS: dict[str, list[str]] = {
     "system": SYSTEM,
     "aaa": _mgmtcli.AAA_PATTERNS,
     "ui-vty": _mgmtcli.VTY_PATTERNS,
+    "ui-con": _mgmtcli.CONSOLE_PATTERNS,
     "netconf": _mgmtcli.NETCONF_PATTERNS,
     "interface": INTERFACE,
     "ospf": OSPF,
