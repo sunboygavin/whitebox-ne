@@ -4,7 +4,7 @@
 | --- | --- |
 | 测试日期 | 2026-12-11 15:22–16:27（GMT+8） |
 | 被测软件 | whitebox-ne 1.0.0（commit `c14984c`），合一模式（FRR 8.4.4 + VPP 26.10 + cpbridge 插件） |
-| 测试对象 | 192.168.6.220（虚机 A）、192.168.6.221（虚机 B），均为 **aarch64** |
+| 测试对象 | <虚机A内网IP>（虚机 A）、<虚机B内网IP>（虚机 B），均为 **aarch64** |
 | 测试内容 | arm64 离线包安装、单机三网元 BE/TE 自测、双机 L3EVPN over SRv6 BE/TE 打流、TE 故障回退 |
 | 总体结论 | **PASS**：两机单机自测各 34/0；双机 BE/TE 双向打流、抓包、故障回退全部通过；测试前修复 3 个环境/代码问题（见第二章） |
 
@@ -17,7 +17,7 @@
 | 架构 / 系统 | aarch64 / Ubuntu 24.04.3 LTS | 同左 |
 | 内核 | 6.8.0-71-generic | 同左 |
 | 内存 / CPU | 31G / 8 核 | 31G / 8 核 |
-| 管理 IP | 192.168.6.220 | 192.168.6.221 |
+| 管理 IP | <虚机A内网IP> | <虚机B内网IP> |
 | Docker | 29.1.3（本轮未用，走宿主机直装） | 29.1.3 |
 | 安装方式 | arm64 离线包 `install.sh host` | 同左 |
 
@@ -82,7 +82,7 @@ cd whitebox-ne-offline-1.0.0-arm64
 ### 5.1 拓扑与编址
 
 ```
-   虚机 A（192.168.6.220）              虚机 B（192.168.6.221）
+   虚机 A（<虚机A内网IP>）              虚机 B（<虚机B内网IP>）
  CE1 ── PE1 ═ link1 ═ P ══ link2（gretap 跨机隧道）══ PE2 ── CE2
 10.10.1.10                                              10.20.1.10
 ```
@@ -241,20 +241,20 @@ IP6 2001:db8:ff::3 > 2001:db8:a:0:100::: RT6 (segleft=0,
 
 | 项 | 值 |
 | --- | --- |
-| 虚机 A（PE1 / P） | `192.168.6.220` |
-| 虚机 B（PE2） | `192.168.6.221` |
+| 虚机 A（PE1 / P） | `<虚机A内网IP>` |
+| 虚机 B（PE2） | `<虚机B内网IP>` |
 | 账号 / 密码 | `root` / （内网交接单提供，不写入代码库） |
 | 认证 | SSH 密码认证，22 端口开放 |
 
 ```bash
 # 交互式（提示输密码）
-ssh -o StrictHostKeyChecking=no root@192.168.6.220
-ssh -o StrictHostKeyChecking=no root@192.168.6.221
+ssh -o StrictHostKeyChecking=no root@<虚机A内网IP>
+ssh -o StrictHostKeyChecking=no root@<虚机B内网IP>
 
 # 本地免交互执行单条命令（macOS 自带 expect，无 sshpass）
-expect /tmp/wb_rex.exp 192.168.6.220 'vtysh -N pe1 -c "show bgp l2vpn evpn"'
+expect /tmp/wb_rex.exp <虚机A内网IP> 'vtysh -N pe1 -c "show bgp l2vpn evpn"'
 
-# 配免密（可选）：ssh-copy-id root@192.168.6.220 后直接 ssh
+# 配免密（可选）：ssh-copy-id root@<虚机A内网IP> 后直接 ssh
 ```
 
 #### 9.1.1 登录网元（第二层，与登录设备不是一回事）
