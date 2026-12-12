@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import socket
 import sys
 import tempfile
 import unittest
@@ -13,7 +14,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 from ge_ne import gm
 from ge_ne.backend import DryBackend
 from ge_ne.bootstrap import lines
-from ge_ne.cli import Shell
+from ge_ne.cli import NeStoppedError, Shell, attach, ne_alive
 from ge_ne.engine import AclRule, ApnInstance, DataEngine, IfitInstance
 from ge_ne.node import Node
 from ge_ne.profile import (
@@ -361,6 +362,70 @@ class SpecTest(unittest.TestCase):
                 self.assertIn(mod, security.enabled, row)
         self.assertEqual(SID_CAPACITY, 128)
         self.assertGreaterEqual(APN_CAPACITY, 1024)
+
+
+class CliAttachTest(unittest.TestCase):
+    def test_dead_ne_is_rejected_without_offline(self):
+        with self.assertRaises(NeStoppedError):
+            attach("__no_such_ne__")
+
+    def test_ne_alive_uses_socket_not_pid(self):
+        self.assertFalse(ne_alive({"vpp_sock": "", "frr": "__no_such_inst__"}))
+        # 容器内 PID（如 supervisor_pid=1）不能作为判活依据
+        self.assertFalse(ne_alive({"vpp_sock": "/tmp/__no_sock__.sock", "frr": "__no_such_inst__",
+                                   "supervisor_pid": 1, "vpp_pid": 10}))
+        d = tempfile.mkdtemp()
+        sock_path = str(Path(d) / "vpp.sock")
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        srv.bind(sock_path)
+        srv.listen(1)
+        try:
+            self.assertTrue(ne_alive({"vpp_sock": sock_path, "frr": "__no_such_inst__"}))
+        finally:
+            srv.close()
+
+
+class LifecycleContainerTest(unittest.TestCase):
+    """容器网元从宿主机看：PID 是容器内编号，按 socket 判活（合入 2a25ae6 的判活思路）"""
+
+    def _root(self, netns, sock):
+        import json as _j
+
+        d = Path(tempfile.mkdtemp())
+        (d / "runtime.json").write_text(_j.dumps({"netns": netns, "vpp_sock": sock, "frr": "__none__",
+                                                  "supervisor_pid": 1}))
+        (d / "lifecycle.json").write_text(_j.dumps({"phase": "ready", "pid": 1}))
+        return d
+
+    def test_container_ne_alive_by_socket(self):
+        from ge_ne import lifecycle
+
+        d = tempfile.mkdtemp()
+        sock_path = str(Path(d) / "vpp.sock")
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        srv.bind(sock_path)
+        srv.listen(1)
+        try:
+            self.assertEqual(lifecycle.state(self._root(None, sock_path))["phase"], "ready")
+            # 宿主机网元（有 netns）仍按 PID 判：PID 1 不是网元主程序 → 已停止
+            self.assertEqual(lifecycle.state(self._root("cpe1", sock_path))["phase"], "stopped")
+        finally:
+            srv.close()
+        self.assertEqual(lifecycle.state(self._root(None, sock_path))["phase"], "stopped")
+
+    def test_offline_attach_is_read_only(self):
+        import json as _j
+        from unittest import mock
+
+        root = Path(tempfile.mkdtemp())
+        (root / "runtime.json").write_text(_j.dumps({"netns": None, "profile": "routing", "frr": "__none__",
+                                                     "vpp_sock": "/tmp/__no_sock__", "datapath": "cpbridge"}))
+        with mock.patch("ge_ne.lifecycle.root_of", return_value=root):
+            sh = attach("offline-x", offline=True)
+        self.assertTrue(getattr(sh, "offline", False))
+        self.assertIn("sysname", sh.execute("display current-configuration"))
+        out = sh.execute("system-view")
+        self.assertTrue(out.startswith("Error"), out)
 
 
 class CliDryTest(unittest.TestCase):

@@ -104,6 +104,42 @@ def pid_alive(pid) -> bool:
     return b"ge_ne" in cmd or b"startup" in cmd
 
 
+def sock_reachable(path: str | None, timeout: float = 0.5) -> bool:
+    if not path:
+        return False
+    import socket
+
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sk:
+            sk.settimeout(timeout)
+            sk.connect(path)
+        return True
+    except OSError:
+        return False
+
+
+def runtime_sockets_alive(runtime: dict) -> bool:
+    """转发面控制 socket 或路由协议 vty 任一可连 => 网元在跑"""
+    import glob
+
+    if sock_reachable(runtime.get("vpp_sock")):
+        return True
+    inst = runtime.get("frr") or ""
+    return bool(inst) and any(sock_reachable(p) for p in glob.glob(f"/var/run/frr/{inst}/*.vty"))
+
+
+def _container_alive(root: Path) -> bool:
+    """容器网元从宿主机看：记录的 PID 是容器内编号（主程序常为 1），在宿主机上对应无关进程，
+    不能用来判活；改看网元的 socket 是否可连。只对容器网元（runtime.json 里 netns 为空）这样判断。"""
+    try:
+        rt = json.loads((Path(root) / "runtime.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    if rt.get("netns") or os.environ.get("NE_IN_CONTAINER") == "1":
+        return False
+    return runtime_sockets_alive(rt)
+
+
 def state(root: Path) -> dict:
     """返回 {"phase", "detail", "text", "pid", "since", "started"}。phase 为上面列出的值之一或 absent。"""
     root = Path(root)
@@ -116,7 +152,8 @@ def state(root: Path) -> dict:
             rt = {}
         if not rt:
             phase = "absent"
-        elif rt.get("supervisor_pid") and pid_alive(rt.get("supervisor_pid")) and not rt.get("clean_stop"):
+        elif rt.get("supervisor_pid") and not rt.get("clean_stop") and (
+                pid_alive(rt.get("supervisor_pid")) or _container_alive(root)):
             phase = "ready"
         else:
             phase = "stopped"
@@ -124,7 +161,7 @@ def state(root: Path) -> dict:
                 "since": None, "started": None}
     phase = cur.get("phase") or "stopped"
     detail = cur.get("detail") or ""
-    if phase != "stopped" and not pid_alive(cur.get("pid")):
+    if phase != "stopped" and not pid_alive(cur.get("pid")) and not _container_alive(root):
         detail = f"主程序已退出（最后阶段：{TEXT.get(phase, phase)}）"
         phase = "stopped"
     return {"phase": phase, "detail": detail, "text": TEXT.get(phase, phase), "pid": cur.get("pid"),

@@ -1768,31 +1768,58 @@ def _config_blocks(text: str) -> list[list[str]]:
     return blocks
 
 
-def attach(name: str):
+class NeStoppedError(RuntimeError):
+    """网元已停止：状态文件残留但底层进程不在。"""
+
+
+def _sock_reachable(path: str | None, timeout: float = 0.5) -> bool:
+    from .lifecycle import sock_reachable
+
+    return sock_reachable(path, timeout)
+
+
+def ne_alive(runtime: dict) -> bool:
+    """VPP 控制 socket 或 FRR vty 任一可连 => 网元在跑。
+
+    不能只用 runtime.json 里的 PID 判活：Docker 方案的 PID 是容器内编号
+    （supervisor_pid=1 / vpp_pid=10），在宿主机上对应 systemd 等无关进程。
+    """
+    from .lifecycle import runtime_sockets_alive
+
+    return runtime_sockets_alive(runtime)
+
+
+def attach(name: str, *, offline: bool = False):
     """接到网元上开一个会话。
 
     - 在主程序里（SSH/NETCONF/Web/SNMP/IPsec）：共享主程序唯一的运行配置（hub）
     - 在主程序外（necli）：经管理通道把命令交给主程序执行
     - 主程序是不带管理通道的旧版本：退回直接读写配置（多人同时配置可能互相覆盖，necli 会提示）
+    - offline=True：网元已停止时只读查看残留配置（necli --offline），不经管理通道、不能改配置
     """
     from . import hub
     from .lifecycle import root_of
 
+    root = root_of(name)
+    if offline:
+        return attach_direct(name, root, readonly=True)
     h = hub.get(name)
     if h is not None:
         return h.shell()
-    root = root_of(name)
     remote = hub.connect(root)
     if remote is not None:
         return remote
     return attach_direct(name, root)
 
 
-def attach_direct(name: str, root: Path | None = None) -> Shell:
+def attach_direct(name: str, root: Path | None = None, readonly: bool = False) -> Shell:
     from .lifecycle import root_of
 
     root = root or root_of(name)
-    runtime = json.loads((root / "runtime.json").read_text(encoding="utf-8"))
+    try:
+        runtime = json.loads((root / "runtime.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise NeStoppedError(f"网元 {name} 没有有效状态文件（{exc}）") from exc
     # 命令进程通常在宿主机，IP 配置要进网元 netns；容器内 netns 为空。
     inside = os.environ.get("NE_INSIDE") == "1" or os.environ.get("NE_IN_CONTAINER") == "1"
     netns = None if inside else runtime.get("netns")
@@ -1800,7 +1827,11 @@ def attach_direct(name: str, root: Path | None = None) -> Shell:
     backend = LiveBackend(netns, runtime["frr"], runtime["vpp_sock"], runtime.get("datapath", "legacy"))
     node = Node(profile, backend, str(root))
     node.load()
-    return Shell(node)
+    sh = Shell(node)
+    if readonly:
+        sh.level = 1  # 只读：与 1 级用户相同，只能 display，任何配置/保存/重启都拒绝
+        sh.offline = True
+    return sh
 
 
 class _TtyIO:
@@ -2122,17 +2153,26 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--wait", type=float, default=float(os.environ.get("NE_CLI_WAIT", "600")),
                         help="网元正在启动时最多等多少秒再登录（缺省 600；0 表示不等，直接报未就绪）")
     parser.add_argument("--no-wait", action="store_true", help="同 --wait 0")
+    parser.add_argument("--offline", action="store_true",
+                        help="网元已停止时仅查看残留配置（只读；不下发、不探测底层）")
     args = parser.parse_args(argv)
     tty = sys.stdin.isatty() and not args.cmds and not args.file
-    rc = _gate(args.name, 0 if args.no_wait else args.wait, sys.stderr.isatty())
+    rc = 0 if args.offline else _gate(args.name, 0 if args.no_wait else args.wait, sys.stderr.isatty())
     if rc:
+        if rc == 1:
+            print(f"Info: 网元停止时可只读查看残留配置：necli --name {args.name} --offline", file=sys.stderr)
         return rc
     try:
-        shell = attach(args.name)
+        shell = attach(args.name, offline=args.offline)
     except Exception as exc:  # noqa: BLE001
-        print(f"Error: 连接网元 {args.name} 失败：{exc}。确认网元已启动（systemctl status whitebox-ne@{args.name}）")
+        if isinstance(exc, NeStoppedError):
+            print(f"Error: 连接网元 {args.name} 失败：{exc}")
+        else:
+            print(f"Error: 连接网元 {args.name} 失败：{exc}。确认网元已启动（systemctl status whitebox-ne@{args.name}）")
         return 1
-    if not getattr(shell, "remote", False):
+    if args.offline:
+        print("Info: 离线只读模式：只能 display 查看残留配置，不能修改。", file=sys.stderr)
+    elif not getattr(shell, "remote", False):
         print("Warning: 网元主程序没有提供管理通道（版本较旧，重启网元后生效），本次直接读写配置；"
               "此时多人同时配置可能互相覆盖。", file=sys.stderr)
     try:
