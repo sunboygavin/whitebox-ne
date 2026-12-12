@@ -142,6 +142,37 @@ def handle_user(shell, line: str) -> str | None:
     return None
 
 
+def process_text(node, internal: bool) -> str:
+    """网元进程表。默认按网元模块显示；internal=True（diagnose 视图）显示组件进程名"""
+    from . import facade
+
+    try:
+        data = json.loads((node.root / "process.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return "Info: 主程序状态不可读（网元未以 --foreground 方式由主程序托管？）"
+    head = "Component" if internal else "Module"
+    rows = [f"Supervisor PID {data.get('supervisor_pid')}  since {data.get('since')}  updated {data.get('updated')}", "",
+            f"{head:<12} {'Description':<14} PID      State       Uptime(s)  Restarts  Restarts(5min)  LastExit",
+            "-" * 100]
+    import unicodedata
+
+    def _pad(text: str, width: int) -> str:  # 中文占两列，按显示宽度补齐
+        w = sum(2 if unicodedata.east_asian_width(ch) in "WF" else 1 for ch in text)
+        return text + " " * max(1, width - w)
+
+    for c in data.get("children") or []:
+        name = c["name"] if internal else facade.module(c["name"])
+        rows.append(f"{name:<12} {_pad(facade.MODULES.get(c['name'], ('', '-'))[1] or '-', 15)}{str(c.get('pid') or '-'):<8} "
+                    f"{c['state']:<11} {c['uptime']:<10} {c['restarts']:<9} {c['restarts_5min']:<15} "
+                    f"{c.get('last_exit') or '-'}")
+    rows.append("")
+    rows += [f"{_pad(t['name'], 17)}{t['state']}" for t in data.get("threads") or []]
+    if data.get("events"):
+        ev = data["events"][-10:]
+        rows += ["", "Recent events:"] + [f"  {e if internal else facade.plane_words(e)}" for e in ev]
+    return "\n".join(rows)
+
+
 def _errors(node, pat: str) -> list[tuple[int, str, str]]:
     out = []
     for line in node.backend.vpp("show errors").splitlines():
@@ -171,27 +202,7 @@ def handle_display(shell, what: str) -> str | None:
     if not w:
         return None
     if w == ["process"]:
-        try:
-            data = json.loads((node.root / "process.json").read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            return "Info: 主程序状态不可读（网元未以 --foreground 方式由主程序托管？）"
-        rows = [f"Supervisor PID {data.get('supervisor_pid')}  since {data.get('since')}  updated {data.get('updated')}", "",
-                "Process      PID      State       Uptime(s)  Restarts  Restarts(5min)  LastExit",
-                "-" * 86]
-        for c in data.get("children") or []:
-            rows.append(f"{c['name']:<12} {str(c.get('pid') or '-'):<8} {c['state']:<11} {c['uptime']:<10} "
-                        f"{c['restarts']:<9} {c['restarts_5min']:<15} {c.get('last_exit') or '-'}")
-        rows.append("")
-        import unicodedata
-
-        def _pad(text: str, width: int) -> str:  # 中文占两列，按显示宽度补齐
-            w = sum(2 if unicodedata.east_asian_width(ch) in "WF" else 1 for ch in text)
-            return text + " " * max(1, width - w)
-
-        rows += [f"{_pad(t['name'], 17)}{t['state']}" for t in data.get("threads") or []]
-        if data.get("events"):
-            rows += ["", "Recent events:"] + [f"  {e}" for e in data["events"][-10:]]
-        return "\n".join(rows)
+        return process_text(node, internal=False)
     if w == ["startup"]:
         p = node.root / "startup-config.json"
         st = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(p.stat().st_mtime)) if p.exists() else "-"
@@ -220,7 +231,8 @@ def handle_display(shell, what: str) -> str | None:
                     "display ssh server status", "display netconf session", "display snmp-agent sys-info",
                     "display ntp-service status", "display logbuffer size 50", "display current-configuration"):
             parts.append(f"===============display {cmd[8:]}===============\n{shell.execute(cmd, source='diag')}")
-        parts.append(f"===============dataplane===============\n{b.vpp('show errors')}\n{b.vpp('show hardware-interfaces')}")
+        fwd = [f"  {'Count':>12}  {'Node':<28} Reason"] + [f"  {c:>12}  {n_:<28} {r}" for c, n_, r in _errors(node, r".")]
+        parts.append("===============forwarding statistics===============\n" + "\n".join(fwd))
         text = "\n\n".join(parts)
         if len(w) > 1:
             fname = os.path.basename(w[1])
@@ -291,13 +303,16 @@ def handle_display(shell, what: str) -> str | None:
     if w[:3] == ["segment-routing", "ipv6", "local-sid"] and len(w) > 3:
         beh = {"end": "End", "end-dt4": "End.DT4", "end-dt6": "End.DT6", "end-x": "End.X"}[w[3]]
         full = shell.execute("display segment-routing ipv6 local-sid", source="internal")
-        table = full.split("---- VPP ----")[0].splitlines()
+        table = full.splitlines()
         rows = [l for l in table[3:] if re.search(rf"\s{re.escape(beh)}\s", l + " ")]
         if not rows:
             return f"Info: 没有 {beh} 类型的 Local SID"
+        if "forwarding" in w:  # 转发模块里是否已下发，按网元自己的列显示
+            fwd = b.vpp("show sr localsids")
+            rows = [f"{r}  {'Installed' if r.split() and r.split()[0].split('/')[0] in fwd else 'Not-installed'}"
+                    for r in rows]
+            table = table[:2] + [table[2] + "  Forwarding"] + table[3:]
         out = table[:3] + rows + [f"Total SID(s): {len(rows)}"]
-        if "forwarding" in w:
-            out.append(b.vpp("show sr localsids"))
         return "\n".join(out)
     if w[0] == "fib" or w[:2] == ["ipv6", "fib"]:
         v6 = w[0] == "ipv6"

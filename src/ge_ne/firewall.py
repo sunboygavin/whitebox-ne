@@ -869,10 +869,11 @@ def _sessions(node, verbose: bool) -> str:
             seen[m.group(6)] = m.groups()
     proto = {"1": "icmp", "6": "tcp", "17": "udp"}
     out = [" Current Total Sessions : %d" % len(seen)]
-    for a, b_, pr, sp, dp, _sid in seen.values():
+    for a, b_, pr, sp, dp, sid in seen.values():
         out.append(f"  {proto.get(pr, pr)}  VPN: public <--> public  {a}:{sp} <--> {b_}:{dp}")
-    if verbose:
-        out += ["", " ---- VPP acl-plugin ----", text.strip()[:4000]]
+        if verbose:
+            out.append(f"    Session ID: {sid}  Protocol: {proto.get(pr, pr)}({pr})  "
+                       f"Source: {a}:{sp}  Destination: {b_}:{dp}")
     return "\n".join(out)
 
 

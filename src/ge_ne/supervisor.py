@@ -163,9 +163,11 @@ class Supervisor:
         except OSError:
             pass
         try:
+            from .facade import plane_words
             from .oam import syslog
 
-            syslog(self.root, "warning", "SYSTEM", text)
+            # 日志缓冲区按网元模块名记（RM、FWD…）；supervisor.log 保留组件原名，排障用
+            syslog(self.root, "warning", "SYSTEM", plane_words(text))
         except Exception:
             pass
 
@@ -175,6 +177,12 @@ class Supervisor:
             data = json.loads(p.read_text(encoding="utf-8")) if p.exists() else {}
         except ValueError:
             data = {}
+        try:
+            from .facade import plane_words
+
+            text = plane_words(text)
+        except Exception:  # noqa: BLE001
+            pass
         data[key] = {"severity": "major", "text": text, "time": time.strftime("%F %T"),
                      "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
         p.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
@@ -417,7 +425,7 @@ class Supervisor:
         for c in self.frr:
             self._rekick_redistribute(c.name)
         self.note(f"FRR group restarted (zebra pid {zebra.proc.pid}); config replay rc={r.returncode}")
-        self.alarm("frr-restart", f"zebra {zebra.last_exit}，FRR 整组重启")
+        self.alarm("rm-restart", f"zebra {zebra.last_exit}，路由协议模块整组重启")
 
     def _push_hostname(self) -> None:
         try:

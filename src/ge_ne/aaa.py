@@ -287,6 +287,8 @@ def level_allows(level: int, line: str, view: str) -> bool:
     if not w:
         return True
     first = w[0]
+    if w == ["diagnose"] or w[:2] == ["display", "component"]:
+        return False  # 诊断视图与组件原始状态只给 3 级以上
     if first in ("ping", "tracert", "quit", "return", "screen-length"):
         return True
     if level >= 1 and first == "display":

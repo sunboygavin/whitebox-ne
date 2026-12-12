@@ -29,6 +29,10 @@ from ge_ne.spec_rows import ROWS
 os.environ.setdefault("NE_BOOTSTRAP", "demo")
 
 
+def setUpModule():  # noqa: N802  两个用例文件一起跑时各用各的出厂配置
+    os.environ["NE_BOOTSTRAP"] = "demo"
+
+
 class GmTest(unittest.TestCase):
     def test_sm3_empty_and_abc(self):
         self.assertEqual(

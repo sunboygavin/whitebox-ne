@@ -604,6 +604,7 @@ USER = [
 
 SYSTEM = [
     "sysname <STRING>",
+    "diagnose",
     "interface <IFNAME>",
     "undo interface <IFNAME>",
     "ip route-static [ vpn-instance <STRING> ] <A.B.C.D> <MASK> { <A.B.C.D> | <IFNAME> [ <A.B.C.D> ] | NULL0 "
@@ -778,8 +779,21 @@ from . import consistency as _cons  # noqa: E402
 KW_HELP.update({k: v for k, v in _cons.KW_HELP.items() if k not in KW_HELP})
 COMMON += _cons.DISPLAY_PATTERNS
 
+# diagnose 视图：维护人员排障用（3 级以上），只读看内部组件的原始状态
+DIAGNOSE = [
+    "display component status",
+    "display component control-plane <TEXT>",
+    "display component forwarding-plane <TEXT>",
+]
+KW_HELP.update({k: v for k, v in {
+    "component": "内部组件原始状态（排障用，只读）",
+    "control-plane": "路由协议模块（控制面）",
+    "forwarding-plane": "转发模块（转发面）",
+}.items() if k not in KW_HELP})
+
 VIEWS: dict[str, list[str]] = {
     "user": USER,
+    "diagnose": DIAGNOSE,
     "system": SYSTEM,
     "aaa": _mgmtcli.AAA_PATTERNS,
     "ui-vty": _mgmtcli.VTY_PATTERNS,

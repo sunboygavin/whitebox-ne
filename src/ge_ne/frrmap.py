@@ -47,6 +47,11 @@ ENTER = [
 _HIDDEN_ALIASES = {"display ip ro", "display ipv6 ro"}
 
 
+# 直通组件原生命令行的生成命令（display <任意文字> -> show <任意文字>）：用户面不提供，
+# 组件原始回显只能在 diagnose 视图里用 display component control-plane 看
+_RAW_PASSTHROUGH = {"display <TEXT>"}
+
+
 @lru_cache(maxsize=1)
 def table() -> dict:
     try:
@@ -68,7 +73,7 @@ def gen_view(view: str, ctx: dict) -> str | None:
 def entries_for(gview: str) -> tuple:
     out = []
     for i, e in enumerate(table()["entries"]):
-        if e["hw"] in _HIDDEN_ALIASES:
+        if e["hw"] in _HIDDEN_ALIASES or e["hw"] in _RAW_PASSTHROUGH:
             continue
         if e["v"] == gview:
             out.append((i, e["hw"]))

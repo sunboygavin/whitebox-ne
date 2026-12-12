@@ -14,6 +14,10 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 os.environ.setdefault("NE_BOOTSTRAP", "empty")
 
+
+def setUpModule():  # noqa: N802  两个用例文件一起跑时各用各的出厂配置
+    os.environ["NE_BOOTSTRAP"] = "empty"
+
 _spec = importlib.util.spec_from_file_location("ne_behavior_check", ROOT / "tools" / "ne_behavior_check.py")
 chk = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(chk)
@@ -370,23 +374,23 @@ class ConsistencyTest(unittest.TestCase):
         self.out["addr"] = VPP_ADDR_OK.replace("  L3 10.0.1.1/24\n", "")
         res = self._run()
         bad = [x["item"] for x in res["items"] if x["result"] == "不一致"]
-        self.assertEqual(bad, ["GE0/0/1 地址（VPP）"])
+        self.assertEqual(bad, ["GE0/0/1 地址（转发面）"])
 
     def test_extra_address_added_in_frr(self):
         self.out["frr"] = FRR_OK.replace(" ip address 10.0.1.1/24\n", " ip address 10.0.1.1/24\n ip address 10.9.9.9/24\n")
         res = self._run()
-        self.assertEqual([x["item"] for x in res["items"] if x["result"] == "不一致"], ["GE0/0/1 地址（FRR）"])
+        self.assertEqual([x["item"] for x in res["items"] if x["result"] == "不一致"], ["GE0/0/1 地址（控制面）"])
 
     def test_route_and_protocol_missing_in_frr(self):
         self.out["frr"] = FRR_OK.replace("ip route 192.168.0.0/16 10.0.0.2 ge001 60\n", "").replace(
             "router ospf\n ospf router-id 1.1.1.1\nexit\n", "")
         bad = {x["item"] for x in self._run()["items"] if x["result"] == "不一致"}
-        self.assertEqual(bad, {"静态路由 192.168.0.0/16 下一跳 10.0.0.2（FRR）", "OSPF 1 进程（FRR）"})
+        self.assertEqual(bad, {"静态路由 192.168.0.0/16 下一跳 10.0.0.2（控制面）", "OSPF 1 进程（控制面）"})
 
     def test_admin_state_changed_in_vpp(self):
         self.out["if"] = VPP_IF_OK.replace("1      up", "1      down")
         bad = [x["item"] for x in self._run()["items"] if x["result"] == "不一致"]
-        self.assertEqual(bad, ["GE0/0/1 管理状态（VPP）"])
+        self.assertEqual(bad, ["GE0/0/1 管理状态（转发面）"])
 
     def test_component_down_is_unknown_not_mismatch(self):
         self.out["frr"] = ""
@@ -416,7 +420,7 @@ class ConsistencyTest(unittest.TestCase):
         self.out["addr"] = VPP_ADDR_OK.replace("  L3 10.0.1.1/24\n", "")
         out = self.sh.execute("display configuration consistency")
         self.assertIn("不一致 1", out)
-        self.assertIn("GE0/0/1 地址（VPP）", out)
+        self.assertIn("GE0/0/1 地址（转发面）", out)
         self.assertNotIn("OSPF 1 进程", out)  # 缺省只列有问题的
         self.assertIn("OSPF 1 进程", self.sh.execute("display configuration consistency verbose"))
         self.assertNotIn("consistency", " ".join(self.n.applied_cli))
@@ -424,3 +428,124 @@ class ConsistencyTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class IntegrationTest(unittest.TestCase):
+    """网元整合：用户面对的是一台网元，内部组件（路由协议模块、转发模块）的名字、原始回显、
+    原始报错都不露出来；排障用的原始状态只在 diagnose 视图（3 级以上）里看"""
+
+    def setUp(self):
+        import json
+
+        from ge_ne.backend import DryBackend
+        from ge_ne.cli import Shell
+        from ge_ne.node import Node
+        from ge_ne.profile import load_profile
+
+        self.json = json
+        root = tempfile.mkdtemp(prefix="wb-integ-")
+        self.n = Node(load_profile("routing"), DryBackend(), root)
+        self.sh = Shell(self.n)
+        self.sh.run_lines(["system-view", "interface GE0/0/1", "ip address 10.0.0.1 255.255.255.0", "quit",
+                           "ospf 1 router-id 1.1.1.1", "area 0", "network 10.0.0.0 0.0.0.255", "return"],
+                          source="startup")
+        self.lx = self.n.ifs["GE0/0/1"]["linux"]
+        self.answers: dict[str, str] = {}
+        orig = self.n.backend.vtysh
+
+        def vtysh(*cmds):
+            orig(*cmds)
+            return self.answers.get(" ".join(cmds), "")
+
+        self.n.backend.vtysh = vtysh
+
+    def test_error_text_hides_component(self):
+        from ge_ne import facade
+
+        self.assertEqual(facade.error_text(self.n, "% Unknown command: foo\n% Configuration failed."),
+                         "Error: Unrecognized command found at '^' position.")
+        out = facade.error_text(self.n, f"Error description: interface {self.lx} not found")
+        self.assertIn("GE0/0/1", out)
+        self.assertNotIn(self.lx, out)
+
+    def test_ospf_tables_in_huawei_format(self):
+        j = self.json.dumps
+        self.answers["show ip ospf database json"] = j({"areas": {"0.0.0.0": {"routerLinkStates": [
+            {"lsId": "1.1.1.1", "advertisedRouter": "1.1.1.1", "lsaAge": 30, "length": 36,
+             "sequenceNumber": "0x80000003"}]}}})
+        self.answers["show ip ospf interface json"] = j({"interfaces": {self.lx: {
+            "ospfEnabled": True, "area": "0.0.0.0", "ipAddress": "10.0.0.1", "networkType": "BROADCAST",
+            "state": "DR", "cost": 1, "priority": 1, "drAddress": "10.0.0.1", "bdrAddress": "0.0.0.0"}}})
+        self.answers["show ip ospf route json"] = j({"10.0.0.0/24": {"routeType": "N", "cost": 1, "area": "0.0.0.0",
+                                                                    "nexthops": [{"ip": " ", "directlyAttachedTo": self.lx}]}})
+        lsdb = self.sh.execute("display ospf lsdb")
+        self.assertIn("Link State Database", lsdb)
+        self.assertRegex(lsdb, r"Router\s+1\.1\.1\.1\s+1\.1\.1\.1\s+30\s+36\s+80000003")
+        itf = self.sh.execute("display ospf interface")
+        self.assertRegex(itf, r"10\.0\.0\.1\s+Broadcast\s+DR\s+1\s+1\s+10\.0\.0\.1\s+0\.0\.0\.0\s+GE0/0/1")
+        rt = self.sh.execute("display ospf routing")
+        self.assertIn("10.0.0.0/24", rt)
+        self.assertIn("Total Nets: 1", rt)
+        for out in (lsdb, itf, rt):
+            self.assertNotIn(self.lx, out)
+
+    def test_bfd_and_isis_in_huawei_format(self):
+        self.answers["show bfd peers json"] = self.json.dumps([
+            {"id": 11, "remote-id": 22, "peer": "10.0.0.2", "status": "up", "interface": self.lx}])
+        out = self.sh.execute("display bfd session all")
+        self.assertRegex(out, r"11\s+22\s+10\.0\.0\.2\s+Up\s+S_IP_PEER\s+GE0/0/1")
+        self.assertIn("Total UP/DOWN Session Number : 1/0", out)
+        self.sh.run_lines(["system-view", "isis 1", "network-entity 49.0001.0000.0000.0001.00", "return"])
+        self.answers["show isis database"] = (
+            "Area 1:\nIS-IS Level-2 link-state database:\nLSP ID                  PduLen  SeqNumber   Chksum  Holdtime  ATT/P/OL\n"
+            "ne1.00-00            *    120  0x00000005  0x1a2b    1100    0/0/0\n    1 LSPs")
+        lsdb = self.sh.execute("display isis lsdb")
+        self.assertIn("Level-2 Link State Database", lsdb)
+        self.assertIn("ne1.00-00*", lsdb)
+        self.assertIn("Total LSP(s): 1", lsdb)
+
+    def test_version_and_errors_name_modules(self):
+        ver = self.sh.execute("display version")
+        self.assertIn("RM", ver)
+        self.assertIn("FWD", ver)
+        self.assertNotRegex(ver, r"FRR|VPP|vtysh|vppctl")
+        self.assertEqual(self.sh._unify_notices(f"Error: VPP 拒绝 VRRP 配置：{self.lx} bad"),
+                         "Error: 转发模块 拒绝 VRRP 配置：GE0/0/1 bad")
+
+    def test_diagnose_view_needs_level_3(self):
+        from ge_ne.node import is_error
+
+        self.answers["show version"] = "FRRouting 8.4.4 (ne1)."
+        self.assertTrue(is_error(self.sh.execute("display component control-plane show version")))
+        self.sh.level = 2
+        self.sh.execute("system-view")
+        self.assertTrue(is_error(self.sh.execute("diagnose")))
+        self.sh.execute("return")
+        self.sh.level = 3
+        self.sh.execute("system-view")
+        self.assertEqual(self.sh.execute("diagnose"), "")
+        self.assertTrue(self.sh.prompt().endswith("-diagnose]"))
+        self.assertIn("FRRouting", self.sh.execute("display component control-plane show version"))
+        self.assertIn("FRRouting", self.sh.execute("display component control-plane version"))
+        self.assertTrue(is_error(self.sh.execute("display component control-plane version;reload")))
+        audit = (self.n.root / "audit.log").read_text(encoding="utf-8") if (self.n.root / "audit.log").exists() else ""
+        if audit:
+            self.assertIn("display component control-plane", audit)
+
+    def test_display_process_uses_module_names(self):
+        (self.n.root / "process.json").write_text(self.json.dumps({
+            "supervisor_pid": 1, "since": "-", "updated": "-",
+            "children": [{"name": "zebra", "pid": 10, "state": "running", "uptime": 5, "restarts": 0,
+                          "restarts_5min": 0, "last_exit": None},
+                         {"name": "vpp", "pid": 11, "state": "running", "uptime": 5, "restarts": 1,
+                          "restarts_5min": 1, "last_exit": "signal SIGKILL"}],
+            "events": ["2026-12-12 10:00:00 VPP exited (signal SIGKILL); hot restart of the whole NE"]}),
+            encoding="utf-8")
+        out = self.sh.execute("display process")
+        self.assertIn("RM ", out)
+        self.assertIn("FWD ", out)
+        self.assertNotRegex(out, r"\bzebra\b|\bvpp\b|VPP")
+        self.sh.level = 3
+        self.sh.run_lines(["system-view", "diagnose"])
+        raw = self.sh.execute("display component status")
+        self.assertIn("zebra", raw)

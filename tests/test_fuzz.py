@@ -57,6 +57,7 @@ ENTER = {
     "zone": ["system-view", "firewall zone trust"],
     "secpolicy": ["system-view", "security-policy"],
     "sec-rule": ["system-view", "security-policy", "rule name r1"],
+    "diagnose": ["system-view", "diagnose"],
 }
 
 

@@ -96,6 +96,8 @@ class Shell:
             return f"[{name}-route-policy]"
         if v == "bfd":
             return f"[{name}-bfd]"
+        if v == "diagnose":
+            return f"[{name}-diagnose]"
         if v == "ui-con":
             return f"[{name}-ui-console0]"
         if v == "ui-vty":
@@ -173,6 +175,16 @@ class Shell:
             pass
         return str(path)
 
+    def _log_component_error(self, line: str, raw: str) -> None:
+        """内部组件的原始报错只进内部日志（排障用），用户看到的是翻译后的 Error"""
+        try:
+            from .aaa import mask_secret
+
+            with (self.node.root / "component-errors.log").open("a", encoding="utf-8") as fh:
+                fh.write(f"==== {time.strftime('%F %T')} view={self.view} line={mask_secret(line)!r}\n{raw.rstrip()}\n")
+        except Exception:
+            pass
+
     def _execute_guarded(self, line: str, source: str = "cli") -> str:
         self._applied_line = ""
         if line.strip() and source not in ("internal", "diag"):
@@ -195,14 +207,34 @@ class Shell:
         except FeatureDisabled as exc:
             result = f"Error: {exc.detail}"
         except (CommandError, ValueError) as exc:
-            result = f"Error: {exc}"
+            from . import facade
+
+            text = str(exc)
+            if facade.is_raw_error(text):
+                self._log_component_error(line, text)
+                result = facade.error_text(self.node, text)
+            else:
+                result = f"Error: {text}"
         except (IndexError, KeyError) as exc:
             # 处理函数按位置取参数越界：多半是引号把几个词并成了一个。按参数错误报给用户，调用栈仍记下来
             self._log_internal(line, exc)
             result = "Error: Wrong parameter found at '^' position.（参数个数或格式不对；含空格的参数用一对引号括起来）"
+        if result and result != "__EXIT__" and self.view != "diagnose":
+            result = self._unify_notices(result)
         if result != "__EXIT__":
             self._after(line, result or "", source)
         return result
+
+    _NOTICE = re.compile(r"^(Error|Warning|Info):.*$", re.M)
+
+    def _unify_notices(self, text: str) -> str:
+        """提示/报错行里不出现内部组件名和内部接口名（diagnose 视图除外）"""
+        from . import facade
+
+        if not re.search(r"FRR|VPP|vpp|vtysh|vppctl|zebra|ospfd|bgpd|isisd|bfdd|staticd", text) \
+                and not facade.if_map(self.node):
+            return text
+        return self._NOTICE.sub(lambda m: facade.plane_words(facade.ifs_text(self.node, m.group(0))), text)
 
     def _after(self, line: str, result: str, source: str) -> None:
         from .aaa import mask_secret
@@ -373,6 +405,11 @@ class Shell:
                 return "Error: 已经在系统视图或更深视图，先 quit/return"
             self.stack.append("system")
             return ""
+        if line == "diagnose" and self.view == "system":
+            self.stack.append("diagnose")
+            return ""
+        if self.view == "diagnose" and line.split()[:2] == ["display", "component"]:
+            return self._component(line.split()[2:])
         if line.startswith("display "):
             return self._display(line[len("display ") :].strip())
         if line.startswith("ping ") or line.startswith("tracert "):
@@ -1029,14 +1066,19 @@ class Shell:
         frr_cmd = frrmap.render(idx, hw, m.expanded, area=self.ctx.get("area", ""))
         b = self.node.backend
         if frrmap.is_show(idx):
-            return frrmap.translate_error(b.vtysh(frr_cmd), line)
+            from . import facade
+
+            return facade.show_text(self.node, b.vtysh(frr_cmd))
         if self.view == "user":
             return "Error: 请先进入 system-view"
         ctx_lines = frrmap.frr_context(self.node, self.view, self.ctx)
         try:
             out = b.frr_set(*ctx_lines, frr_cmd)
         except CommandError as exc:
-            return frrmap.translate_error(str(exc), line)
+            from . import facade
+
+            self._log_component_error(line, str(exc))
+            return facade.error_text(self.node, str(exc))
         new_view = frrmap.entering(self.view, line)
         if new_view:
             if new_view == "keychain":
@@ -1050,7 +1092,12 @@ class Shell:
             self.stack.append(new_view)
         self.node.gen_lines.append({"ctx": ctx_lines, "frr": frr_cmd, "hw": line})
         self.node.save()
-        return frrmap.translate_error(out, line) if out.strip().startswith("%") else ""
+        if out.strip().startswith("%"):
+            from . import facade
+
+            self._log_component_error(line, out)
+            return facade.error_text(self.node, out)
+        return ""
 
     def _srv6_evpn(self, parts: list[str]) -> str | None:
         """L3EVPN/L3VPN over SRv6（BE/TE）相关华为命令。不是这些命令返回 None。"""
@@ -1359,24 +1406,8 @@ class Shell:
         out = self._display_routing(what)
         if out is not None:
             return out
-        if what in ("version", "version"):
-            frr = b.vtysh("show version") if not isinstance(b, type(n.backend)) else ""
-            # always try; dry returns empty
-            frr = b.vtysh("show version")
-            vpp = b.vpp("show version")
-            return "\n".join(
-                [
-                    "WhiteBox CPE, VRP-style CLI compatibility layer",
-                    f"Software Version : {__import__('ge_ne').__version__}",
-                    f"Profile          : {n.profile.name} ({'安全版' if n.profile.is_security else '路由版'})",
-                    "Control plane    : FRR",
-                    "Data plane       : VPP",
-                    "---- FRR ----",
-                    frr or "(dry)",
-                    "---- VPP ----",
-                    vpp or "(dry)",
-                ]
-            )
+        if what == "version":
+            return hwdisplay.version(n)
         if what == "current-configuration":
             return n.running_config()
         if what.startswith("current-configuration "):
@@ -1416,12 +1447,10 @@ class Shell:
             from . import hwdisplay
 
             return hwdisplay.clock(n)
-        if what in ("ip routing-table", "ip routing-table"):
-            return b.vtysh("show ip route") or n.running_config()
-        if what == "ipv6 routing-table":
-            return b.vtysh("show ipv6 route")
-        if what == "ip fib":
-            return b.vpp("show ip fib")
+        if what in ("ip routing-table", "ipv6 routing-table"):
+            return hwdisplay.routing_table(n, [], what.startswith("ipv6"))
+        if what in ("ip fib", "ipv6 fib"):
+            return ops.handle_display(self, "fib" if what == "ip fib" else "ipv6 fib")
         if what in ("ip interface brief", "interface brief"):
             rows = ["Interface                         IP Address/Mask    Physical   Protocol   Media"]
             for st in n.ifs.values():
@@ -1431,24 +1460,22 @@ class Shell:
                 )
             return "\n".join(rows)
         if what == "interface":
-            return b.vpp("show interface") or "\n".join(st["huawei"] for st in n.ifs.values())
+            return hwdisplay.interface_detail(n, hwdisplay._if_order(n))
         if what.startswith("ospf"):
-            return b.vtysh("show ip ospf neighbor") + "\n" + b.vtysh("show ip ospf")
+            return hwdisplay.ospf_brief(n)
         if what.startswith("bgp"):
-            return b.vtysh("show bgp summary")
+            return hwdisplay.bgp_peer(n, "ipv4 unicast", "")
         if what.startswith("isis"):
-            return b.vtysh("show isis neighbor") + "\n" + b.vtysh("show isis summary")
+            return hwdisplay.isis_peer(n, False)
         if what.startswith("bfd"):
-            return b.vtysh("show bfd peers") + ("" if n.cpbridge else "\n" + b.vpp("show bfd sessions"))
+            return hwdisplay.bfd_session(n, "verbose" in what)
         if what.startswith("acl"):
             lines = []
             for acl, rules in n.engine.acls.items():
                 lines.append(f"ACL {acl}")
                 for r in rules:
                     lines.append(f" rule {r.rule_id} {r.action} {r.proto} src {r.src} dst {r.dst} dport {r.dport}")
-            lines.append("---- VPP ----")
-            lines.append(b.vpp("show acl-plugin acl"))
-            return "\n".join(lines)
+            return "\n".join(lines) or "Info: 没有配置 ACL"
         if what.startswith("srv6"):
             n.reconcile_srv6_from_vpp()
             lines = [f"Locator {n.srv6.get('locator')} {n.srv6.get('prefix')}"]
@@ -1459,14 +1486,9 @@ class Shell:
                     f" policy {pol['name']} endpoint {pol['endpoint']} color {pol['color']} "
                     f"bsid {pol['bsid']} next {pol['next']} steer {pol.get('steer','')}"
                 )
-            lines.append("---- VPP ----")
-            lines.append(b.vpp("show sr localsids"))
-            lines.append(b.vpp("show sr policies"))
             return "\n".join(lines)
         if what.startswith("vpn-instance") or what == "ip vpn-instance":
-            text = [f"{name} RD {body['rd']}" for name, body in n.vrfs.items()]
-            text.append(b.vtysh("show vrf"))
-            return "\n".join(text)
+            return hwdisplay.vpn_instance(n, "verbose" in what)
         if what.startswith("vlan"):
             rows = []
             for v in n.vlans.values():
@@ -1480,15 +1502,10 @@ class Shell:
                 rows.append(
                     f" vni {item['vni']} rd {item['rd']} rt {item['rt']} mac {item['mac']} {item['interface']}"
                 )
-            rows.append(b.vtysh("show bgp l2vpn evpn route type macip"))
-            rows.append(b.vpp("show bridge-domain"))
-            rows.append(b.vpp("show l2fib verbose"))
+            rows.append(f" Total EVPN instance(s): {len(n.l2evpn)}")
             return "\n".join(rows)
         if what.startswith("qos"):
             lines = [f"{k}: CIR {v['cir']} kbps PIR {v['pir']} kbps" for k, v in n.engine.qos.items()]
-            pol = b.vpp("show policer")
-            if pol.strip():
-                lines.append(pol)
             return "\n".join(lines) or "Info: 没有配置 QoS（接口限速：qos car cir ... pir ...）"
         if what.startswith("apn"):
             lines = [f"capacity {__import__('ge_ne.profile', fromlist=['APN_CAPACITY']).APN_CAPACITY} used {len(n.engine.apn)}"]
@@ -1505,10 +1522,9 @@ class Shell:
             return "\n".join(lines) or "No IFIT instance"
         if what in ("nat", "nat66", "nat all"):
             lines = [f"NAT66 {item}" for item in n.engine.nat66]
-            lines.append(b.vpp("show nat66 static mappings"))
-            return "\n".join(lines)
+            return "\n".join(lines) or "Info: 没有配置 NAT66"
         if what == "nat64":
-            return f"prefix {n.engine.nat64_prefix} pool {n.engine.nat64_pool}\n" + b.vpp("show nat64 prefix")
+            return f"NAT64 prefix {n.engine.nat64_prefix or '-'} pool {n.engine.nat64_pool or '-'}"
         if what.startswith("ztna"):
             n.require("ztna")
             return json.dumps({"policies": n.engine.ztna, "decisions": n.engine.ztna_decisions[-5:]}, ensure_ascii=False, indent=2)
@@ -1532,7 +1548,7 @@ class Shell:
 
             return hwdisplay.alarm_history(n)
         if what in ("cpu", "memory"):
-            return b.vtysh("show memory") if what == "memory" else "CPU: virtualized, see host"
+            return hwdisplay.memory_usage(n) if what == "memory" else hwdisplay.cpu_usage(n)
         return f"Error: 不支持的 display {what}"
 
     def _display_this(self) -> str:
@@ -1567,89 +1583,60 @@ class Shell:
         return "\n".join(l for b in sel for l in b) + "\n#" if sel else "#"
 
     def _display_routing(self, what: str) -> str | None:
-        """路由协议、接口、数据面相关的 display，直接取 FRR / VPP 的真实状态"""
+        """SRv6、VPN 实例、数据面相关的 display；协议表项由 hwdisplay 按华为格式输出。
+        这里只按网元自己的数据回显，组件原始输出只在 diagnose 视图里看。"""
         n = self.node
-        b = n.backend
-        proto_map = {"ospf": "ospf", "bgp": "bgp", "isis": "isis", "static": "static",
-                     "direct": "connected", "rip": "rip"}
         w = what.split()
         if n.cpbridge and what in ("segment-routing ipv6 local-sid", "srv6 local-sid"):
-            return n.display_local_sids() + "\n---- VPP ----\n" + b.vpp("show sr localsids")
+            return n.display_local_sids()
         if w[:2] == ["srv6-te", "policy"]:
             return n.display_te_policies(w[2] if len(w) > 2 else "")
         if w[:2] == ["srv6-te", "steering"]:
-            return n.display_steering() + "\n---- VPP ----\n" + b.vpp("show sr steering-policies")
-        if w[:3] == ["bgp", "evpn", "peer"]:
-            return b.vtysh("show bgp l2vpn evpn summary")
-        if w[:3] == ["bgp", "evpn", "all"]:
-            return b.vtysh("show bgp l2vpn evpn route type prefix")
-        if w[:3] == ["ip", "routing-table", "vpn-instance"] and len(w) >= 4:
-            return b.vtysh(f"show ip route vrf {w[3]}")
+            return n.display_steering()
         if w[:2] == ["ip", "vpn-instance"]:
             rows = [f"{'VPN-Instance':<16}{'RD':<16}{'Table':<8}{'Mode':<8}{'Color':<7}Interfaces"]
             for name, v in n.vrfs.items():
+                if len(w) > 2 and w[2] not in ("verbose", name):
+                    continue
                 ifs = ",".join(k for k, st in n.ifs.items() if st.get("vrf") == name)
                 rows.append(f"{name:<16}{v.get('rd') or '-':<16}{v.get('table') or '-':<8}"
                             f"{v.get('mode') or '-':<8}{v.get('color') or '-':<7}{ifs}")
-            if len(w) > 2 and w[2] == "verbose":
-                rows.append(b.vtysh("show vrf"))
             return "\n".join(rows)
-        if w[:2] == ["ip", "routing-table"] and len(w) >= 4 and w[2] == "protocol":
-            return b.vtysh(f"show ip route {proto_map.get(w[3], w[3])}")
-        if w[:2] == ["ip", "routing-table"] and len(w) == 3 and w[2] == "statistics":
-            return b.vtysh("show ip route summary")
-        if w[:2] == ["ip", "routing-table"] and len(w) == 3:
-            return b.vtysh(f"show ip route {w[2]}")
-        if w[:2] == ["ipv6", "routing-table"] and len(w) >= 4 and w[2] == "protocol":
-            return b.vtysh(f"show ipv6 route {proto_map.get(w[3], w[3])}")
         if w == ["ipv6", "interface", "brief"]:
             rows = ["Interface                         IPv6 Address                  Physical"]
             for st in n.ifs.values():
                 rows.append(f"{st['huawei']:<33} {(st.get('ipv6') or 'unassigned'):<29} "
                             f"{'up' if st.get('admin_up') else 'down'}")
             return "\n".join(rows)
-        if w[:1] == ["interface"] and len(w) == 2 and w[1] != "brief":
-            spec = n.ensure_if(w[1])
-            return b.vtysh(f"show interface {spec['linux']}") + "\n---- VPP ----\n" + \
-                b.vpp(f"show interface {spec['vpp']}")
-        if w[:2] == ["ospf", "peer"]:
-            return b.vtysh("show ip ospf neighbor" + ("" if "brief" in w else " detail"))
-        if w[:2] == ["ospf", "lsdb"]:
-            return b.vtysh("show ip ospf database")
-        if w[:2] == ["ospf", "interface"]:
-            return b.vtysh("show ip ospf interface")
-        if w[:2] == ["ospf", "routing"]:
-            return b.vtysh("show ip ospf route")
-        if w[:2] == ["bgp", "peer"]:
-            return b.vtysh("show bgp ipv4 unicast summary")
-        if w[:3] == ["bgp", "ipv6", "peer"]:
-            return b.vtysh("show bgp ipv6 unicast summary")
-        if w[:2] == ["bgp", "routing-table"]:
-            return b.vtysh("show bgp ipv4 unicast")
-        if w[:2] == ["isis", "peer"]:
-            return b.vtysh("show isis neighbor")
-        if w[:2] == ["isis", "lsdb"]:
-            return b.vtysh("show isis database")
-        if w[:2] == ["isis", "route"]:
-            return b.vtysh("show isis route")
-        if w[:2] == ["bfd", "session"]:
-            text = b.vtysh("show bfd peers brief")
-            if not n.cpbridge:
-                text += "\n" + b.vpp("show bfd sessions")
-            return text
-        if w[:1] == ["arp"]:
-            return b.vpp("show ip neighbors")
-        if w == ["ipv6", "neighbors"]:
-            return b.vpp("show ip6 neighbors")
         if w in (["cpbridge"], ["dataplane"]):
-            if not n.cpbridge:
-                return "Info: 当前为 legacy 数据面模式（FRR 经内核），未启用 cpbridge"
-            return b.vpp("show cpbridge")
-        if w == ["cpu-usage"]:
-            return b.vpp("show runtime") or "CPU: virtualized, see host"
-        if w == ["memory-usage"]:
-            return b.vtysh("show memory") + "\n---- VPP ----\n" + b.vpp("show memory main-heap")
+            from . import facade
+
+            v = facade.versions(n)
+            return "\n".join([
+                f"Forwarding mode  : {'cpbridge（控制面直连转发面）' if n.cpbridge else 'legacy（控制面经内核下发）'}",
+                f"Forwarding module: FWD {v['fwd'] or '-'}",
+                f"Interfaces       : {len(n.ifs)}",
+                "Info: 转发模块的原始状态请在 diagnose 视图执行 display component forwarding-plane <命令>",
+            ])
         return None
+
+    def _component(self, w: list[str]) -> str:
+        """diagnose 视图：内部组件的原始状态，只读（只允许 show 类命令）"""
+        from . import ops
+
+        if w == ["status"]:
+            return ops.process_text(self.node, internal=True)
+        if len(w) < 2 or w[0] not in ("control-plane", "forwarding-plane"):
+            return "Error: Incomplete command found at '^' position."
+        rest = w[1:]
+        if rest[0] == "show":
+            rest = rest[1:]
+        cmd = " ".join(rest)
+        if not cmd or re.search(r"[|;&`$<>\\]", cmd):
+            return "Error: 只能执行组件的查看命令（不带 show 前缀也可以），不支持管道和特殊字符"
+        b = self.node.backend
+        out = b.vtysh("show " + cmd) if w[0] == "control-plane" else b.vpp("show " + cmd)
+        return out if out.strip() else "Info: 组件没有回显（未运行或命令无输出）"
 
     def _diagnose(self, line: str) -> str:
         try:

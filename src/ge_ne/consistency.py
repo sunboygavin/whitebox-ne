@@ -1,4 +1,4 @@
-"""运行配置与控制面（FRR）、转发面（VPP）实际状态的一致性巡检。
+"""运行配置与控制面（控制面）、转发面（转发面）实际状态的一致性巡检。
 
 真实路由器只有一份运行配置，转发表由它生成；这里的控制面和转发面是独立进程，有人直接用 vtysh / vppctl
 改过、组件重启后回放不全、下发中途失败，都会让“配置里有、实际没有”或反过来。排障时看配置以为没问题，
@@ -7,8 +7,8 @@ config-inconsistent，恢复一致后告警自动清除。随时可以用命令�
 
     display configuration consistency [ verbose ]   立即比对一次；缺省只列不一致和读不到的项
 
-比对的是最基本、最影响业务的几项：接口地址（主、从、IPv6，FRR 与 VPP 两边）、接口管理状态（VPP）、
-静态路由（FRR）、路由协议进程（FRR）。读不到实际状态（组件没起来、命令超时）记为“无法读取”，不算不一致，
+比对的是最基本、最影响业务的几项：接口地址（主、从、IPv6，FRR 与 VPP 两边）、接口管理状态（转发面）、
+静态路由（控制面）、路由协议进程（控制面）。读不到实际状态（组件没起来、命令超时）记为“无法读取”，不算不一致，
 也不报告警（组件故障另有告警）。
 """
 
@@ -166,33 +166,33 @@ def compare(exp: dict, act: dict) -> list[dict]:
         # FRR：接口地址
         if want:
             if frr is None:
-                add(f"{i['huawei']} 地址（FRR）", " ".join(want), "-", UNKNOWN)
+                add(f"{i['huawei']} 地址（控制面）", " ".join(want), "-", UNKNOWN)
             else:
                 have = (frr["ifs"].get(i["linux"]) or {}).get("addrs", set())
                 missing = want_n - have
                 extra = {a for a in have - want_n if not a.startswith("fe80")}
-                add(f"{i['huawei']} 地址（FRR）", " ".join(want), " ".join(sorted(have)) or "-",
+                add(f"{i['huawei']} 地址（控制面）", " ".join(want), " ".join(sorted(have)) or "-",
                     BAD if missing or extra else OK)
         # VPP：接口地址（接口在 VPP 里有才比；VRF 接口地址在 VPP 里表号不同，同样按地址比）
         if want and i["vpp"]:
             if vaddr is None:
-                add(f"{i['huawei']} 地址（VPP）", " ".join(want), "-", UNKNOWN)
+                add(f"{i['huawei']} 地址（转发面）", " ".join(want), "-", UNKNOWN)
             elif i["vpp"] not in vaddr:
-                add(f"{i['huawei']} 地址（VPP）", " ".join(want), "转发面没有该接口", BAD)
+                add(f"{i['huawei']} 地址（转发面）", " ".join(want), "转发面没有该接口", BAD)
             else:
                 have = {a for a in vaddr[i["vpp"]] if not a.startswith("fe80")}
-                add(f"{i['huawei']} 地址（VPP）", " ".join(want), " ".join(sorted(have)) or "-",
+                add(f"{i['huawei']} 地址（转发面）", " ".join(want), " ".join(sorted(have)) or "-",
                     BAD if want_n - have or have - want_n else OK)
         # VPP：管理状态（配置里明确 shutdown / undo shutdown 过才比）
         if i["admin_up"] is not None and i["vpp"]:
             want_s = "up" if i["admin_up"] else "down"
             if vstate is None:
-                add(f"{i['huawei']} 管理状态（VPP）", want_s, "-", UNKNOWN)
+                add(f"{i['huawei']} 管理状态（转发面）", want_s, "-", UNKNOWN)
             else:
                 have_s = vstate.get(i["vpp"], "转发面没有该接口")
-                add(f"{i['huawei']} 管理状态（VPP）", want_s, have_s, OK if have_s == want_s else BAD)
+                add(f"{i['huawei']} 管理状态（转发面）", want_s, have_s, OK if have_s == want_s else BAD)
     for r in exp["routes"]:
-        label = f"静态路由 {r['cidr']} 下一跳 {r['nh']}（FRR）"
+        label = f"静态路由 {r['cidr']} 下一跳 {r['nh']}（控制面）"
         if frr is None:
             add(label, "存在", "-", UNKNOWN)
             continue
@@ -202,7 +202,7 @@ def compare(exp: dict, act: dict) -> list[dict]:
                   and tg & {x.lower() for x in w[3:]} for w in frr["routes"])
         add(label, "存在", "存在" if hit else "没有", OK if hit else BAD)
     for name, head in exp["protos"]:
-        label = f"{name} 进程（FRR）"
+        label = f"{name} 进程（控制面）"
         if frr is None:
             add(label, "存在", "-", UNKNOWN)
             continue
@@ -241,7 +241,7 @@ def render(res: dict, verbose: bool = False) -> str:
             f" Items      : {res['total']}（一致 {res['total'] - res['bad'] - res['unknown']}，"
             f"不一致 {res['bad']}，无法读取 {res['unknown']}）"]
     if res["bad"]:
-        rows.append(" Result     : 不一致。确认是否有人直接用 vtysh/vppctl 改过；按配置恢复可重新下发对应命令，"
+        rows.append(" Result     : 不一致。确认是否有人在 diagnose 视图或系统底层改过组件状态；按配置恢复可重新下发对应命令，"
                     "或 reboot 按启动配置恢复（先 save）。")
     elif res["unknown"]:
         rows.append(" Result     : 部分状态读不到（控制面或转发面组件未运行），display process 查看组件状态。")

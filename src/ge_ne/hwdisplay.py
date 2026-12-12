@@ -23,6 +23,12 @@ HW_PROTO = {"direct": "connected", "static": "static", "ospf": "ospf", "isis": "
 # 公共：名字换算、接口状态
 
 
+def _plane(text: str) -> str:
+    from .facade import plane_words
+
+    return plane_words(text)
+
+
 def _vtysh_json(b, cmd: str):
     out = b.vtysh(cmd + " json") if not cmd.endswith(" json") else b.vtysh(cmd)
     try:
@@ -490,6 +496,233 @@ def isis_peer(node, verbose: bool) -> str:
     return "\n".join(out)
 
 
+def _ospf_head(node, title: str) -> list[str]:
+    o = node.ospf or {}
+    return ["", f"          OSPF Process {o.get('id', 1)} with Router ID {o.get('router_id', '') or '-'}",
+            f"                  {title}", ""]
+
+
+def ospf_brief(node) -> str:
+    """display ospf brief"""
+    if not node.ospf:
+        return "Info: OSPF 未配置"
+    d = _vtysh_json(node.backend, "show ip ospf")
+    out = _ospf_head(node, "OSPF Protocol Information")
+    out += [f" RouterID: {d.get('routerId') or (node.ospf or {}).get('router_id', '-')}",
+            f" Spf-schedule-interval: max {d.get('holdtimeMaxMsecs', '-')}ms, start {d.get('spfScheduleDelayMsecs', '-')}ms, "
+            f"hold {d.get('holdtimeMinMsecs', '-')}ms",
+            f" Number of areas in this router is {len(d.get('areas') or {})}", ""]
+    for aid, a in sorted((d.get("areas") or {}).items()):
+        out += [f" Area: {aid}" + ("          (Backbone)" if a.get("backbone") else ""),
+                f" Interface count: {a.get('areaIfTotalCounter', 0)}  Active: {a.get('areaIfActiveCounter', 0)}"
+                f"  Full peers: {a.get('nbrFullAdjacentCounter', 0)}",
+                f" LSA count: {a.get('lsaNumber', 0)}  SPF executed: {a.get('spfExecutedCounter', 0)} times", ""]
+    return "\n".join(out)
+
+
+_OSPF_NET = {"BROADCAST": "Broadcast", "POINTOPOINT": "P2P", "POINT_TO_POINT": "P2P", "NBMA": "NBMA",
+             "POINTOMULTIPOINT": "P2MP", "LOOPBACK": "P2P"}
+
+
+def ospf_interface(node) -> str:
+    """display ospf interface"""
+    if not node.ospf:
+        return "Info: OSPF 未配置"
+    d = _vtysh_json(node.backend, "show ip ospf interface")
+    ifs = d.get("interfaces") if isinstance(d.get("interfaces"), dict) else {
+        k: v for k, v in d.items() if isinstance(v, dict) and "area" in v}
+    by_area: dict[str, list] = {}
+    for lx, v in ifs.items():
+        if not v.get("ospfEnabled", True):
+            continue
+        by_area.setdefault(str(v.get("area", "0.0.0.0")).split()[0], []).append((lx, v))
+    out = _ospf_head(node, "Interfaces")
+    if not by_area:
+        out.append(" Info: 没有接口使能 OSPF")
+    for aid in sorted(by_area):
+        out += [f" Area: {aid}          (MPLS TE not enabled)",
+                " IP Address      Type         State    Cost    Pri   DR              BDR             Interface"]
+        for lx, v in sorted(by_area[aid], key=lambda kv: ifname(node, kv[0])):
+            typ = _OSPF_NET.get(str(v.get("networkType", "")).upper(), str(v.get("networkType", "-")).title())
+            state = str(v.get("state", "-")).replace("DROther", "DROther").split("/")[0]
+            out.append(f" {v.get('ipAddress', '-'):<15} {typ:<12} {state:<8} {v.get('cost', '-')!s:<7} "
+                       f"{v.get('priority', '-')!s:<5} {v.get('drAddress', '0.0.0.0'):<15} "
+                       f"{v.get('bdrAddress', '0.0.0.0'):<15} {ifname(node, lx)}")
+        out.append("")
+    return "\n".join(out)
+
+
+_LSA_KIND = [("routerLinkStates", "Router"), ("networkLinkStates", "Network"),
+             ("summaryLinkStates", "Sum-Net"), ("asbrSummaryLinkStates", "Sum-Asbr"),
+             ("nssaExternalLinkStates", "NSSA"), ("asExternalLinkStates", "External")]
+
+
+def _lsa_rows(lsas) -> list:
+    if isinstance(lsas, dict):
+        lsas = [v for v in lsas.values() if isinstance(v, dict)]
+    return lsas if isinstance(lsas, list) else []
+
+
+def ospf_lsdb(node) -> str:
+    """display ospf lsdb"""
+    if not node.ospf:
+        return "Info: OSPF 未配置"
+    d = _vtysh_json(node.backend, "show ip ospf database")
+    out = _ospf_head(node, "Link State Database")
+    hdr = " Type      LinkState ID    AdvRouter          Age  Len   Sequence   Metric"
+
+    def row(kind, l):
+        seq = str(l.get("sequenceNumber", "-")).replace("0x", "")
+        metric = l.get("metric", l.get("metricType", "-") if kind == "External" else "-")
+        return (f" {kind:<9} {l.get('lsId', '-'):<15} {l.get('advertisedRouter', '-'):<18} "
+                f"{l.get('lsaAge', '-')!s:<4} {l.get('length', '-')!s:<5} {seq:<10} {metric!s:>6}")
+
+    areas = d.get("areas") or {}
+    for aid in sorted(areas):
+        a = areas[aid]
+        out += [f"                          Area: {aid}", hdr]
+        for key, kind in _LSA_KIND[:-1]:
+            for l in _lsa_rows(a.get(key)):
+                out.append(row(kind, l))
+        out.append("")
+    ext = _lsa_rows(d.get("asExternalLinkStates"))
+    if ext:
+        out += ["                 AS External Database", hdr] + [row("External", l) for l in ext] + [""]
+    if not areas and not ext:
+        out.append(" Info: 链路状态数据库为空")
+    return "\n".join(out)
+
+
+_OSPF_RT = {"N": "Transit", "N IA": "Inter-area", "N E1": "Type1", "N E2": "Type2", "N T": "Transit"}
+
+
+def ospf_routing(node) -> str:
+    """display ospf routing"""
+    if not node.ospf:
+        return "Info: OSPF 未配置"
+    d = _vtysh_json(node.backend, "show ip ospf route")
+    rid = (node.ospf or {}).get("router_id", "-")
+    out = _ospf_head(node, "Routing Tables")
+    out += [" Routing for Network",
+            " Destination        Cost  Type       NextHop         AdvRouter       Area"]
+    n = 0
+    for pfx in sorted((k for k in d if "/" in k), key=_pfx_key):
+        v = d[pfx]
+        typ = _OSPF_RT.get(str(v.get("routeType", "N")).strip(), "Stub")
+        for nh in v.get("nexthops") or [{}]:
+            gw = (nh.get("ip") or "").strip()
+            if not gw:
+                gw = _local_addr(node, nh.get("directlyAttachedTo", nh.get("via", "")), pfx) or "0.0.0.0"
+            out.append(f" {pfx:<18} {v.get('cost', '-')!s:<5} {typ:<10} {gw:<15} "
+                       f"{nh.get('advertisedRouter', v.get('advertisedRouter', rid)):<15} {v.get('area', '-')}")
+            n += 1
+    out += ["", f" Total Nets: {n}"]
+    return "\n".join(out)
+
+
+def isis_lsdb(node) -> str:
+    """display isis lsdb：从路由协议模块的数据库表头逐行换成华为列"""
+    if not node.isis:
+        return "Info: IS-IS 未配置"
+    text = node.backend.vtysh("show isis database")
+    out = ["", f"                        Database information for ISIS({node.isis.get('id', 1)})",
+           "                        --------------------------------"]
+    total = 0
+    for line in text.splitlines():
+        m = re.search(r"Level-([12]) link-state database", line, re.I)
+        if m:
+            out += ["", f"                          Level-{m.group(1)} Link State Database", "",
+                    "LSPID                 Seq Num      Checksum      Holdtime      Length  ATT/P/OL",
+                    "-------------------------------------------------------------------------------"]
+            continue
+        m = re.match(r"^\s*(\S+-\d\d)\s+(\*)?\s*(\d+)\s+(0x[0-9a-fA-F]+)\s+(0x[0-9a-fA-F]+)\s+(\d+)\s+(\S+)", line)
+        if m:
+            lsp = m.group(1) + ("*" if m.group(2) else "")
+            out.append(f"{lsp:<21} {m.group(4):<12} {m.group(5):<13} {m.group(6):<13} {m.group(3):<7} {m.group(7)}")
+            total += 1
+    out += ["", f"Total LSP(s): {total}",
+            "    *(In TLV)-Leaking Route, *(By LSPID)-Self LSP, +-Self LSP(Extended),",
+            "           ATT-Attached, P-Partition, OL-Overload"]
+    return "\n".join(out)
+
+
+def isis_route(node) -> str:
+    """display isis route：IS-IS 学到并选中的路由"""
+    if not node.isis:
+        return "Info: IS-IS 未配置"
+    data = _vtysh_json(node.backend, "show ip route isis")
+    out = ["", f"                         Route information for ISIS({node.isis.get('id', 1)})",
+           "                         -----------------------------", "",
+           f"                        ISIS({node.isis.get('id', 1)}) Forwarding Table",
+           "                        --------------------------------", "",
+           "IPV4 Destination     IntCost    ExtCost ExitInterface     NextHop         Flags",
+           "-------------------------------------------------------------------------------"]
+    n = 0
+    for pfx in sorted(data, key=_pfx_key):
+        for e in data[pfx]:
+            if not e.get("selected"):
+                continue
+            for nh in e.get("nexthops") or [{}]:
+                out.append(f"{pfx:<20} {e.get('metric', 0)!s:<10} {'NULL':<7} "
+                           f"{ifname(node, nh.get('interfaceName', '')) or '-':<17} {nh.get('ip', 'Direct'):<15} "
+                           f"{'A/-/-/-' if e.get('installed') else '-/-/-/-'}")
+                n += 1
+    out += ["", "     Flags: D-Direct, A-Added to URT, L-Advertised in LSPs, S-IGP Shortcut,",
+            "            U-Up/Down Bit Set, LP-Local Prefix-Sid", f"Total Route(s): {n}"]
+    return "\n".join(out)
+
+
+def bfd_session(node, verbose: bool = False) -> str:
+    """display bfd session all"""
+    data = _vtysh_json(node.backend, "show bfd peers")
+    peers = data if isinstance(data, list) else (data.get("peers") or [])
+    out = ["(w): State in WTR ", "(*): State is invalid",
+           "-" * 78,
+           "Local      Remote     PeerIpAddr      State     Type        InterfaceName",
+           "-" * 78]
+    up = down = 0
+    for p in peers:
+        st = str(p.get("status", "down")).capitalize()
+        up += st == "Up"
+        down += st != "Up"
+        typ = "M_IP_PEER" if p.get("multihop") else "S_IP_PEER"
+        out.append(f"{p.get('id', '-')!s:<10} {p.get('remote-id', '-')!s:<10} {p.get('peer', '-'):<15} {st:<9} "
+                   f"{typ:<11} {ifname(node, p.get('interface', '')) or '-'}")
+        if verbose:
+            out.append(f"    Min Tx Interval: {p.get('transmit-interval', '-')} ms  Min Rx Interval: "
+                       f"{p.get('receive-interval', '-')} ms  Detect Mult: {p.get('detect-multiplier', '-')}  "
+                       f"Diagnostic: {p.get('diagnostic', '-')}")
+    out += ["-" * 78, f"     Total UP/DOWN Session Number : {up}/{down}"]
+    return "\n".join(out)
+
+
+def vpn_instance(node, verbose: bool) -> str:
+    """display ip vpn-instance [verbose]"""
+    if not node.vrfs:
+        return "Info: 没有配置 VPN 实例"
+    if not verbose:
+        rows = [f" Total VPN-Instances configured : {len(node.vrfs)}", "",
+                "  VPN-Instance Name               RD                    Address-family"]
+        for name, v in sorted(node.vrfs.items()):
+            rows.append(f"  {name:<31} {v.get('rd') or '-':<21} IPv4")
+        return "\n".join(rows)
+    rows = [f" Total VPN-Instances configured : {len(node.vrfs)}"]
+    for name, v in sorted(node.vrfs.items()):
+        ifs = ", ".join(k for k, st in node.ifs.items() if st.get("vrf") == name) or "-"
+        rts = v.get("rt") or v.get("rts") or []
+        if isinstance(rts, str):
+            rts = [rts]
+        rows += ["", f" VPN-Instance Name and ID : {name}, {v.get('table') or '-'}",
+                 "  Address family ipv4",
+                 f"  Route Distinguisher : {v.get('rd') or '-'}",
+                 f"  Export VPN Targets :  {' '.join(str(r) for r in rts) or '-'}",
+                 f"  Import VPN Targets :  {' '.join(str(r) for r in rts) or '-'}",
+                 f"  Import Route Policy : {v.get('import_policy') or '-'}",
+                 f"  Tunnel Policy : {('SRv6-TE color ' + str(v['color'])) if v.get('color') else 'SRv6-BE'}",
+                 f"  Interfaces : {ifs}"]
+    return "\n".join(rows)
+
+
 # ----------------------------------------------------------------------
 # 接口
 
@@ -732,9 +965,9 @@ def ipv6_neighbors(node) -> str:
 def version(node) -> str:
     import platform
 
-    b = node.backend
-    frr = (b.vtysh("show version").splitlines() or [""])[0]
-    vpp = (b.vpp("show version").splitlines() or [""])[0]
+    from . import facade
+
+    v = facade.versions(node)
     up = time.time() - _ne_start(node)
     return "\n".join([
         "WhiteBox Versatile Routing Platform Software",
@@ -743,8 +976,10 @@ def version(node) -> str:
         f"{node.sysname} uptime is {_dur(up)}",
         f"Host uptime is {_dur(_uptime())}",
         "",
-        f"Control plane : {frr or 'FRR'}",
-        f"Data plane    : {vpp or 'VPP'}",
+        "Module versions:",
+        f"  RM   路由管理模块 : {v['rm'] or '-'}",
+        f"  FWD  转发模块     : {v['fwd'] or '-'}",
+        f"  MGMT 管理模块     : {__import__('ge_ne').__version__}",
         f"Architecture  : {platform.machine()}  Kernel: {platform.release()}",
         f"Edition       : {'安全版' if node.profile.is_security else '路由版'}",
     ])
@@ -879,6 +1114,22 @@ def handle(shell, what: str) -> str | None:
             return ospf_peer(n, "brief" in w)
         if w[:2] == ["isis", "peer"]:
             return isis_peer(n, "verbose" in w)
+        if w[:2] == ["isis", "lsdb"]:
+            return isis_lsdb(n)
+        if w[:2] == ["isis", "route"]:
+            return isis_route(n)
+        if w[:2] == ["ospf", "lsdb"]:
+            return ospf_lsdb(n)
+        if w[:2] == ["ospf", "interface"]:
+            return ospf_interface(n)
+        if w[:2] == ["ospf", "routing"]:
+            return ospf_routing(n)
+        if w in (["ospf"], ["ospf", "brief"]):
+            return ospf_brief(n)
+        if w[:2] == ["bfd", "session"] or w == ["bfd"]:
+            return bfd_session(n, "verbose" in w)
+        if w in (["ip", "vpn-instance"], ["ip", "vpn-instance", "verbose"]):
+            return vpn_instance(n, "verbose" in w)
         if w == ["interface", "brief"]:
             return interface_brief(n)
         if w == ["interface"]:
@@ -945,7 +1196,7 @@ def alarm_active(node) -> str:
             "-" * 96]
     for i, (k, v) in enumerate(sorted(data.items(), key=lambda kv: kv[1].get("ts") or ""), 1):
         rows.append(f"{i:<9} {str(v.get('severity') or '-').capitalize():<9} {_local_ts(node, v.get('ts')):<20} "
-                    f"{k:<24} {v.get('text') or ''}")
+                    f"{k:<24} {_plane(v.get('text') or '')}")
     rows.append(f"Total {len(data)} active alarm(s)")
     return "\n".join(rows)
 
@@ -969,6 +1220,6 @@ def alarm_history(node, limit: int = 50) -> str:
     for e in events:
         rows.append(f"{e.get('seq', '-'):<9} {('Raise' if e.get('event') == 'raise' else 'Clear'):<8} "
                     f"{str(e.get('severity') or '-').capitalize():<9} {_local_ts(node, e.get('ts')):<20} "
-                    f"{e.get('key', ''):<24} {e.get('text') or ''}")
+                    f"{e.get('key', ''):<24} {_plane(e.get('text') or '')}")
     rows.append(f"Total {len(events)} record(s)（最近 {limit} 条）")
     return "\n".join(rows)
