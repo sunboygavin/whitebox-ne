@@ -567,7 +567,6 @@ COMMON = [
     "display qos car",
     "display apn",
     "display ifit",
-    "display ipsec sa",
     "display nat66",
     "display nat64",
     "display ztna",
@@ -590,7 +589,6 @@ USER = [
     "screen-length 0 [ temporary ]",
     "diagnose apn inject <STRING>",
     "diagnose ifit flow <STRING> [ count <1-1000> ]",
-    "diagnose ipsec <TEXT>",
     "diagnose acl <TEXT>",
     "diagnose nat66 src <X:X::X:X> dst <X:X::X:X>",
     "diagnose ztna <STRING> <0-100> [ <STRING> ]",
@@ -634,15 +632,9 @@ SYSTEM = [
     "dns server <IPADDR>",
     "dhcp enable",
     "ip pool <STRING>",
-    "ipsec proposal <STRING>",
-    "ipsec policy <STRING> <1-10000> isakmp",
-    "ike proposal <STRING>",
     "nat66 static local <X:X::X:X> external <X:X::X:X>",
     "nat64 prefix <X:X::X:X> [ <0-128> ]",
     "nat64 pool <A.B.C.D> <A.B.C.D>",
-    "firewall zone <STRING>",
-    "time-range <STRING> from <STRING> to <STRING>",
-    "security-policy",
     "ztna policy <STRING>",
     "ips enable",
     "alg enable",
@@ -679,7 +671,6 @@ INTERFACE = [
     "ospf network-type { p2p | broadcast }",
     "ospf timer hello <1-65535>",
     "ospf timer dead <1-235926000>",
-    "ipsec policy <STRING>",
     "dhcp select { global | interface }",
 ]
 
@@ -749,6 +740,26 @@ USER += _ops.USER_PATTERNS
 COMMON += _ops.DISPLAY_PATTERNS
 
 KW_HELP.update({k: v for k, v in _oam.KW_HELP.items() if k not in KW_HELP})
+from . import ipsec as _ipsec  # noqa: E402
+
+KW_HELP.update({k: v for k, v in _ipsec.KW_HELP.items() if k not in KW_HELP})
+SYSTEM += _ipsec.SYSTEM_PATTERNS
+INTERFACE += _ipsec.INTERFACE_PATTERNS
+COMMON += _ipsec.DISPLAY_PATTERNS
+USER += _ipsec.USER_PATTERNS
+from . import firewall as _fw  # noqa: E402
+
+KW_HELP.update({k: v for k, v in _fw.KW_HELP.items() if k not in KW_HELP})
+SYSTEM += _fw.SYSTEM_PATTERNS
+INTERFACE += _fw.INTERFACE_PATTERNS
+COMMON += _fw.DISPLAY_PATTERNS
+USER += _fw.USER_PATTERNS
+from . import l2ext as _l2  # noqa: E402
+
+KW_HELP.update({k: v for k, v in _l2.KW_HELP.items() if k not in KW_HELP})
+SYSTEM += _l2.SYSTEM_PATTERNS
+INTERFACE += _l2.INTERFACE_PATTERNS
+COMMON += _l2.DISPLAY_PATTERNS
 SYSTEM += _oam.SYSTEM_PATTERNS
 COMMON += _oam.DISPLAY_PATTERNS
 
@@ -816,32 +827,9 @@ VIEWS: dict[str, list[str]] = {
     "apn": ["match <TEXT>"],
     "ifit": ["period { 1 | 10 | 30 | 60 }", "flow <TEXT>"],
     "pool": ["network <A.B.C.D> mask <MASK>", "gateway-list <A.B.C.D>"],
-    "ipsec-proposal": [
-        "transform { esp | ah | ah-esp }",
-        "encapsulation-mode { tunnel | transport }",
-        "esp encryption-algorithm <STRING>",
-        "esp authentication-algorithm <STRING>",
-        "tunnel local <IPADDR>",
-        "tunnel remote <IPADDR>",
-    ],
-    "ike": ["encryption-algorithm <STRING>", "authentication-algorithm <STRING>", "<TEXT>"],
-    "ipsec-policy": ["proposal <STRING>"],
-    "zone": ["add interface <IFNAME>"],
-    "secpolicy": ["rule name <STRING>"],
-    "sec-rule": [
-        "source-zone <STRING>",
-        "destination-zone <STRING>",
-        "source-address <TEXT>",
-        "destination-address <TEXT>",
-        "source-ipv6 <TEXT>",
-        "destination-ipv6 <TEXT>",
-        "service <STRING>",
-        "application <STRING>",
-        "time-range <STRING>",
-        "mac-address <STRING>",
-        "action { permit | deny }",
-    ],
     "ztna": ["user <STRING>", "min-score <0-100>", "action { permit | deny }"],
+    **_ipsec.VIEW_PATTERNS,
+    **_fw.VIEW_PATTERNS,
 }
 
 _TREES: dict[tuple, Node] = {}
@@ -911,47 +899,68 @@ GENERIC = ("<STRING>", "<TEXT>")
 
 
 def walk(view: str, tokens: list[str], gview: str | None = "") -> Match:
-    """沿命令树匹配，关键字按唯一前缀展开；<TEXT> 吃掉剩余全部"""
-    node = tree(view, gview)
-    out: list[str] = []
-    for i, tok in enumerate(tokens):
-        kws = _kw_children(node)
-        if "<TEXT>" in node.children:
-            # <TEXT> 只在没有更具体的关键字/参数可走时吃掉剩余部分
-            others = [k for k in kws if k.startswith(tok.lower())] + [
-                p for p in _param_children(node) if p != "<TEXT>" and param_ok(p, tok)]
-            if not others:
-                out.extend(tokens[i:])
-                return Match(True, out, node.children["<TEXT>"])
-        exact = [k for k in kws if k == tok]
-        if exact:
-            out.append(tok)
-            node = node.children[tok]
-            continue
-        pref = [k for k in kws if k.startswith(tok.lower())]
-        params = [p for p in _param_children(node) if p != "<TEXT>" and param_ok(p, tok)]
-        typed = [p for p in params if p not in GENERIC]
-        if len(pref) == 1 and not typed:
-            # 唯一的关键字前缀优先于任意字符串参数（dis ip rou 不被当成名字）
-            out.append(pref[0])
-            node = node.children[pref[0]]
-            continue
-        if typed:
-            params = typed
+    """沿命令树匹配，关键字按唯一前缀展开；<TEXT> 吃掉剩余全部。
+
+    同一位置可能有多个候选（例如 ipv6 address 后面既可以是 <PREFIX> 也可以是 <X:X::X:X> <0-128>），
+    按优先级逐个试，走不通就回溯换下一个；都走不通时，报错位置取走得最远的那条。
+    """
+    return _walk(tree(view, gview), tokens, 0, [])
+
+
+def _candidates(node: Node, tok: str) -> tuple[list[tuple[str, str]], bool]:
+    """返回 [(展开后的词, 子节点键)]，以及是否为关键字前缀二义"""
+    kws = _kw_children(node)
+    exact = [k for k in kws if k == tok]
+    pref = [k for k in kws if k.startswith(tok.lower())]
+    params = [p for p in _param_children(node) if p != "<TEXT>" and param_ok(p, tok)]
+    typed = [p for p in params if p not in GENERIC]
+    generic = [p for p in params if p in GENERIC]
+    order = lambda ps: sorted(ps, key=lambda p: not node.children[p].on_native)  # noqa: E731
+    cands: list[tuple[str, str]] = []
+    if exact:
+        cands.append((tok, tok))
+    if len(pref) == 1 and not typed:
+        # 唯一的关键字前缀优先于任意字符串参数（dis ip rou 不被当成名字）
+        if not exact:
+            cands.append((pref[0], pref[0]))
+        cands += [(tok, p) for p in order(generic)]
+    else:
         # 手写命令的参数优先（同一位置生成命令也有参数时）
-        params.sort(key=lambda p: not node.children[p].on_native)
-        if params:
-            out.append(tok)
-            node = node.children[params[0]]
-            continue
-        if len(pref) == 1:
-            out.append(pref[0])
-            node = node.children[pref[0]]
-            continue
-        if len(pref) > 1:
-            return Match(False, out, node, i, ambiguous=True)
-        return Match(False, out, node, i)
-    return Match(True, out, node)
+        cands += [(tok, p) for p in order(typed or generic)]
+        if typed:
+            cands += [(tok, p) for p in order(generic)]
+        if len(pref) == 1 and not exact:
+            cands.append((pref[0], pref[0]))
+    ambiguous = not cands and len(pref) > 1
+    return cands, ambiguous
+
+
+def _walk(node: Node, tokens: list[str], i: int, out: list[str]) -> Match:
+    if i >= len(tokens):
+        return Match(True, out, node)
+    tok = tokens[i]
+    if "<TEXT>" in node.children:
+        kws = _kw_children(node)
+        others = [k for k in kws if k.startswith(tok.lower())] + [
+            p for p in _param_children(node) if p != "<TEXT>" and param_ok(p, tok)]
+        if not others:
+            return Match(True, out + tokens[i:], node.children["<TEXT>"])
+    cands, ambiguous = _candidates(node, tok)
+    if "<TEXT>" in node.children and cands:
+        cands.append(("\x00TEXT", "<TEXT>"))
+    if not cands:
+        return Match(False, out, node, i, ambiguous=ambiguous)
+    fail: Match | None = None
+    for word, key in cands:
+        if word == "\x00TEXT":
+            return Match(True, out + tokens[i:], node.children["<TEXT>"])
+        m = _walk(node.children[key], tokens, i + 1, out + [word])
+        if m.ok:
+            # 按优先级取第一条走得通的（? 帮助、Tab 补全靠这个顺序）；走不通才回溯换候选
+            return m
+        if fail is None or m.error_pos > fail.error_pos:
+            fail = m
+    return fail  # type: ignore[return-value]
 
 
 def _kwh(k: str) -> str:

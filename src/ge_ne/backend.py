@@ -73,6 +73,13 @@ class LiveBackend:
 
     def frr_set(self, *lines: str) -> str:
         out = self.vtysh("configure terminal", *lines, "end")
+        # 告诉主程序 FRR 配置变了，由它 write memory 落盘（守护进程重启后据此恢复）
+        try:
+            from pathlib import Path as _P
+
+            _P(f"/var/lib/whitebox/{self.frr_instance}/.frr-dirty").touch()
+        except OSError:
+            pass
         bad = []
         for line in out.splitlines():
             if "Unknown command" in line or line.strip().startswith("% "):
@@ -80,6 +87,37 @@ class LiveBackend:
         if bad:
             raise CommandError("\n".join(bad))
         return out
+
+    def frr_hostname(self, name: str) -> int:
+        """把主机名直接下到每个 FRR 守护进程。
+
+        FRR 8.4 的 vtysh 在本地执行 hostname 命令、不转发给守护进程（守护进程一直用系统主机名），
+        IS-IS 动态主机名、BGP hostname 能力、日志前缀都因此不对。这里绕过 vtysh，走守护进程自己的
+        vty unix socket（vtysh 与守护进程之间的协议：命令以 \\0 结尾，应答以 3 个 \\0 + 状态字节结束）。
+        返回成功的守护进程个数。"""
+        import glob
+        import socket
+
+        ok = 0
+        for path in glob.glob(f"/var/run/frr/{self.frr_instance}/*.vty"):
+            if path.endswith("/watchfrr.vty") or path.endswith("/mgmtd.vty"):
+                continue
+            try:
+                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sk:
+                    sk.settimeout(3)
+                    sk.connect(path)
+                    for cmd in ("enable", "configure terminal", f"hostname {name}", "end"):
+                        sk.sendall(cmd.encode() + b"\0")
+                        buf = b""
+                        while not (len(buf) >= 4 and buf[-4:-1] == b"\0\0\0"):
+                            chunk = sk.recv(4096)
+                            if not chunk:
+                                break
+                            buf += chunk
+                    ok += 1
+            except OSError:
+                continue
+        return ok
 
     def vpp(self, line: str) -> str:
         proc = self.run(["vppctl", "-s", self.vpp_sock, line])
@@ -122,6 +160,10 @@ class DryBackend:
         self.calls.append(("frr", lines))
         return ""
 
+    def frr_hostname(self, name: str) -> int:
+        self.calls.append(("frr_hostname", name))
+        return 0
+
     def vpp(self, line: str) -> str:
         self.calls.append(("vpp", line))
         if line.startswith("create host-interface"):
@@ -130,8 +172,10 @@ class DryBackend:
         if line.startswith("create sub-interfaces"):
             parts = line.split()
             return f"{parts[-2]}.{parts[-1]}"
-        if line.startswith("create gre"):
-            return "gre0"
+        if line.startswith("create gre") or line.startswith("create ipip"):
+            kind = "gre" if line.startswith("create gre") else "ipip"
+            w = line.split()
+            return f"{kind}{w[w.index('instance') + 1]}" if "instance" in w else f"{kind}0"
         if line.startswith("create loopback"):
             self._loops = getattr(self, "_loops", -1) + 1
             return f"loop{self._loops}"

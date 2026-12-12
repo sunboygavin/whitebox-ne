@@ -1,0 +1,27 @@
+# 网元主程序。每个网元一个实例：systemctl enable --now whitebox-ne@<网元名>
+# 参数（可选）放在 /etc/whitebox-ne/<网元名>.env，例如：
+#   NE_PROFILE=routing
+#   NE_PORT_COUNT=4
+[Unit]
+Description=WhiteBox NE %i (VPP + FRR + management)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=notify
+NotifyAccess=all
+Environment=NE_PROFILE=routing
+EnvironmentFile=-/etc/whitebox-ne/%i.env
+ExecStart=/opt/whitebox-ne/scripts/start-ne.sh ${NE_PROFILE} %i
+ExecStop=/opt/whitebox-ne/scripts/stop-ne.sh %i
+# 主程序每秒喂狗；300 秒没喂（主循环卡死）systemd 会杀掉重启（热重启、启动重试期间不喂狗，留足余量）
+WatchdogSec=300
+Restart=always
+RestartSec=5
+TimeoutStartSec=300
+TimeoutStopSec=60
+LimitNOFILE=65536
+LimitMEMLOCK=infinity
+
+[Install]
+WantedBy=multi-user.target

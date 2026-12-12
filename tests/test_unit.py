@@ -300,18 +300,13 @@ class L3VpnTest(unittest.TestCase):
             "interface GE0/0/0",
             "bandwidth 1000000",
             "quit",
-            "time-range work from 08:00 to 18:00",
             "security-policy",
             "rule name r1",
             "source-zone trust",
             "destination-zone untrust",
-            "source-address 10.1.1.0/24",
-            "destination-address 10.9.0.0/24",
-            "source-ipv6 2001:db8:1::/64",
-            "destination-ipv6 2001:db8:90::/64",
+            "source-address 10.1.1.0 24",
+            "destination-address 10.9.0.0 mask 255.255.255.0",
             "service tcp",
-            "application http",
-            "time-range work",
             "action permit",
         ])
         self.assertNotIn("Error:", text, text)
@@ -319,11 +314,11 @@ class L3VpnTest(unittest.TestCase):
         self.assertEqual(pol["bsid"], "2001:db8:a::b1")
         self.assertEqual(pol["steer"], "10.20.1.0/24")
         self.assertEqual(node.ifs["GE0/0/0"]["bandwidth"], 1000000)
-        rule = node.engine.policies[-1]
-        self.assertEqual(rule.src_addr, "10.1.1.0/24")
-        self.assertEqual(rule.src6, "2001:db8:1::/64")
-        self.assertEqual(rule.dst6, "2001:db8:90::/64")
-        self.assertEqual(node.engine.time_ranges["work"]["from"], "08:00")
+        rule = node.firewall["rules"][-1]
+        self.assertEqual(rule["src"], ["10.1.1.0/24"])
+        self.assertEqual(rule["dst"], ["10.9.0.0/24"])
+        self.assertEqual(rule["service"], ["tcp"])
+        self.assertIn("不支持", shell.execute("application http"))
         vpp = "\n".join(c[1] for c in node.backend.calls if c[0] == "vpp")
         self.assertIn("sr policy add bsid 2001:db8:a::b1 next 2001:db8:b::d4", vpp)
         self.assertIn("sr steer l3 10.20.1.0/24 via bsid 2001:db8:a::b1", vpp)
@@ -429,9 +424,8 @@ class CliDryTest(unittest.TestCase):
         self.assertNotIn("Error:", text, text)
         self.assertTrue(node.engine.nat66)
         self.assertIn("64:ff9b::/96", node.engine.nat64_prefix)
-        self.assertGreaterEqual(len(node.engine.ipsec_proposals), 2)
-        diag = shell.execute("diagnose ipsec encrypt 1")
-        self.assertIn("ok=True", diag)
+        self.assertIn("1", node.ipsec["ike_proposals"])
+        self.assertEqual(node.ipsec["proposals"]["1"]["enc"], "aes-256")
         alg = shell.execute("diagnose alg ftp")
         self.assertIn("ftp", alg)
         ips = shell.execute("diagnose ips scan")
@@ -775,3 +769,234 @@ class MgmtPlaneTest(unittest.TestCase):
         out = sh.execute("display current-configuration configuration isis")
         self.assertIn("cost-style wide", out)
         self.assertTrue(sh.execute("display current-configuration | count").startswith("Total lines:"))
+
+
+class IpsecCliTest(unittest.TestCase):
+    """IPsec（IKEv2，隧道接口）：华为命令 → VPP ikev2/ipip 下发、运行配置、密钥不落明文"""
+
+    def _shell(self, profile="security"):
+        tmp = tempfile.mkdtemp()
+        backend = DryBackend(datapath="cpbridge")
+        node = Node(load_profile(profile), backend, tmp)
+        return Shell(node), backend
+
+    CFG = ["system-view",
+           "interface GE0/0/0", "ip address 192.0.2.1 255.255.255.0", "quit",
+           "ike proposal 10", "encryption-algorithm aes-256", "authentication-algorithm sha2-256", "dh group14",
+           "quit",
+           "ike peer HQ", "undo version 1", "pre-shared-key cipher Test@123", "ike-proposal 10",
+           "remote-address 192.0.2.2", "dpd type periodic", "dpd idle-time 10", "quit",
+           "ipsec proposal P1", "esp authentication-algorithm sha2-256", "esp encryption-algorithm aes-gcm-256",
+           "quit",
+           "ipsec profile PF1", "ike-peer HQ", "proposal P1", "quit",
+           "interface Tunnel1", "ip address 172.16.0.1 255.255.255.252", "tunnel-protocol ipsec",
+           "source GE0/0/0", "destination 192.0.2.2", "ipsec profile PF1", "quit",
+           "ip route-static 10.2.0.0 255.255.255.0 Tunnel1"]
+
+    def test_config_programs_vpp(self):
+        sh, be = self._shell()
+        for ln in self.CFG:
+            out = sh.execute(ln)
+            self.assertFalse(out.startswith("Error"), f"{ln}: {out}")
+        vpp = [c[1] for c in be.calls if c[0] == "vpp"]
+        self.assertIn("create ipip tunnel src 192.0.2.1 dst 192.0.2.2 instance 1", vpp)
+        self.assertIn("set interface tag ipip1 tun1", vpp)
+        self.assertIn("ikev2 profile add tun1", vpp)
+        self.assertIn("ikev2 profile set tun1 tunnel ipip1", vpp)
+        self.assertIn("ikev2 profile set tun1 auth shared-key-mic string Test@123", vpp)
+        self.assertIn("ikev2 profile set tun1 ike-crypto-alg aes-cbc 256 ike-integ-alg hmac-sha2-256-128 "
+                      "ike-dh modp-2048", vpp)
+        self.assertIn("ikev2 profile set tun1 esp-crypto-alg aes-gcm-16 256", vpp)
+        self.assertIn("ikev2 profile set tun1 responder host-ge000 192.0.2.2", vpp)
+        self.assertIn("ikev2 set liveness 10 3", vpp)
+        frr = [" ".join(c[1]) for c in be.calls if c[0] == "frr"]
+        self.assertTrue(any("interface tun1" in f and "ip address 172.16.0.1/30" in f for f in frr))
+        self.assertTrue(any("ip route 10.2.0.0/24 tun1" in f for f in frr), frr[-3:])
+
+    def test_running_config_and_secret(self):
+        sh, be = self._shell()
+        for ln in self.CFG:
+            sh.execute(ln)
+        rc = sh.execute("display current-configuration")
+        for want in ("ike proposal 10", "ike peer HQ", " ike-proposal 10", " remote-address 192.0.2.2",
+                     "ipsec proposal P1", " esp encryption-algorithm aes-gcm-256", "ipsec profile PF1",
+                     " ike-peer HQ", "interface Tunnel1", " tunnel-protocol ipsec", " source GE0/0/0",
+                     " destination 192.0.2.2", " ipsec profile PF1"):
+            self.assertIn(want, rc)
+        self.assertNotIn("Test@123", rc)
+        self.assertIn(" pre-shared-key cipher %^%#", rc)
+        state = (sh.node.root / "state.json").read_text(encoding="utf-8")
+        self.assertNotIn("Test@123", state, "state.json 与命令回放里不能有明文预共享密钥")
+        audit = (sh.node.root / "audit.log").read_text(encoding="utf-8")
+        self.assertNotIn("Test@123", audit)
+        # 回放：密文命令能在另一台（同一密钥目录）还原
+        sh2 = Shell(Node(load_profile("security"), DryBackend(datapath="cpbridge"), str(sh.node.root)))
+        for ln in sh.node.applied_cli:
+            out = sh2.execute(ln)
+            self.assertFalse(out.startswith("Error"), f"{ln}: {out}")
+        self.assertEqual(sh2.node.ipsec["ike_peers"]["HQ"]["remote"], "192.0.2.2")
+
+    def test_rejects_weak_and_unsupported(self):
+        sh, _ = self._shell()
+        sh.execute("system-view")
+        sh.execute("ike proposal 1")
+        self.assertTrue(sh.execute("encryption-algorithm des").lstrip(" ^\n").startswith("Error"))
+        self.assertTrue(sh.execute("dh group1").lstrip(" ^\n").startswith("Error"))
+        sh.execute("quit")
+        sh.execute("ike peer A")
+        self.assertTrue(sh.execute("version 1").lstrip(" ^\n").startswith("Error"))
+        self.assertTrue(sh.execute("ike-proposal 55").lstrip(" ^\n").startswith("Error"))
+        self.assertTrue(sh.execute("pre-shared-key simple has space").lstrip(" ^\n").startswith("Error"))
+        sh.execute("quit")
+        sh.execute("ipsec proposal X")
+        self.assertTrue(sh.execute("transform ah").lstrip(" ^\n").startswith("Error"))
+        sh.execute("quit")
+        sh.execute("ipsec profile Y")
+        self.assertTrue(sh.execute("pfs dh-group14").lstrip(" ^\n").startswith("Error"))
+        self.assertTrue(sh.execute("ike-peer NOPE").lstrip(" ^\n").startswith("Error"))
+
+    def test_reference_protection_and_delete(self):
+        sh, be = self._shell()
+        for ln in self.CFG:
+            sh.execute(ln)
+        self.assertTrue(sh.execute("undo ipsec profile PF1").lstrip(" ^\n").startswith("Error"))
+        self.assertTrue(sh.execute("undo ike peer HQ").lstrip(" ^\n").startswith("Error"))
+        self.assertTrue(sh.execute("undo ike proposal 10").lstrip(" ^\n").startswith("Error"))
+        self.assertFalse(sh.execute("undo ip route-static 10.2.0.0 255.255.255.0 Tunnel1").lstrip(" ^\n").startswith("Error"))
+        self.assertEqual(sh.execute("undo interface Tunnel1"), "")
+        vpp = [c[1] for c in be.calls if c[0] == "vpp"]
+        self.assertIn("ikev2 profile del tun1", vpp)
+        self.assertFalse(sh.execute("undo ipsec profile PF1").lstrip(" ^\n").startswith("Error"))
+
+    def test_gre_tunnel(self):
+        sh, be = self._shell("routing")
+        for ln in ["system-view", "interface GE0/0/1", "ip address 198.51.100.1 255.255.255.0", "quit",
+                   "interface Tunnel2", "tunnel-protocol gre", "source 198.51.100.1", "destination 198.51.100.9",
+                   "ip address 172.16.9.1 255.255.255.252"]:
+            out = sh.execute(ln)
+            self.assertFalse(out.startswith("Error"), f"{ln}: {out}")
+        vpp = [c[1] for c in be.calls if c[0] == "vpp"]
+        self.assertIn("create gre tunnel src 198.51.100.1 dst 198.51.100.9 instance 2", vpp)
+        self.assertIn("set interface tag gre2 tun2", vpp)
+        self.assertTrue(sh.execute("ipsec profile X").lstrip(" ^\n").startswith("Error"))
+
+    def test_routing_profile_requires_module(self):
+        sh, _ = self._shell("routing")
+        sh.execute("system-view")
+        self.assertIn("未启用", sh.execute("ike proposal 10"))
+
+
+class FirewallTest(unittest.TestCase):
+    """安全区域/安全策略/NAT：华为命令 → VPP acl-plugin（permit+reflect）与 nat44-ed"""
+
+    CFG = ["system-view",
+           "interface GE0/0/0", "ip address 192.0.2.11 255.255.255.0", "quit",
+           "interface GE0/0/1", "ip address 10.1.0.1 255.255.255.0", "quit",
+           "ip route-static 10.8.0.0 255.255.0.0 10.1.0.254",
+           "firewall zone trust", "add interface GE0/0/1", "quit",
+           "firewall zone untrust", "add interface GE0/0/0", "quit",
+           "security-policy",
+           "rule name lan-web", "source-zone trust", "destination-zone untrust", "service http",
+           "service https", "service icmp", "action permit", "quit",
+           "rule name web-in", "source-zone untrust", "destination-zone trust",
+           "destination-address 10.1.0.10 32", "service protocol tcp destination-port 80", "action permit", "quit",
+           "quit",
+           "interface GE0/0/0", "nat outbound 2000",
+           "nat server protocol tcp global current-interface 8080 inside 10.1.0.10 80", "quit"]
+
+    def _shell(self):
+        node = Node(load_profile("security"), DryBackend(datapath="cpbridge"), tempfile.mkdtemp())
+        return Shell(node), node.backend
+
+    def test_compile_and_program(self):
+        sh, be = self._shell()
+        for ln in self.CFG:
+            out = sh.execute(ln)
+            self.assertNotIn("Error", out, f"{ln}: {out}")
+        from ge_ne import firewall
+
+        acls = firewall.compile_acls(sh.node)
+        self.assertEqual(set(acls), {"GE0/0/1"}, "在高优先级一侧（trust）接口上执行，WAN 口留给 NAT")
+        in_rules = acls["GE0/0/1"]["in"]
+        out_rules = acls["GE0/0/1"]["out"]
+        # trust 网段 = 直连 + 静态路由；去往 trust 自己的不管
+        self.assertEqual(in_rules[:2], ["permit src 0.0.0.0/0 dst 10.1.0.0/24", "permit src 0.0.0.0/0 dst 10.8.0.0/16"])
+        self.assertIn("permit+reflect src 0.0.0.0/0 dst 0.0.0.0/0 proto 6 sport 0-65535 dport 80-80", in_rules)
+        self.assertIn("deny src 0.0.0.0/0 dst 0.0.0.0/0", in_rules)
+        self.assertLess(in_rules.index("permit+reflect src 0.0.0.0/0 dst 0.0.0.0/0 proto 1"),
+                        in_rules.index("deny src 0.0.0.0/0 dst 0.0.0.0/0"))
+        self.assertIn("permit+reflect src 0.0.0.0/0 dst 10.1.0.10/32 proto 6 sport 0-65535 dport 80-80", out_rules)
+        self.assertIn("deny src 0.0.0.0/0 dst 0.0.0.0/0", out_rules)
+        self.assertEqual(out_rules[-1], "permit src 0.0.0.0/0 dst 0.0.0.0/0")
+        vpp = [c[1] for c in be.calls if c[0] == "vpp"]
+        self.assertTrue(any(v.startswith("set acl-plugin interface host-ge001 input acl") for v in vpp))
+        self.assertTrue(any(v.startswith("set acl-plugin interface host-ge001 output acl") for v in vpp))
+        self.assertIn("nat44 plugin enable sessions 64000", vpp)
+        self.assertIn("set interface nat44 out host-ge000 output-feature", vpp)
+        self.assertIn("nat44 add interface address host-ge000", vpp)
+        self.assertIn("nat44 add static mapping tcp local 10.1.0.10 80 external host-ge000 8080", vpp)
+
+    def test_idempotent_and_running_config(self):
+        sh, be = self._shell()
+        for ln in self.CFG:
+            sh.execute(ln)
+        n = len(be.calls)
+        sh.execute("interface GE0/0/1")
+        sh.execute("description lan")
+        sh.execute("quit")
+        acl_calls = [c for c in be.calls[n:] if c[0] == "vpp" and "acl" in c[1]]
+        self.assertEqual(acl_calls, [], "无关改动不应重下发 ACL")
+        rc = sh.execute("display current-configuration")
+        for want in ("firewall zone trust", " add interface GE0/0/1", "security-policy", " rule name lan-web",
+                     "  service http", "  service protocol tcp destination-port 80", "  action permit",
+                     " nat outbound 2000", " nat server protocol tcp global current-interface 8080 inside 10.1.0.10 80"):
+            self.assertIn(want, rc)
+        # 回放还原
+        sh2 = Shell(Node(load_profile("security"), DryBackend(datapath="cpbridge"), tempfile.mkdtemp()))
+        for ln in sh.node.applied_cli:
+            out = sh2.execute(ln)
+            self.assertNotIn("Error", out, ln)
+        self.assertEqual(firewall_rules(sh2), firewall_rules(sh))
+
+    def test_errors(self):
+        sh, _ = self._shell()
+        sh.execute("system-view")
+        self.assertIn("Error", sh.execute("undo firewall zone trust"))
+        sh.execute("firewall zone mine")
+        self.assertIn("Error", sh.execute("add interface GE0/0/1"), "没设优先级不能加接口")
+        self.assertIn("Error", sh.execute("set priority 85"), "优先级不能与 trust 冲突")
+        sh.execute("quit")
+        sh.execute("interface GE0/0/0")
+        self.assertIn("Error", sh.execute("nat outbound 2000 address-group 9"))
+
+
+def firewall_rules(sh):
+    return [(r["name"], r["src_zone"], r["dst_zone"], r["src"], r["dst"], r["service"], r["action"])
+            for r in sh.node.firewall["rules"]]
+
+
+class LldpVrrpTest(unittest.TestCase):
+    def test_lldp_and_vrrp_program_vpp(self):
+        node = Node(load_profile("routing"), DryBackend(datapath="cpbridge"), tempfile.mkdtemp())
+        sh = Shell(node)
+        for ln in ["system-view", "sysname R1", "interface LoopBack0", "ip address 1.1.1.1 255.255.255.255", "quit",
+                   "interface GE0/0/0", "description to-core", "quit",
+                   "interface GE0/0/1", "ip address 10.1.0.2 255.255.255.0",
+                   "vrrp vrid 1 virtual-ip 10.1.0.254", "vrrp vrid 1 priority 120",
+                   "vrrp vrid 1 track interface GE0/0/0 reduced 30", "undo lldp enable", "quit",
+                   "lldp enable"]:
+            out = sh.execute(ln)
+            self.assertNotIn("Error", out, f"{ln}: {out}")
+        vpp = [c[1] for c in node.backend.calls if c[0] == "vpp"]
+        self.assertIn("set lldp system-name R1 tx-interval 30 tx-hold 4", vpp)
+        self.assertIn("set interface lldp host-ge000 port-desc to-core mgmt-ip4 1.1.1.1", vpp)
+        self.assertIn("set interface lldp host-ge001 disable", vpp)
+        self.assertIn("vrrp vr add host-ge001 vr_id 1 priority 120 interval 100 accept_mode 10.1.0.254", vpp)
+        self.assertIn("vrrp proto start host-ge001 vr_id 1", vpp)
+        rc = sh.execute("display current-configuration")
+        for want in ("lldp enable", " vrrp vrid 1 virtual-ip 10.1.0.254", " vrrp vrid 1 priority 120",
+                     " vrrp vrid 1 track interface GE0/0/0 reduced 30", " undo lldp enable"):
+            self.assertIn(want, rc)
+        sh.execute("interface GE0/0/1")
+        self.assertIn("Error", sh.execute("vrrp vrid 2 virtual-ip 192.168.9.1"), "虚地址必须与接口同网段")
+        self.assertIn("Error", sh.execute("vrrp vrid 3 priority 50"), "备份组不存在")

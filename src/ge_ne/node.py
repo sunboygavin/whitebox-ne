@@ -81,6 +81,9 @@ class Node(Srv6EvpnMixin):
         self.aaa: dict[str, dict] = {}
         self.mgmt: dict = {}
         self.oam: dict = {}
+        self.ipsec: dict = {}
+        self.firewall: dict = {}
+        self.l2ext: dict = {}
         self.cfg_extra: dict[str, list[str]] = {}
         self.vrrp: list[dict] = []
         self.gre: list[dict] = []
@@ -124,6 +127,9 @@ class Node(Srv6EvpnMixin):
             "aaa": self.aaa,
             "mgmt": self.mgmt,
             "oam": self.oam,
+            "ipsec": self.ipsec,
+            "firewall": self.firewall,
+            "l2ext": self.l2ext,
             "cfg_extra": self.cfg_extra,
             "vrrp": self.vrrp,
             "gre": self.gre,
@@ -133,8 +139,11 @@ class Node(Srv6EvpnMixin):
             "engine": self._engine_dump(),
         }
         path = self.root / "state.json"
-        path.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
-        os.chmod(path, 0o640)
+        # 原子写：常驻服务（IPsec/OAM 对账）随时在读，不能读到写了一半的文件
+        tmp = path.with_name(f".state.json.{os.getpid()}.tmp")
+        tmp.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+        os.chmod(tmp, 0o640)
+        os.replace(tmp, path)
         (self.root / "openconfig.json").write_text(
             json.dumps(self.openconfig(), indent=2, ensure_ascii=False), encoding="utf-8"
         )
@@ -333,7 +342,10 @@ class Node(Srv6EvpnMixin):
             # 子接口 VPP 名 host-geXXX.V，去掉 host- 就是控制面名，不需要 tag
             self.backend.vpp_ok(f"set interface state {spec['vpp']} up")
             return
-        if kind in ("loopback", "vlanif", "tunnel"):
+        if kind == "tunnel":
+            # 隧道接口在 tunnel-protocol/source/destination 配齐后由 ipsec.apply_tunnel 建（ipip/gre）
+            return
+        if kind in ("loopback", "vlanif"):
             created = self.backend.vpp("create loopback interface").strip().split()
             vpp = created[-1] if created else ""
             if not vpp or "unknown" in vpp.lower():
@@ -671,6 +683,16 @@ class Node(Srv6EvpnMixin):
         if st.get("ipv6"):
             self.undo_ipv6({**spec, "vpp": st.get("vpp", spec["vpp"])})
         vpp = st.get("vpp") or spec["vpp"]
+        if spec["kind"] == "tunnel":
+            from .ipsec import _teardown
+
+            if st.get("vpp_applied"):
+                _teardown(self, st["vpp_applied"])
+            if self.cpbridge:
+                self.backend.frr_set(f"no interface {spec['linux']}")
+            self.ifs.pop(key)
+            self.note(f"interface {key} deleted")
+            return
         if self.cpbridge:
             if spec["kind"] == "ge":
                 self.backend.vpp_ok(f"delete sub-interface {vpp}")
@@ -979,58 +1001,6 @@ class Node(Srv6EvpnMixin):
             f"set acl-plugin acl {action} src {src} proto 0"
         )
 
-    def ipsec_proposal(self, name: str, **fields) -> None:
-        self.require("ipsec")
-        alg = fields.get("encryption", "aes-gcm-128")
-        if alg.startswith("sm"):
-            self.require("gm")
-        mode = fields.get("mode", "tunnel")
-        if mode not in ("tunnel", "transport"):
-            raise ValueError("IPsec 模式只能是 tunnel 或 transport")
-        key = fields.get("key") or _lab_key(alg, name)
-        fields["key"] = key
-        fields["spi"] = fields.get("spi") or (0x2000 + (abs(hash(name)) % 1000))
-        self.engine.add_proposal(name, **fields)
-        self._program_sa(name, fields)
-
-    def _program_sa(self, name: str, fields: dict) -> None:
-        alg = fields["encryption"]
-        if alg.startswith("sm"):
-            self.engine.add_sa({"name": name, "alg": alg, "mode": fields.get("mode"), "dataplane": "gm-engine"})
-            return
-        vpp_alg = {
-            "aes-gcm-128": "aes-gcm-128",
-            "aes-gcm-192": "aes-gcm-192",
-            "aes-gcm-256": "aes-gcm-256",
-            "aes-cbc-128": "aes-cbc-128",
-            "aes-cbc-192": "aes-cbc-192",
-            "aes-cbc-256": "aes-cbc-256",
-            "3des-cbc": "3des-cbc",
-            "des-cbc": "des-cbc",
-        }.get(alg, alg)
-        spi = int(fields["spi"])
-        said = 100 + (spi % 400)
-        key = fields["key"]
-        cmd = f"ipsec sa add {said} spi {spi} crypto-alg {vpp_alg} crypto-key {key}"
-        if vpp_alg.startswith("aes-cbc") or vpp_alg.endswith("des-cbc") or "3des" in vpp_alg:
-            integ = "0" * 64
-            cmd += f" integ-alg sha-256-128 integ-key {integ}"
-        if fields.get("mode") == "tunnel" and fields.get("local") and fields.get("remote"):
-            cmd += f" tunnel-src {fields['local']} tunnel-dst {fields['remote']}"
-        out = self.backend.vpp(cmd)
-        lowered = (out or "").lower()
-        plane = "vpp"
-        if "unknown" in lowered or "parse error" in lowered or "failed" in lowered:
-            plane = "engine"
-            self.note(f"ipsec sa kept in engine; vpp rejected ({out})")
-        self.engine.add_sa(
-            {"name": name, "alg": alg, "mode": fields.get("mode"), "spi": spi, "vpp": out, "dataplane": plane}
-        )
-
-    def add_ipsec_policy(self, name: str, proposal: str) -> None:
-        self.require("ipsec")
-        self.engine.add_policy(name, proposal=proposal)
-
     def _vpp_optional(self, line: str) -> str:
         try:
             return self.backend.vpp_ok(line)
@@ -1124,6 +1094,14 @@ class Node(Srv6EvpnMixin):
             for x in self.isis.get("extra") or []:
                 lines.append(f" {x}")
             lines.append("#")
+        from .firewall import running_config as _fw_rc
+        from .ipsec import running_config as _ipsec_rc
+
+        from .l2ext import running_config as _l2_rc
+
+        lines.extend(_l2_rc(self))
+        lines.extend(_ipsec_rc(self))
+        lines.extend(_fw_rc(self))
         isis_ifs = set((self.isis or {}).get("interfaces") or [])
         isis_v6 = set((self.isis or {}).get("ipv6_interfaces") or [])
         for st in sorted(self.ifs.values(), key=lambda x: _if_sort_key(x["huawei"])):
@@ -1146,6 +1124,15 @@ class Node(Srv6EvpnMixin):
             if st.get("ipv6"):
                 a6, l6 = st["ipv6"].split("/")
                 lines.append(f" ipv6 address {a6} {l6}")
+            if st.get("kind") == "tunnel":
+                from .ipsec import interface_lines
+
+                lines.extend(interface_lines(st))
+            from .firewall import interface_lines as _fw_if
+            from .l2ext import interface_lines as _l2_if
+
+            lines.extend(_fw_if(self, st["huawei"]))
+            lines.extend(_l2_if(self, st["huawei"]))
             if st["huawei"] in isis_ifs and self.isis:
                 lines.append(f" isis enable {self.isis['id']}")
             if st["huawei"] in isis_v6 and self.isis:
@@ -1230,10 +1217,6 @@ class Node(Srv6EvpnMixin):
         for name, inst in self.engine.ifit.items():
             lines.append(f"ifit instance {name} period {inst.period} vpn {inst.vpn}")
         if p.is_security:
-            for name, prop in self.engine.ipsec_proposals.items():
-                lines.append(
-                    f"ipsec proposal {name} mode {prop.get('mode')} encryption {prop.get('encryption')}"
-                )
             for item in self.engine.nat66:
                 lines.append(f"nat66 static local {item['local']} external {item['external']}")
             if self.engine.nat64_prefix:
@@ -1370,22 +1353,6 @@ def _same_subnet(nh: str, cidr: str) -> bool:
 def _ipv4_int(ip: str) -> int:
     p = [int(x) for x in ip.split(".")]
     return (p[0] << 24) | (p[1] << 16) | (p[2] << 8) | p[3]
-
-
-def _lab_key(alg: str, name: str) -> str:
-    # 实验密钥，只用于虚拟化网元自测，不是生产密钥。长度按算法固定，进程间稳定。
-    import hashlib
-
-    n = {
-        "des-cbc": 8,
-        "3des-cbc": 24,
-        "aes-cbc-192": 24,
-        "aes-cbc-256": 32,
-        "aes-gcm-192": 24,
-        "aes-gcm-256": 32,
-    }.get(alg, 16)
-    digest = hashlib.sha256(f"{name}:{alg}".encode()).hexdigest()
-    return (digest * 4)[: n * 2]
 
 
 def dry_node(profile_name: str = "routing") -> Node:

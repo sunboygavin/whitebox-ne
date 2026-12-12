@@ -45,7 +45,6 @@ DISPLAY_PATTERNS = [
     "display segment-routing ipv6 local-sid { end | end-dt4 | end-dt6 | end-x } [ forwarding ]",
     "display fib [ vpn-instance <STRING> ]",
     "display ipv6 fib [ vpn-instance <STRING> ]",
-    "display lldp neighbor [ brief ]",
     "display mpls ldp session",
     "display traffic policy",
     "display bgp vpnv4 all routing-table",
@@ -55,7 +54,7 @@ DISPLAY_PATTERNS = [
     "display ospf interface",
     "display ospf lsdb",
     "display dhcp server statistics",
-    "display vrrp [ brief ]",
+    "display process",
 ]
 
 
@@ -161,6 +160,22 @@ def handle_display(shell, what: str) -> str | None:
     w = what.split()
     if not w:
         return None
+    if w == ["process"]:
+        try:
+            data = json.loads((node.root / "process.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return "Info: 主程序状态不可读（网元未以 --foreground 方式由主程序托管？）"
+        rows = [f"Supervisor PID {data.get('supervisor_pid')}  since {data.get('since')}  updated {data.get('updated')}", "",
+                "Process      PID      State       Uptime(s)  Restarts  Restarts(5min)  LastExit",
+                "-" * 86]
+        for c in data.get("children") or []:
+            rows.append(f"{c['name']:<12} {str(c.get('pid') or '-'):<8} {c['state']:<11} {c['uptime']:<10} "
+                        f"{c['restarts']:<9} {c['restarts_5min']:<15} {c.get('last_exit') or '-'}")
+        rows.append("")
+        rows += [f"{t['name']:<16} {t['state']}" for t in data.get("threads") or []]
+        if data.get("events"):
+            rows += ["", "Recent events:"] + [f"  {e}" for e in data["events"][-10:]]
+        return "\n".join(rows)
     if w == ["startup"]:
         p = node.root / "startup-config.json"
         st = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(p.stat().st_mtime)) if p.exists() else "-"
@@ -190,7 +205,10 @@ def handle_display(shell, what: str) -> str | None:
         parts.append(f"===============dataplane===============\n{b.vpp('show errors')}\n{b.vpp('show hardware-interfaces')}")
         text = "\n\n".join(parts)
         if len(w) > 1:
-            path = node.root / os.path.basename(w[1])
+            fname = os.path.basename(w[1])
+            if not re.fullmatch(r"[A-Za-z0-9._-]{1,64}", fname) or fname.startswith("."):
+                return "Error: 文件名 1-64 个字符，只能包含字母、数字和 . _ -，且不能以 . 开头"
+            path = node.root / fname
             path.write_text(text, encoding="utf-8")
             return f"Info: 诊断信息已保存到 {path}"
         return text
@@ -297,8 +315,6 @@ def handle_display(shell, what: str) -> str | None:
                 nh, itf, fl = "-", "-", "D"
             rows.append(f"{pfx:<18} {nh:<24} {fl:<5} {itf:<14} 0x0")
         return "\n".join(rows)
-    if w[0] == "lldp":
-        return "Error: 本设备暂不支持 LLDP（见 docs/华为路由器功能对比.md）"
     if w[:2] == ["mpls", "ldp"]:
         return "Info: 本设备不运行 MPLS LDP（承载网采用 SRv6）"
     if w[:2] == ["traffic", "policy"]:
@@ -363,6 +379,4 @@ def handle_display(shell, what: str) -> str | None:
             return "Info: DHCP 未使能"
         return "\n".join(["DHCP Server Statistics:", f"  Pools configured : {len(node.dhcp.get('pools') or {})}",
                           "  （地址分配统计需数据面 DHCP 插件，见功能对比表）"])
-    if w[0] == "vrrp":
-        return "Info: 当前未配置 VRRP（VRRP 暂未实现，见 docs/华为路由器功能对比.md）"
     return None

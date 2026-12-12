@@ -1,0 +1,438 @@
+"""网元主程序的守护部分：盯住 VPP、FRR 各守护进程，挂了就拉起并恢复配置。
+
+层次：
+  systemd（whitebox-ne@<网元>.service，Type=notify + WatchdogSec）
+    └─ 主程序 python -m ge_ne.startup start --foreground（本模块的 Supervisor.run 循环）
+         ├─ VPP（数据面）
+         ├─ zebra / bgpd / isisd / ospfd / bfdd / staticd ...（控制面，控制面 netns 里）
+         └─ 线程：SSH/NETCONF、SNMP/Syslog/NTP、Web、遥测
+
+恢复策略：
+- FRR 某个守护进程退出：单独拉起它，然后 `vtysh -b` 把最近一次落盘的 FRR 配置重新下发
+  （配置每次变更后 2 秒内由本模块 `write memory` 落盘到 /etc/frr/<网元>/frr.conf）。
+  zebra 重启后其它进程自动重连、重新上报路由；zebra_vpp 重连 VPP 后自行全量同步。
+- VPP 退出或连续 3 次健康检查无响应：数据面状态全部丢失，走“热重启”——停掉全部 FRR，
+  把当前运行配置（不是启动配置）写成 recover-config.json，主程序原地 exec 自己，按运行配置
+  重新拉起整套网元。PID 不变，systemd 看到的仍是同一个服务。
+- 主程序自己退出：systemd 重启服务。同一次开机内、且上次不是正常停止时，按运行配置恢复；
+  正常停止（stop-ne.sh / systemctl stop）或重启主机后，按启动配置启动（与华为设备一致）。
+- 同一组件 5 分钟内重启超过 5 次：退避到 60 秒一次并产生告警 process-flapping。
+
+状态写在 /var/lib/whitebox/<网元>/process.json，`display process` 读取。
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import signal
+import socket
+import subprocess
+import sys
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+
+HEALTH_EVERY = 10.0
+HEALTH_FAILS = 3
+FLAP_WINDOW = 300.0
+FLAP_LIMIT = 5
+
+
+def boot_id() -> str:
+    try:
+        return Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+    except OSError:
+        return ""
+
+
+def sd_notify(msg: str) -> None:
+    addr = os.environ.get("NOTIFY_SOCKET")
+    if not addr:
+        return
+    if addr.startswith("@"):
+        addr = "\0" + addr[1:]
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as s:
+            s.connect(addr)
+            s.sendall(msg.encode())
+    except OSError:
+        pass
+
+
+@dataclass
+class Child:
+    name: str
+    argv: list[str]
+    env: dict
+    log: Path
+    critical: bool = False  # True：挂了要整套热重启（VPP）
+    proc: subprocess.Popen | None = None
+    started: float = 0.0
+    restarts: list[float] = field(default_factory=list)
+    last_exit: str = ""
+    next_try: float = 0.0
+    health_fail: int = 0
+    state: str = "init"
+
+    def spawn(self) -> None:
+        out = open(self.log, "a", encoding="utf-8")
+        out.write(f"\n==== start {time.strftime('%F %T')} ====\n")
+        out.flush()
+        self.proc = subprocess.Popen(self.argv, stdout=out, stderr=subprocess.STDOUT, env=self.env,
+                                     start_new_session=True)
+        out.close()
+        self.started = time.time()
+        self.state = "running"
+        self.health_fail = 0
+
+    def alive(self) -> bool:
+        return self.proc is not None and self.proc.poll() is None
+
+    def exit_text(self) -> str:
+        if self.proc is None:
+            return ""
+        rc = self.proc.returncode
+        if rc is None:
+            return ""
+        if rc < 0:
+            try:
+                return f"signal {signal.Signals(-rc).name}"
+            except ValueError:
+                return f"signal {-rc}"
+        return f"exit {rc}"
+
+
+class Supervisor:
+    def __init__(self, name: str, root: Path, log_dir: Path, profile: str, vpp: Child, frr: list[Child],
+                 vpp_sock: str, recover_argv: list[str]):
+        self.name = name
+        self.root = root
+        self.log_dir = log_dir
+        self.profile = profile
+        self.vpp = vpp
+        self.frr = frr
+        self.vpp_sock = vpp_sock
+        self.recover_argv = recover_argv
+        self.children = [vpp] + frr
+        self.last_health = 0.0
+        self.dirty_seen = 0.0
+        self.events: list[str] = []
+        self.stopping = False
+
+    # ------------------------------------------------------------ 工具
+    def note(self, text: str) -> None:
+        line = f"{time.strftime('%F %T')} {text}"
+        self.events = (self.events + [line])[-50:]
+        try:
+            with (self.log_dir / "supervisor.log").open("a", encoding="utf-8") as fh:
+                fh.write(line + "\n")
+        except OSError:
+            pass
+        try:
+            from .oam import syslog
+
+            syslog(self.root, "warning", "SYSTEM", text)
+        except Exception:
+            pass
+
+    def alarm(self, key: str, text: str) -> None:
+        p = self.root / "alarms.json"
+        try:
+            data = json.loads(p.read_text(encoding="utf-8")) if p.exists() else {}
+        except ValueError:
+            data = {}
+        data[key] = {"severity": "major", "text": text, "time": time.strftime("%F %T")}
+        p.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+
+    def clear_alarm(self, key: str) -> None:
+        p = self.root / "alarms.json"
+        try:
+            data = json.loads(p.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return
+        if data.pop(key, None) is not None:
+            p.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+
+    def _run(self, argv: list[str], timeout: float = 10) -> subprocess.CompletedProcess:
+        try:
+            return subprocess.run(argv, capture_output=True, text=True, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            return subprocess.CompletedProcess(argv, 124, "", "timeout")
+
+    def dump(self) -> None:
+        rows = []
+        now = time.time()
+        for c in self.children:
+            rows.append({"name": c.name, "pid": c.proc.pid if c.alive() else None, "state": c.state,
+                         "uptime": int(now - c.started) if c.alive() else 0,
+                         "restarts": len(c.restarts), "restarts_5min": len([t for t in c.restarts if now - t < FLAP_WINDOW]),
+                         "last_exit": c.last_exit, "critical": c.critical})
+        data = {"supervisor_pid": os.getpid(), "since": self.since, "boot_id": boot_id(), "children": rows,
+                "threads": self._threads(), "events": self.events[-20:], "updated": time.strftime("%F %T")}
+        tmp = self.root / "process.json.tmp"
+        tmp.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
+        tmp.replace(self.root / "process.json")
+
+    def _threads(self) -> list[dict]:
+        import threading
+
+        names = {t.name for t in threading.enumerate()}
+        out = []
+        for want, label in (("sshd", "SSH/NETCONF"), ("oam", "SNMP/Syslog/NTP"), ("telemetry", "遥测")):
+            out.append({"name": label, "state": "running" if want in names else "stopped"})
+        return out
+
+    # ------------------------------------------------------------ 主循环
+    def run(self) -> None:
+        self.since = time.strftime("%F %T")
+        for c in self.children:
+            c.state = "running" if c.alive() else "stopped"
+        self.mark_running()
+        sd_notify("READY=1\nSTATUS=running")
+        self.note(f"supervisor started pid {os.getpid()}")
+        signal.signal(signal.SIGTERM, self._sigterm)
+        signal.signal(signal.SIGINT, self._sigterm)
+        while not self.stopping:
+            try:
+                self.tick()
+            except Exception as exc:  # noqa: BLE001  守护循环本身不能死
+                self.note(f"supervisor tick error: {exc!r}")
+            sd_notify("WATCHDOG=1")
+            time.sleep(1)
+
+    def _sigterm(self, signum, frame) -> None:
+        self.stopping = True
+        raise SystemExit(0)
+
+    def mark_running(self) -> None:
+        rt = self.root / "runtime.json"
+        try:
+            data = json.loads(rt.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            data = {}
+        data.update({"boot_id": boot_id(), "clean_stop": False, "supervisor_pid": os.getpid()})
+        rt.write_text(json.dumps(data, indent=2), encoding="utf-8")
+
+    def tick(self) -> None:
+        now = time.time()
+        # 1. VPP
+        if not self.vpp.alive():
+            self.vpp.last_exit = self.vpp.exit_text() or "gone"
+            self.note(f"VPP exited ({self.vpp.last_exit}); hot restart of the whole NE")
+            self.hot_restart(f"VPP {self.vpp.last_exit}")
+            return
+        # 2. FRR 守护进程。zebra 挂了其它守护进程与 RIB 的连接全部失效（重连后不会重新下发路由），
+        #    与 watchfrr 一致：整组 FRR 按顺序重启
+        zebra = next((c for c in self.frr if c.name == "zebra"), None)
+        if zebra is not None and not zebra.alive() and now >= zebra.next_try:
+            if zebra.state == "running":
+                zebra.last_exit = zebra.exit_text() or "gone"
+                self.note(f"zebra exited ({zebra.last_exit}); restarting all FRR daemons")
+            self.restart_frr_all()
+            return
+        for c in self.frr:
+            if c.alive():
+                if c.state == "backoff":
+                    c.state = "running"
+                continue
+            if c.state == "running":
+                c.last_exit = c.exit_text() or "gone"
+                c.state = "restarting"
+                self.note(f"{c.name} exited ({c.last_exit})")
+            if now < c.next_try:
+                continue
+            self.restart_frr(c)
+        # 3. 健康检查
+        if now - self.last_health >= HEALTH_EVERY:
+            self.last_health = now
+            self.health()
+        # 4. FRR 配置落盘
+        self.persist_frr()
+        self.dump()
+
+    def _flap(self, c: Child) -> bool:
+        now = time.time()
+        c.restarts.append(now)
+        recent = [t for t in c.restarts if now - t < FLAP_WINDOW]
+        c.restarts = c.restarts[-100:]
+        if len(recent) > FLAP_LIMIT:
+            self.alarm("process-flapping", f"{c.name} 5 分钟内重启 {len(recent)} 次")
+            return True
+        return False
+
+    def restart_frr(self, c: Child) -> None:
+        flapping = self._flap(c)
+        c.spawn()
+        ok = self._wait_frr(c.name)
+        if not ok:
+            c.state = "backoff"
+            c.next_try = time.time() + (60 if flapping else min(30, 2 ** min(5, len(c.restarts))))
+            self.note(f"{c.name} restart failed, retry later")
+            return
+        # 进程新起来时没有配置：把落盘的 FRR 配置整体再下发一遍
+        # 只给新起来的这个守护进程回放（其余守护进程配置没丢，重复下发会引起抖动）
+        r = self._run(["vtysh", "-N", self.name, "-b", "-d", c.name], timeout=60)
+        self._push_hostname()
+        kicked = self._rekick_redistribute(c.name)
+        self.note(f"{c.name} restarted pid {c.proc.pid}; config replay rc={r.returncode}"
+                  + (f"; redistribute re-armed x{kicked}" if kicked else ""))
+        if not flapping:
+            self.clear_alarm("process-flapping")
+
+    def restart_frr_all(self) -> None:
+        zebra = next(c for c in self.frr if c.name == "zebra")
+        flapping = self._flap(zebra)
+        for c in self.frr:
+            if c is not zebra and c.alive():
+                c.proc.terminate()
+        deadline = time.time() + 5
+        for c in self.frr:
+            if c is zebra:
+                continue
+            while c.alive() and time.time() < deadline:
+                time.sleep(0.1)
+            if c.alive():
+                c.proc.kill()
+                c.proc.wait(timeout=5)
+            if c.proc is not None:
+                c.last_exit = "restarted with zebra"
+        ok = True
+        for c in self.frr:  # 启动顺序与开机一致：zebra 在最前
+            c.spawn()
+            if not self._wait_frr(c.name):
+                ok = False
+                self.note(f"{c.name} did not come up after group restart")
+        if not ok:
+            zebra.next_try = time.time() + (60 if flapping else 10)
+            for c in self.frr:
+                if c.alive():
+                    c.proc.kill()
+            return
+        r = self._run(["vtysh", "-N", self.name, "-b"], timeout=90)
+        self._push_hostname()
+        for c in self.frr:
+            self._rekick_redistribute(c.name)
+        self.note(f"FRR group restarted (zebra pid {zebra.proc.pid}); config replay rc={r.returncode}")
+        self.alarm("frr-restart", f"zebra {zebra.last_exit}，FRR 整组重启")
+
+    def _push_hostname(self) -> None:
+        try:
+            sysname = json.loads((self.root / "state.json").read_text(encoding="utf-8")).get("sysname") or ""
+        except (OSError, ValueError):
+            return
+        if sysname:
+            from .backend import LiveBackend
+
+            LiveBackend(None, self.name, self.vpp_sock).frr_hostname(sysname)
+
+    ZCLIENT = {"isisd": "isis", "ospfd": "ospf", "ospf6d": "ospf6", "ripd": "rip", "ripngd": "ripng"}
+
+    def _rekick_redistribute(self, daemon: str) -> int:
+        """FRR 8.4 的 isisd/ospfd 等：配置回放时如果与 zebra 的连接还没建好，redistribute
+        向 zebra 的订阅会丢（路由策略 Invoked 0，SRv6 locator 等不再发布）。等连接建好后
+        把本守护进程里的 redistribute 逐条撤销再下发一次。返回重下发的条数。"""
+        client = self.ZCLIENT.get(daemon)
+        if not client:
+            return 0
+        end = time.time() + 15
+        while time.time() < end:
+            r = self._run(["vtysh", "-N", self.name, "-c", "show zebra client summary"], timeout=5)
+            if any(line.split()[:1] == [client] for line in (r.stdout or "").splitlines()):
+                break
+            time.sleep(0.5)
+        r = self._run(["vtysh", "-N", self.name, "-d", daemon, "-c", "show running-config"], timeout=10)
+        block = ""
+        cmds: list[str] = []
+        n = 0
+        for line in (r.stdout or "").splitlines():
+            if line.startswith("router "):
+                block = line.strip()
+            elif not line.startswith(" "):
+                block = ""
+            elif block and line.strip().startswith("redistribute "):
+                cmds += ["-c", block, "-c", "no " + line.strip(), "-c", line.strip(), "-c", "exit"]
+                n += 1
+        if cmds:
+            self._run(["vtysh", "-N", self.name, "-d", daemon, "-c", "configure terminal", *cmds, "-c", "end"],
+                      timeout=15)
+        return n
+
+    def _wait_frr(self, daemon: str, timeout: float = 20) -> bool:
+        sock = Path(f"/var/run/frr/{self.name}/{daemon}.vty")
+        end = time.time() + timeout
+        while time.time() < end:
+            if sock.exists():
+                r = self._run(["vtysh", "-N", self.name, "-d", daemon, "-c", "show version"], timeout=5)
+                if r.returncode == 0:
+                    return True
+            time.sleep(0.5)
+        return False
+
+    def health(self) -> None:
+        r = self._run(["vppctl", "-s", self.vpp_sock, "show", "version"], timeout=5)
+        if r.returncode != 0 or "vpp" not in (r.stdout or "").lower():
+            self.vpp.health_fail += 1
+            self.note(f"VPP health check failed ({self.vpp.health_fail}/{HEALTH_FAILS})")
+            if self.vpp.health_fail >= HEALTH_FAILS:
+                self.vpp.proc.kill()
+                self.vpp.last_exit = "hung (killed by supervisor)"
+        else:
+            self.vpp.health_fail = 0
+        for c in self.frr:
+            if not c.alive() or c.state != "running":
+                continue
+            r = self._run(["vtysh", "-N", self.name, "-d", c.name, "-c", "show version"], timeout=8)
+            if r.returncode != 0:
+                c.health_fail += 1
+                self.note(f"{c.name} health check failed ({c.health_fail}/{HEALTH_FAILS})")
+                if c.health_fail >= HEALTH_FAILS:
+                    c.proc.kill()
+                    c.last_exit = "hung (killed by supervisor)"
+            else:
+                c.health_fail = 0
+
+    def persist_frr(self) -> None:
+        marker = self.root / ".frr-dirty"
+        try:
+            m = marker.stat().st_mtime
+        except OSError:
+            return
+        if m <= self.dirty_seen or time.time() - m < 1.0:
+            return
+        if not all(c.alive() for c in self.frr):
+            return  # 有进程不在时落盘会丢掉它那部分配置
+        r = self._run(["vtysh", "-N", self.name, "-c", "write memory"], timeout=30)
+        if r.returncode == 0:
+            self.dirty_seen = m
+
+    # ------------------------------------------------------------ 热重启
+    def hot_restart(self, why: str) -> None:
+        state = self.root / "state.json"
+        try:
+            cur = json.loads(state.read_text(encoding="utf-8"))
+            cli = cur.get("applied_cli") or []
+        except (OSError, ValueError):
+            cli = []
+        (self.root / "recover-config.json").write_text(
+            json.dumps({"profile": self.profile, "applied_cli": cli, "why": why, "time": time.strftime("%F %T")},
+                       ensure_ascii=False), encoding="utf-8")
+        self.alarm("ne-hot-restart", f"网元热重启：{why}")
+        for c in self.frr:
+            if c.alive():
+                c.proc.terminate()
+        end = time.time() + 5
+        for c in self.frr:
+            if c.proc is not None:
+                try:
+                    c.proc.wait(max(0.1, end - time.time()))
+                except subprocess.TimeoutExpired:
+                    c.proc.kill()
+        if self.vpp.alive():
+            self.vpp.proc.kill()
+        sd_notify("STATUS=hot restart")
+        env = dict(os.environ, NE_RECOVER="1", NE_RESTART_COUNT=str(int(os.environ.get("NE_RESTART_COUNT", "0")) + 1))
+        sys.stdout.flush()
+        sys.stderr.flush()
+        env.pop("NE_FACTORY_RESET", None)
+        os.execvpe(self.recover_argv[0], self.recover_argv, env)

@@ -23,6 +23,10 @@ def start_background(name: str, root: Path, profile: str, security: bool) -> lis
 
     # SNMP / Syslog / NTP：按配置对账（取代原来写死 public 团体名的 snmpd）
     oam.start(name, root)
+    from . import ipsec
+
+    # IPsec：隧道协商发起、断线重协商、up/down 告警
+    ipsec.start(name, root)
     threads = [
         threading.Thread(target=_telemetry, args=(root,), name="telemetry", daemon=True),
     ]

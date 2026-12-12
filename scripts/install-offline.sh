@@ -62,6 +62,12 @@ host() {
   systemctl disable --now vpp 2>/dev/null || true   # 网元自己起 VPP，不用系统服务
   # 网元按自己的 SNMP 配置在管理命名空间里起 snmpd；系统自带的 snmpd 服务会抢 161 端口
   systemctl disable --now snmpd 2>/dev/null || true
+  # 网元主程序的 systemd 单元（每个网元一个实例 whitebox-ne@<网元名>，带看门狗与自动重启）
+  if [[ -d /etc/systemd/system ]]; then
+    install -m 0644 "$HERE/app/packaging/systemd/whitebox-ne@.service" /etc/systemd/system/whitebox-ne@.service
+    mkdir -p /etc/whitebox-ne
+    systemctl daemon-reload 2>/dev/null || true
+  fi
   getent group frrvty >/dev/null || groupadd -r frrvty
   getent group frr >/dev/null || groupadd -r frr
   id frr >/dev/null 2>&1 || useradd -r -g frr -G frrvty -s /usr/sbin/nologin -d /var/run/frr frr
@@ -86,7 +92,9 @@ host() {
   ldd /usr/lib/frr/modules/zebra_vpp.so | grep -q "not found" && die "zebra_vpp.so 缺依赖库"
   echo
   echo "已安装到 /usr（FRR/VPP 合一组件）与 /opt/whitebox-ne（管理面）。"
-  echo "起一个网元：   sudo /opt/whitebox-ne/scripts/start-ne.sh routing cpe1"
+  echo "起一个网元（推荐，带守护与开机自启）：sudo systemctl enable --now whitebox-ne@cpe1"
+  echo "    参数放在 /etc/whitebox-ne/cpe1.env（如 NE_PROFILE=routing、NE_PORT_COUNT=4）"
+  echo "起一个网元（前台调试）：   sudo /opt/whitebox-ne/scripts/start-ne.sh routing cpe1"
   echo "华为命令行：   sudo necli --name cpe1"
   echo "单机组网测试： cd /opt/whitebox-ne && sudo ./scripts/srv6-evpn-lab.sh"
   echo "两台虚机组网： 见 /opt/whitebox-ne/docs/组网测试方案-L3EVPN-SRv6.md"

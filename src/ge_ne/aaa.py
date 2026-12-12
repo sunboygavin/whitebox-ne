@@ -180,4 +180,7 @@ def level_allows(level: int, line: str, view: str) -> bool:
 
 def mask_secret(line: str) -> str:
     """审计日志里把口令换成 ******"""
-    return re.sub(r"(password\s+(?:irreversible-cipher|cipher|simple)\s+)(\S+)", r"\1******", line)
+    line = re.sub(r"(password\s+(?:irreversible-cipher|cipher|simple)\s+)(\S+)", r"\1******", line)
+    # IPsec 预共享密钥、SNMP 团体名/USM 口令同样不进审计
+    line = re.sub(r"(pre-shared-key\s+(?:cipher|simple)\s+)(\S+)", r"\1******", line)
+    return line

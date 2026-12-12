@@ -76,6 +76,20 @@ class Shell:
             return f"[{name}-bfd]"
         if v == "ui-vty":
             return f"[{name}-ui-vty{self.ctx.get('vty', '0 4').replace(' ', '-')}]"
+        if v == "zone":
+            return f"[{name}-zone-{self.ctx.get('zone')}]"
+        if v == "secpolicy":
+            return f"[{name}-policy-security]"
+        if v == "sec-rule":
+            return f"[{name}-policy-security-rule-{self.ctx.get('rule')}]"
+        if v == "ike-proposal":
+            return f"[{name}-ike-proposal-{self.ctx.get('ike_proposal')}]"
+        if v == "ike-peer":
+            return f"[{name}-ike-peer-{self.ctx.get('ike_peer')}]"
+        if v == "ipsec-proposal":
+            return f"[{name}-ipsec-proposal-{self.ctx.get('ipsec_proposal')}]"
+        if v == "ipsec-profile":
+            return f"[{name}-ipsec-profile-{self.ctx.get('ipsec_profile')}]"
         if v == "bfd-sess":
             return f"[{name}-bfd-{self.ctx.get('bfd')}]"
         return f"[{name}-{v}]"
@@ -153,10 +167,49 @@ class Shell:
         w = line.split()
         if w and w[0] in ("ping", "tracert") or w[:1] == ["screen-length"]:
             return
+        # 缩写（dis ver、sys）也要认出查询类/一次性命令：这些不是配置，不进回放记录
+        try:
+            full, _ = cmdtree.expand(self._view_before[0] if getattr(self, "_view_before", None) else self.view,
+                                     line, self.gview())
+        except Exception:  # noqa: BLE001
+            full = line
+        if full.split()[:1] in (["display"], ["compare"], ["ping"], ["tracert"], ["save"], ["reset"],
+                                ["diagnose"], ["screen-length"], ["startup"]):
+            return
+        # 每个会话都从用户视图开始：回放记录里用 return 分隔会话，免得上一会话停在深层视图
+        if not getattr(self, "_session_marked", False):
+            self._session_marked = True
+            if self.node.applied_cli and self.node.applied_cli[-1] != "return" and source != "startup":
+                self.node.applied_cli.append("return")
         self.node.applied_cli.append(self._applied_line or line)
         self._note_block(self._applied_line or line)
         self._applied_line = ""
+        self._sync_dependents()
         self.node.save()
+
+    def _sync_dependents(self) -> None:
+        """地址/路由/接口变化会影响隧道源地址、区域网段：已配置时做一次幂等对账（内容不变不下发）"""
+        n = self.node
+        try:
+            if any((st.get("tunnel") or {}).get("protocol") for st in n.ifs.values()):
+                from . import ipsec
+
+                for name, st in ipsec.tunnels(n).items():
+                    if (st.get("tunnel") or {}).get("protocol"):
+                        ipsec.apply_tunnel(n, name)
+            l2 = getattr(n, "l2ext", None)
+            if isinstance(l2, dict) and ((l2.get("lldp") or {}).get("enabled") or l2.get("vrrp")):
+                from . import l2ext
+
+                l2ext.apply(n)
+            fw = getattr(n, "firewall", None)
+            if isinstance(fw, dict) and (any(z.get("interfaces") for z in fw.get("zones", {}).values())
+                                         or fw.get("nat_out") or fw.get("nat_server")):
+                from . import firewall
+
+                firewall.apply_all(n)
+        except Exception as exc:  # noqa: BLE001
+            self._log_internal("<sync>", exc)
 
     def _note_block(self, line: str) -> None:
         """记下接口/IS-IS/OSPF 视图里执行成功的命令，display current-configuration 据此补全
@@ -263,6 +316,18 @@ class Shell:
             return (diag.run_ping if args[0] == "ping" else diag.run_tracert)(self.node, args[1:])
         if line.startswith("diagnose"):
             return self._diagnose(line)
+        if line.split()[:2] in (["reset", "firewall"], ["reset", "nat"]):
+            from . import firewall
+
+            out = firewall.handle_user(self, line.split())
+            if out is not None:
+                return out
+        if line.split()[:2] in (["reset", "ike"], ["reset", "ipsec"]):
+            from . import ipsec
+
+            out = ipsec.handle_user(self, line.split())
+            if out is not None:
+                return out
         if line.split()[0] in ("compare", "reset", "startup"):
             from . import ops
 
@@ -287,6 +352,21 @@ class Shell:
         handled = oam.handle_config(self, parts)
         if handled is not None:
             return handled
+        from . import ipsec
+
+        handled = ipsec.handle_config(self, parts)
+        if handled is not None:
+            return handled
+        from . import firewall
+
+        handled = firewall.handle_config(self, parts)
+        if handled is not None:
+            return handled
+        from . import l2ext
+
+        handled = l2ext.handle_config(self, parts)
+        if handled is not None:
+            return handled
         handled = self._srv6_evpn(parts)
         if handled is not None:
             if not handled.startswith("Error:"):
@@ -299,7 +379,9 @@ class Shell:
             # FRR 主机名同步：IS-IS 动态主机名、BGP hostname 能力、日志里都用设备名
             try:
                 self.node.backend.frr_set(f"hostname {parts[1]}")
-            except CommandError:
+                if hasattr(self.node.backend, "frr_hostname"):
+                    self.node.backend.frr_hostname(parts[1])
+            except (CommandError, OSError):
                 pass
             self.node.save()
             return ""
@@ -638,48 +720,6 @@ class Shell:
             self.node.dhcp["pools"][self.ctx["pool"]]["gateway"] = parts[1]
             self.node.save()
             return ""
-        if parts[:2] == ["ipsec", "proposal"]:
-            self.node.require("ipsec")
-            self.ctx["proposal"] = parts[2]
-            self.ctx["prop"] = {"encryption": "aes-gcm-128", "mode": "tunnel"}
-            self.stack.append("ipsec-proposal")
-            return ""
-        if self.view == "ipsec-proposal":
-            prop = self.ctx.setdefault("prop", {"encryption": "aes-gcm-128", "mode": "tunnel"})
-            if parts[:2] == ["encapsulation-mode", "tunnel"]:
-                prop["mode"] = "tunnel"
-            elif parts[:2] == ["encapsulation-mode", "transport"]:
-                prop["mode"] = "transport"
-            elif parts[0] == "esp" and parts[1] == "encryption-algorithm":
-                prop["encryption"] = parts[2]
-            elif parts[0] == "transform":
-                prop["transform"] = parts[1]
-            elif parts[:2] == ["tunnel", "local"]:
-                prop["local"] = parts[2]
-            elif parts[:2] == ["tunnel", "remote"]:
-                prop["remote"] = parts[2]
-            self.node.ipsec_proposal(self.ctx["proposal"], **prop)
-            self.node.save()
-            return ""
-        if parts[:2] == ["ike", "proposal"]:
-            self.node.require("ipsec")
-            self.ctx["ike"] = parts[2]
-            self.stack.append("ike")
-            return ""
-        if self.view == "ike":
-            self.node.note("ike " + line)
-            self.node.save()
-            return ""
-        if parts[:2] == ["ipsec", "policy"]:
-            self.ctx["ipsec_policy"] = parts[2]
-            self.node.add_ipsec_policy(parts[2], self.ctx.get("proposal", "1"))
-            self.stack.append("ipsec-policy")
-            self.node.save()
-            return ""
-        if self.view == "ipsec-policy" and parts[0] == "proposal":
-            self.node.add_ipsec_policy(self.ctx["ipsec_policy"], parts[1])
-            self.node.save()
-            return ""
         if parts[:2] == ["nat66", "static"]:
             local = parts[parts.index("local") + 1]
             external = parts[parts.index("external") + 1]
@@ -697,78 +737,6 @@ class Shell:
                 parts[2],
                 parts[3],
             )
-            self.node.save()
-            return ""
-        if parts[:2] == ["firewall", "zone"]:
-            self.node.require("secpolicy")
-            self.ctx["zone"] = parts[2]
-            self.node.engine.zones.setdefault(parts[2], [])
-            self.stack.append("zone")
-            self.node.save()
-            return ""
-        if self.view == "zone" and parts[:2] == ["add", "interface"]:
-            self.node.engine.zones.setdefault(self.ctx["zone"], []).append(parts[2])
-            self.node.save()
-            return ""
-        if parts[0] == "time-range" and "from" in parts and "to" in parts:
-            self.node.require("secpolicy")
-            self.node.engine.time_ranges[parts[1]] = {
-                "from": parts[parts.index("from") + 1],
-                "to": parts[parts.index("to") + 1],
-            }
-            self.node.save()
-            return ""
-        if parts == ["security-policy"]:
-            self.node.require("secpolicy")
-            self.stack.append("secpolicy")
-            return ""
-        if self.view == "secpolicy" and parts[:2] == ["rule", "name"]:
-            self.ctx["rule"] = parts[2]
-            self.stack.append("sec-rule")
-            return ""
-        if self.view == "sec-rule":
-            rule = self.ctx.setdefault("secrule", {"name": self.ctx.get("rule", "rule")})
-            if parts[0] == "source-zone":
-                rule["src_zone"] = parts[1]
-            elif parts[0] == "destination-zone":
-                rule["dst_zone"] = parts[1]
-            elif parts[0] == "source-address":
-                rule["src_addr"] = parts[1]
-            elif parts[0] == "destination-address":
-                rule["dst_addr"] = parts[1]
-            elif parts[0] == "source-ipv6":
-                rule["src6"] = parts[1]
-            elif parts[0] == "destination-ipv6":
-                rule["dst6"] = parts[1]
-            elif parts[0] == "service":
-                rule["service"] = parts[1]
-            elif parts[0] == "application":
-                rule["application"] = parts[1]
-            elif parts[0] == "time-range":
-                rule["time_range"] = parts[1]
-            elif parts[0] == "mac-address":
-                rule["mac"] = parts[1]
-            elif parts[0] == "action":
-                rule["action"] = parts[1]
-            from .engine import SecurityPolicy
-
-            self.node.engine.policies = [
-                p for p in self.node.engine.policies if getattr(p, "name", None) != rule["name"]
-            ]
-            self.node.engine.policies.append(SecurityPolicy(
-                name=rule["name"],
-                src_zone=rule.get("src_zone", "any"),
-                dst_zone=rule.get("dst_zone", "any"),
-                action=rule.get("action", "permit"),
-                src_addr=rule.get("src_addr", "any"),
-                dst_addr=rule.get("dst_addr", "any"),
-                src6=rule.get("src6", ""),
-                dst6=rule.get("dst6", ""),
-                service=rule.get("service", "any"),
-                application=rule.get("application", ""),
-                time_range=rule.get("time_range", ""),
-                mac=rule.get("mac", ""),
-            ))
             self.node.save()
             return ""
         if parts[:2] == ["ztna", "policy"]:
@@ -875,9 +843,6 @@ class Shell:
             self.node.ifs[spec["huawei"]]["bandwidth"] = kbps
         elif parts[:2] == ["isis", "enable"]:
             self.node.isis_enable_if(spec, parts[2])
-        elif parts[:2] == ["ipsec", "policy"]:
-            self.node.require("ipsec")
-            self.node.ifs[spec["huawei"]]["ipsec_policy"] = parts[2]
         elif parts[:2] == ["dhcp", "select"]:
             self.node.require("dhcp")
             self.node.ifs[spec["huawei"]]["dhcp"] = "server"
@@ -1229,6 +1194,21 @@ class Shell:
         out = oam.handle_display(self, what)
         if out is not None:
             return out
+        from . import ipsec
+
+        out = ipsec.handle_display(self, what)
+        if out is not None:
+            return out
+        from . import firewall
+
+        out = firewall.handle_display(self, what)
+        if out is not None:
+            return out
+        from . import l2ext
+
+        out = l2ext.handle_display(self, what)
+        if out is not None:
+            return out
         from . import hwdisplay, ops
 
         out = hwdisplay.handle(self, what)
@@ -1383,15 +1363,6 @@ class Shell:
                     f"tx {inst.tx} rx {inst.rx} loss {n.engine.ifit_loss(inst.name)} e2e={inst.e2e} hop={inst.hop}"
                 )
             return "\n".join(lines) or "No IFIT instance"
-        if what.startswith("ipsec"):
-            if not n.profile.on("ipsec"):
-                n.require("ipsec")
-            lines = [f"capacity policy {__import__('ge_ne.profile', fromlist=['IPSEC_POLICY_CAPACITY']).IPSEC_POLICY_CAPACITY} active {len(n.engine.sas)}"]
-            for sa in n.engine.sas:
-                lines.append(f" SA {sa.get('name')} alg {sa.get('alg')} mode {sa.get('mode')} plane {sa.get('dataplane')}")
-            lines.append("---- VPP ----")
-            lines.append(b.vpp("show ipsec sa"))
-            return "\n".join(lines)
         if what in ("nat", "nat66", "nat all"):
             lines = [f"NAT66 {item}" for item in n.engine.nat66]
             lines.append(b.vpp("show nat66 static mappings"))
@@ -1565,11 +1536,6 @@ class Shell:
             n.save()
             inst = n.engine.ifit[name]
             return f"IFIT {name} tx {inst.tx} rx {inst.rx} loss {n.engine.ifit_loss(name)} color {inst.color}"
-        if len(parts) >= 3 and parts[1] == "ipsec":
-            prop = parts[-1]
-            raw = n.engine.esp_protect(prop, b"cpe-packet-payload")
-            back = n.engine.esp_unprotect(prop, raw)
-            return f"ESP roundtrip ok={back == b'cpe-packet-payload'} bytes {len(raw)} mode-byte {raw[0]}"
         if len(parts) >= 2 and parts[1] == "acl":
             acl = parts[3] if len(parts) > 3 else parts[2]
             pkt = {"src": "10.1.1.10", "dst": "10.9.0.10", "proto": "tcp", "dport": "80"}

@@ -50,6 +50,13 @@ ENTER = {
     "aaa": ["system-view", "aaa"],
     "netconf": ["system-view", "netconf"],
     "ui-vty": ["system-view", "user-interface vty 0 4"],
+    "ike-proposal": ["system-view", "ike proposal 10"],
+    "ike-peer": ["system-view", "ike peer HQ"],
+    "ipsec-proposal": ["system-view", "ipsec proposal P1"],
+    "ipsec-profile": ["system-view", "ipsec profile PF1"],
+    "zone": ["system-view", "firewall zone trust"],
+    "secpolicy": ["system-view", "security-policy"],
+    "sec-rule": ["system-view", "security-policy", "rule name r1"],
 }
 
 
@@ -117,6 +124,28 @@ class CliFuzzTest(unittest.TestCase):
                 self._run(sh, junk, bad_lines)
         print(f"fuzz: {total} inputs, {len(bad_lines)} internal errors")
         self.assertEqual(bad_lines, [], "\n".join(bad_lines[:60]))
+
+    def test_valid_commands_parse(self):
+        """每条手写命令按合法取值填好，命令树必须认得（不能报 Wrong parameter / Incomplete）。
+
+        同一位置有多个候选参数时（ipv6 address <PREFIX> 与 <X:X::X:X> <0-128>）要能回溯，
+        这类误拒在 2026-12-12 的组网测试里出现过。
+        """
+        rnd = random.Random(7)
+        rejected: list[str] = []
+        total = 0
+        for view, pats in cmdtree.VIEWS.items():
+            for pat in pats:
+                for seq in cmdtree._expand(pat):
+                    seq = [t for t in seq if not t.startswith("@")]
+                    for _ in range(2):
+                        line = " ".join(sample(t, False, rnd) for t in seq)
+                        total += 1
+                        _, err = cmdtree.expand(view, line)
+                        if err and ("Wrong parameter" in err or "Incomplete" in err or "Unrecognized" in err):
+                            rejected.append(f"[{view}] {line!r}: {err.splitlines()[-1]}")
+        print(f"valid: {total} commands, {len(rejected)} rejected")
+        self.assertEqual(rejected, [], "\n".join(rejected[:60]))
 
 
 if __name__ == "__main__":

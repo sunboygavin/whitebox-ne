@@ -108,14 +108,23 @@ def main():
           "ntp-service unicast-server 127.0.0.2")
     rc = necli(n, "display current-configuration")
     check("配置里团体名/口令为密文", "WbRead@2026" not in rc and "Auth@12345" not in rc and "snmp-agent community read cipher %^%#" in rc, rc[-1200:])
-    time.sleep(6)
-    st = necli(n, "display snmp-agent sys-info")
+    # OamService 每 3 秒对账一次；机器忙时 snmpd 拉起会晚一些，最多等 30 秒
+    for _ in range(30):
+        st = necli(n, "display snmp-agent sys-info")
+        if "process running" in st:
+            break
+        time.sleep(1)
     check("snmpd 已运行", "process running" in st, st)
 
     def snmp(cmd, *extra):
         return subprocess.run([cmd, "-On", "-t", "3", "-r", "1", *extra], capture_output=True, text=True)
 
-    r = snmp("snmpget", "-v2c", "-c", "WbRead@2026", f"127.0.0.1:{port}", "1.3.6.1.2.1.1.5.0", "1.3.6.1.2.1.1.6.0")
+    # 配置变化后 snmpd 按新配置重启（约 1 秒），刚好撞上时重试
+    for _ in range(5):
+        r = snmp("snmpget", "-v2c", "-c", "WbRead@2026", f"127.0.0.1:{port}", "1.3.6.1.2.1.1.5.0", "1.3.6.1.2.1.1.6.0")
+        if "Lab-Rack-1" in r.stdout:
+            break
+        time.sleep(2)
     check("v2c 读 sysName/sysLocation", "Lab-Rack-1" in r.stdout and "PE1" in r.stdout or "Lab-Rack-1" in r.stdout, r.stdout + r.stderr)
     r = snmp("snmpwalk", "-v2c", "-c", "WbRead@2026", f"127.0.0.1:{port}", "1.3.6.1.2.1.2.2.1.2")
     check("v2c 走 IF-MIB ifDescr（华为接口名）", "GE0/0/0" in r.stdout and "GE0/0/1" in r.stdout, r.stdout + r.stderr)

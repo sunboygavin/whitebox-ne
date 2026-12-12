@@ -21,9 +21,11 @@ HOST_NS=""
 # 已有的 whitebox-host 必须就是当前宿主机命名空间（主机/容器重启后旧挂载点会失效）
 if [[ -e /run/netns/whitebox-host ]] && \
    [[ "$(stat -L -c %i /run/netns/whitebox-host 2>/dev/null)" != "$(stat -L -c %i /proc/$$/ns/net)" ]]; then
-  ip netns del whitebox-host 2>/dev/null || rm -f /run/netns/whitebox-host
+  ip netns del whitebox-host 2>/dev/null || { umount -l /run/netns/whitebox-host 2>/dev/null; rm -f /run/netns/whitebox-host 2>/dev/null; } || true
 fi
-if ip netns attach whitebox-host $$ 2>/dev/null || ip netns list | grep -qw whitebox-host; then
+ip netns attach whitebox-host $$ 2>/dev/null || true
+# 只有确实指向当前宿主机命名空间时才用它（同时启动多台网元时可能有别的实例正在重建这个挂载点）
+if [[ "$(stat -L -c %i /run/netns/whitebox-host 2>/dev/null)" == "$(stat -L -c %i /proc/$$/ns/net)" ]]; then
   HOST_NS=whitebox-host
 fi
 # 合一模式下 FRR 放在独立的控制面 netns，里面没有数据口；必须在宿主机命名空间里创建才对外可见

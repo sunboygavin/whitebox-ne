@@ -84,8 +84,20 @@ def _write_vpp_startup(root: Path, sock: str, prefix: str, name: str = "",
             "  plugin default { disable }",
             "  plugin dpdk_plugin.so { disable }",
             "  plugin af_packet_plugin.so { enable }",
+            "  plugin af_xdp_plugin.so { enable }",
             "  plugin policer_plugin.so { enable }",
             "  plugin ping_plugin.so { enable }",
+            # 运营商网关必备：IPsec（IKEv2）、ACL/有状态防火墙、NAT44、LLDP、LACP（Eth-Trunk）、VRRP
+            "  plugin ipip_plugin.so { enable }",
+            "  plugin gre_plugin.so { enable }",
+            "  plugin ikev2_plugin.so { enable }",
+            "  plugin dhcp_plugin.so { enable }",
+            "  plugin acl_plugin.so { enable }",
+            "  plugin nat_plugin.so { enable }",
+            "  plugin lldp_plugin.so { enable }",
+            "  plugin lacp_plugin.so { enable }",
+            "  plugin vrrp_plugin.so { enable }",
+            "  plugin urpf_plugin.so { enable }",
             *(["  plugin cpbridge_plugin.so { enable }"] if cpb else []),
             "}",
         ]
@@ -114,6 +126,21 @@ def _write_vpp_startup(root: Path, sock: str, prefix: str, name: str = "",
         stat_size = "32M"
     extra_unix: list[str] = []
     extra: list[str] = []
+    # 转发核：NE_VPP_MAIN_CORE=1 NE_VPP_WORKERS=2-3（核号列表）。不设时单线程（主线程兼转发）
+    workers = (os.environ.get("NE_VPP_WORKERS") or "").strip()
+    if workers:
+        extra += ["cpu {", f"  main-core {os.environ.get('NE_VPP_MAIN_CORE', '1')}",
+                  f"  corelist-workers {workers}", "}"]
+    # 物理口 dpdk 驱动：按 PCI 地址接管，命名成 host-geXXX
+    if os.environ.get("NE_PORT_ATTACH") == "phys" and (os.environ.get("NE_PORT_DRIVER") or "") == "dpdk":
+        from .ports import parse_interface
+
+        devs = []
+        for hw, pci in port_map():
+            devs.append(f"  dev {pci} {{ name {parse_interface(hw)['vpp']} }}")
+        extra += ["dpdk {", *devs, "}"]
+        plugin_lines = [ln for ln in plugin_lines if "dpdk_plugin" not in ln]
+        plugin_lines.insert(1, "  plugin dpdk_plugin.so { enable }")
     if cpb:
         paths = cp_paths(name or prefix)
         Path(paths["runtime"]).mkdir(parents=True, exist_ok=True)
@@ -183,27 +210,19 @@ def _prepare_frr(name: str) -> None:
         subprocess.run(["chmod", "640", str(child)], check=False)
 
 
-def _start_frr(name: str, log_dir: Path) -> list[int]:
-    pids = []
+def _start_frr(name: str, log_dir: Path) -> list:
+    """legacy 模式：FRR 守护进程前台运行，由主程序托管（不再 -d 后台化，挂了能被发现）"""
+    from .supervisor import Child
+
+    children = []
     for daemon in _frr_daemons():
         log = log_dir / f"{daemon}.log"
-        proc = subprocess.Popen(
-            [
-                f"/usr/lib/frr/{daemon}",
-                "-N",
-                name,
-                "-d",
-                "--log",
-                f"file:{log}",
-                "--log-level",
-                "info",
-            ],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
-        pids.append(proc.pid)
+        argv = [f"/usr/lib/frr/{daemon}", "-N", name, "--log", f"file:{log}", "--log-level", "info"]
+        c = Child(daemon, argv, dict(os.environ), log_dir / f"{daemon}.stdout")
+        c.spawn()
+        children.append(c)
         time.sleep(0.15)
-    return pids
+    return children
 
 
 def _write_vcl_conf(log_dir: Path, name: str) -> Path:
@@ -222,7 +241,7 @@ def _write_vcl_conf(log_dir: Path, name: str) -> Path:
     return conf
 
 
-def _start_frr_cpbridge(name: str, log_dir: Path) -> list[int]:
+def _start_frr_cpbridge(name: str, log_dir: Path) -> list:
     """合一模式：FRR 全部进程放进控制面 netns，以前台方式由本进程托管。
 
     zebra 加载 VPP 数据面模块；ospfd/isisd/bfdd/ripd 预加载 cpbridge shim；
@@ -241,6 +260,8 @@ def _start_frr_cpbridge(name: str, log_dir: Path) -> list[int]:
                      "ZVPP_CONF": paths["zvpp_conf"], "ZVPP_STATUS": paths["zvpp_status"]})
     if not Path(paths["zvpp_conf"]).exists():
         Path(paths["zvpp_conf"]).write_text("# zebra_vpp: VRF / SRv6（由管理面生成）\n", encoding="utf-8")
+    from .supervisor import Child
+
     pids = []
     for daemon in _frr_daemons():
         if daemon == "vrrpd":
@@ -265,20 +286,14 @@ def _start_frr_cpbridge(name: str, log_dir: Path) -> list[int]:
             })
         elif daemon in SHIM_DAEMONS:
             env["LD_PRELOAD"] = SHIM_LIB
-        out = open(log_dir / f"{daemon}.stdout", "w", encoding="utf-8")
-        proc = subprocess.Popen(
-            ["ip", "netns", "exec", ns, *argv],
-            stdout=out,
-            stderr=subprocess.STDOUT,
-            env=env,
-            start_new_session=True,
-        )
-        pids.append(proc.pid)
+        c = Child(daemon, ["ip", "netns", "exec", ns, *argv], env, log_dir / f"{daemon}.stdout")
+        c.spawn()
+        pids.append(c)
         time.sleep(0.3 if daemon == "zebra" else 0.15)
     return pids
 
 
-def _wait_zebra_ports(name: str, count: int, timeout: float = 20) -> None:
+def _wait_zebra_ports(name: str, count: int, timeout: float = 60) -> None:
     """等 zebra 收到 VPP 上报的 GE 口，后面的配置才落得到接口上。"""
     deadline = time.time() + timeout
     while time.time() < deadline:
@@ -358,6 +373,8 @@ def _create_ports(backend: LiveBackend) -> str:
     limit = _port_count()
     # 宿主机上同时跑多个网元时，各网元宿主机侧的 veth 名要错开：NE_PORT_PEER_TAG=a → ge000a
     tag = (os.environ.get("NE_PORT_PEER_TAG") or "p").strip()[:4] or "p"
+    if mode == "phys":
+        return _attach_phys(backend)
     for spec in all_ge_ports()[:limit]:
         linux = spec["linux"]
         peer = linux + tag
@@ -367,6 +384,17 @@ def _create_ports(backend: LiveBackend) -> str:
             except Exception as exc:
                 if "File exists" not in str(exc):
                     raise
+            # 热重启/主程序重启：veth 还在，宿主机侧那一端早已移出去（可能已接在网桥上），不能再动它
+            here = subprocess.run(["ip", "link", "show", peer], capture_output=True, text=True)
+            if here.returncode != 0:
+                backend.ip("link", "set", linux, "up")
+                created = backend.vpp(f"create host-interface name {linux}").strip()
+                if created and "unknown" in created.lower():
+                    raise SystemExit(f"VPP 无法挂接 {linux}: {created}")
+                if getattr(backend, "datapath", "") == DATAPATH_CPBRIDGE:
+                    backend.vpp_ok(f"set interface mtu 1500 {spec['vpp']}")
+                backend.vpp_ok(f"set interface state {spec['vpp']} up")
+                continue
             # 宿主机侧命名空间默认取 PID 1；start-ne.sh 会把自己的 PID 传进来（容器/沙箱里 PID 1 不一定可见）
             # 宿主机侧命名空间：start-ne.sh 用 ip netns attach 给宿主机命名空间起名 whitebox-host；
             # 没有时退回 PID 1（容器/沙箱里 PID 1 不一定可见）
@@ -413,6 +441,60 @@ def _create_ports(backend: LiveBackend) -> str:
     return mode
 
 
+def port_map() -> list[tuple[str, str]]:
+    """NE_PORT_MAP="GE0/0/0=enp3s0,GE0/0/1=enp4s0"（dpdk 驱动时写 PCI 地址：GE0/0/0=0000:03:00.0）"""
+    out = []
+    for item in (os.environ.get("NE_PORT_MAP") or "").replace(";", ",").split(","):
+        if "=" in item:
+            hw, dev = item.split("=", 1)
+            out.append((hw.strip(), dev.strip()))
+    return out
+
+
+def port_driver() -> str:
+    d = (os.environ.get("NE_PORT_DRIVER") or "af_packet").strip().lower().replace("-", "_")
+    if d not in ("af_packet", "af_xdp", "dpdk"):
+        raise SystemExit(f"NE_PORT_DRIVER={d} 不支持，可选 af_packet / af_xdp / dpdk")
+    return d
+
+
+def _attach_phys(backend: LiveBackend) -> str:
+    """生产部署：把物理网卡交给网元。
+
+    af_packet：网卡移进网元 netns 并改名 geXXX，VPP 以 af_packet 收发（通用，任何网卡可用，单核约 1 Mpps 级）；
+    af_xdp   ：同上，但用 AF_XDP（内核 5.4+，网卡驱动支持 XDP 时零拷贝，单核数 Mpps）；
+    dpdk     ：网卡已绑定 vfio-pci，startup.conf 的 dpdk 段按 PCI 地址接管并命名为 host-geXXX
+               （需要 vpp-plugin-dpdk 包，单核 10 Mpps 级）。
+    三种方式 VPP 里的接口名都是 host-geXXX，上层配置、显示、cpbridge 完全一样。"""
+    from .ports import parse_interface
+
+    drv = port_driver()
+    mapping = port_map()
+    if not mapping:
+        raise SystemExit("NE_PORT_ATTACH=phys 需要 NE_PORT_MAP，例如 GE0/0/0=enp3s0,GE0/0/1=enp4s0")
+    for hw, dev in mapping:
+        spec = parse_interface(hw)
+        linux, vif = spec["linux"], spec["vpp"]
+        if drv != "dpdk":
+            host_ns = os.environ.get("NE_HOST_NETNS") or ""
+            # 网卡在宿主机命名空间：移进网元 netns 并改名（已经在里面时这两步会失败，忽略）
+            subprocess.run((["ip", "netns", "exec", host_ns] if host_ns else ["nsenter", "-t", "1", "-n"])
+                           + ["ip", "link", "set", dev, "netns", str(os.getpid())], capture_output=True)
+            subprocess.run(["ip", "link", "set", dev, "down"], capture_output=True)
+            subprocess.run(["ip", "link", "set", dev, "name", linux], capture_output=True)
+            backend.ip("link", "set", linux, "up")
+            if drv == "af_packet":
+                out = backend.vpp(f"create host-interface name {linux}")
+            else:
+                out = backend.vpp(f"create interface af_xdp host-if {linux} num-rx-queues all name {vif}")
+            if not out.strip() or "error" in out.lower() or "unknown" in out.lower():
+                raise SystemExit(f"VPP 无法接管 {dev}（{hw}，{drv}）：{out}")
+        if getattr(backend, "datapath", "") == DATAPATH_CPBRIDGE and drv != "dpdk":
+            backend.vpp_ok(f"set interface mtu 1500 {vif}")
+        backend.vpp_ok(f"set interface state {vif} up")
+    return f"phys-{drv}"
+
+
 def start(profile_name: str, name: str, foreground: bool) -> None:
     if os.geteuid() != 0:
         raise SystemExit("启动网元需要 root（容器内默认 root，宿主机请用 sudo）")
@@ -430,15 +512,31 @@ def start(profile_name: str, name: str, foreground: bool) -> None:
     sock = f"/run/vpp/{name}.sock"
     prefix = "".join(ch for ch in name if ch.isalnum())[:16] or "cpe"
     datapath = default_datapath()
+    from .supervisor import Child, boot_id
+
+    # 上一轮留下的进程（热重启 exec 后、主程序异常退出后）先清掉
+    _kill_leftovers(name)
     conf = _write_vpp_startup(log_dir, sock, prefix, name, datapath)
-    vpp_log = open(log_dir / "vpp.stdout", "w", encoding="utf-8")
-    vpp = subprocess.Popen(["vpp", "-c", str(conf)], stdout=vpp_log, stderr=subprocess.STDOUT)
+    vpp = Child("vpp", ["vpp", "-c", str(conf)], dict(os.environ), log_dir / "vpp.stdout", critical=True)
+    vpp.spawn()
     try:
         _wait_vpp(sock)
     except SystemExit:
-        vpp.kill()
-        vpp_log.flush()
+        vpp.proc.kill()
         tail = (log_dir / "vpp.stdout").read_text(encoding="utf-8", errors="replace")[-2000:]
+        if foreground and os.environ.get("NE_RECOVER") == "1":
+            # 热重启路径上 VPP 起不来：不退出（退出就没人管了），记告警后隔一段时间整套再试。
+            # systemd 托管时 Restart=always 也会兜底，这里保证容器/手工启动时同样自愈。
+            n = int(os.environ.get("NE_RECOVER_TRY", "0")) + 1
+            delay = min(60, 5 * n)
+            _raise_alarm_file(root, "ne-start-fail", f"VPP 启动失败，第 {n} 次，{delay} 秒后重试：{tail[-300:]}")
+            print(f"VPP 启动失败，{delay} 秒后重试（第 {n} 次）\n{tail}", flush=True)
+            time.sleep(delay)
+            env = dict(os.environ, NE_RECOVER="1", NE_RECOVER_TRY=str(n))
+            import sys as _sys
+
+            os.execvpe(_sys.executable, [_sys.executable, "-m", "ge_ne.startup", "start", "--profile", profile.name,
+                                         "--name", name, "--foreground"], env)
         raise SystemExit(f"VPP 启动失败\n{tail}")
 
     # 进程已经在目标 netns 内，backend 不再套一层 ip netns。
@@ -464,13 +562,20 @@ def start(profile_name: str, name: str, foreground: bool) -> None:
         "netns": None if os.environ.get("NE_IN_CONTAINER") == "1" else name,
         "vpp_sock": sock,
         "frr": name,
-        "vpp_pid": vpp.pid,
-        "frr_pids": frr_pids,
+        "vpp_pid": vpp.proc.pid,
+        "frr_pids": [c.proc.pid for c in frr_pids],
+        "boot_id": boot_id(),
+        "clean_stop": False,
         "datapath": datapath,
         "cp_netns": cp_netns(name) if datapath == DATAPATH_CPBRIDGE else None,
         "supervisor_pid": os.getpid(),
         "port_attach": port_mode,
     }
+    prev_rt = {}
+    try:
+        prev_rt = json.loads((root / "runtime.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        pass
     (root / "runtime.json").write_text(json.dumps(runtime, indent=2), encoding="utf-8")
     (root / "supervisor.pid").write_text(str(os.getpid()), encoding="utf-8")
 
@@ -479,20 +584,50 @@ def start(profile_name: str, name: str, foreground: bool) -> None:
     startup_file = root / "startup-config.json"
     restored = False
     cmds = bootstrap_lines(profile.name, datapath)
+    recover_file = root / "recover-config.json"
+    source = "startup"
     if os.environ.get("NE_FACTORY_RESET") != "1" and startup_file.exists():
         saved = json.loads(startup_file.read_text(encoding="utf-8"))
         if saved.get("profile") == profile.name and saved.get("applied_cli"):
             cmds = list(saved["applied_cli"])
             restored = True
+    # 进程级恢复（不是开机）：用运行配置而不是启动配置，未保存的配置不丢
+    # 恢厂只对"首次启动"有效：热重启/异常退出后的恢复一律按运行配置（否则带着 NE_FACTORY_RESET=1 的环境
+    # 热重启会把配置全丢）
+    if os.environ.get("NE_FACTORY_RESET") != "1" or os.environ.get("NE_RECOVER") == "1":
+        run_cli = None
+        if os.environ.get("NE_RECOVER") == "1" and recover_file.exists():
+            run_cli = json.loads(recover_file.read_text(encoding="utf-8")).get("applied_cli")
+            source = "recover(hot-restart)"
+        elif prev_rt.get("boot_id") == boot_id() and prev_rt.get("clean_stop") is False \
+                and (root / "state.json").exists():
+            try:
+                st = json.loads((root / "state.json").read_text(encoding="utf-8"))
+                if st.get("profile") == profile.name:
+                    run_cli = st.get("applied_cli")
+                    source = "recover(unclean-exit)"
+            except ValueError:
+                pass
+        if run_cli:
+            cmds = list(run_cli)
+            restored = True
     text = shell.run_lines(cmds, source="startup")
     (log_dir / "bootstrap.log").write_text(text or "", encoding="utf-8")
     errors = [ln for ln in (text or "").splitlines() if ln.startswith("Error:")]
     if errors:
-        raise SystemExit(("恢复启动配置失败" if restored else "初始配置失败") + ":\n" + "\n".join(errors))
+        # 与华为一致：启动配置里个别命令失败不影响其余配置生效；记告警，详情在 bootstrap.log
+        node.raise_alarm("config-restore-partial",
+                         f"{'恢复' if restored else '初始'}配置有 {len(errors)} 条命令执行失败，见 {log_dir}/bootstrap.log")
+    else:
+        node.clear_alarm("config-restore-partial")
     if not restored:
         node.write_startup()
     else:
-        node.note("restored startup-config")
+        node.note(f"restored config from {source}")
+    node.clear_alarm("ne-start-fail")
+    os.environ.pop("NE_RECOVER_TRY", None)
+    if recover_file.exists():
+        recover_file.unlink()
     from .mgmt import ensure_credentials
 
     ensure_credentials(root)
@@ -514,15 +649,18 @@ def start(profile_name: str, name: str, foreground: bool) -> None:
     print(f"started {name} profile={profile.name} vpp={sock} frr=-N {name}", flush=True)
     if not foreground:
         return
-    def _stop(signum, frame):
-        raise SystemExit(0)
-    signal.signal(signal.SIGTERM, _stop)
-    signal.signal(signal.SIGINT, _stop)
+    from .supervisor import Supervisor
+
+    import sys as _sys
+
+    recover_argv = [_sys.executable, "-m", "ge_ne.startup", "start", "--profile", profile.name, "--name", name,
+                    "--foreground"]
+    sup = Supervisor(name, root, log_dir, profile.name, vpp, frr_pids, sock, recover_argv)
     try:
-        while True:
-            time.sleep(3600)
+        sup.run()
     except SystemExit:
-        stop(name)
+        pass
+    stop(name)
 
 
 def _ne_pids(name: str) -> list[int]:
@@ -540,7 +678,33 @@ def _ne_pids(name: str) -> list[int]:
         elif prog == "vpp" and (f"/run/vpp/{name}.sock" in args
                                 or f"/var/log/whitebox/{name}/startup.conf" in args):
             out.append(int(f[0]))
+        elif prog == "snmpd" and f"/var/lib/whitebox/{name}/snmpd.conf" in args:
+            # 主程序管理的 snmpd 在管理命名空间里；主程序异常退出时它会成为孤儿并占住端口
+            out.append(int(f[0]))
     return out
+
+
+def _raise_alarm_file(root: Path, key: str, text: str) -> None:
+    """主程序还没建好 Node 时也要能记告警（直接写 alarms.json）"""
+    try:
+        p = root / "alarms.json"
+        data = json.loads(p.read_text(encoding="utf-8")) if p.exists() else {}
+        data[key] = {"ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "text": text, "severity": "critical"}
+        p.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    except (OSError, ValueError):
+        pass
+
+
+def _kill_leftovers(name: str) -> None:
+    """杀掉本网元残留的 VPP/FRR 进程（不删命名空间、不动接口）"""
+    for attempt in range(12):
+        pids = _ne_pids(name)
+        if not pids:
+            return
+        sig = "-KILL" if attempt >= 6 else "-TERM"
+        for pid in pids:
+            subprocess.run(["kill", sig, str(pid)], check=False, capture_output=True)
+        time.sleep(0.5)
 
 
 def stop(name: str) -> None:
@@ -548,6 +712,9 @@ def stop(name: str) -> None:
     runtime_path = root / "runtime.json"
     if runtime_path.exists():
         runtime = json.loads(runtime_path.read_text(encoding="utf-8"))
+        # 正常停止：下次启动按启动配置（与设备重启一致）
+        runtime["clean_stop"] = True
+        runtime_path.write_text(json.dumps(runtime, indent=2), encoding="utf-8")
         pid = runtime.get("vpp_pid")
         if pid:
             subprocess.run(["kill", str(pid)], check=False)
@@ -589,7 +756,29 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     name = args.name or f"cpe-{args.profile}"
     if args.action == "start":
-        start(args.profile, name, args.foreground)
+        if not args.foreground or os.environ.get("NE_NO_RETRY") == "1":
+            start(args.profile, name, args.foreground)
+            return 0
+        try:
+            start(args.profile, name, args.foreground)
+        except (Exception, SystemExit) as exc:  # noqa: BLE001
+            if isinstance(exc, SystemExit) and exc.code in (0, None):
+                raise
+            # 启动/热重启过程中失败：主程序不退出了事（退出就没人管），记告警，退避后整套重来。
+            # 用运行配置恢复（NE_RECOVER=1），未保存的配置不丢。systemd 托管时 Restart=always 是第二道保险。
+            n = int(os.environ.get("NE_RECOVER_TRY", "0")) + 1
+            delay = min(60, 5 * n)
+            root = Path("/var/lib/whitebox") / name
+            _raise_alarm_file(root, "ne-start-fail", f"网元启动失败（第 {n} 次），{delay} 秒后重试：{exc}"[:500])
+            print(f"启动失败（第 {n} 次），{delay} 秒后重试：{exc}", flush=True)
+            _kill_leftovers(name)
+            time.sleep(delay)
+            env = dict(os.environ, NE_RECOVER="1", NE_RECOVER_TRY=str(n))
+            env.pop("NE_FACTORY_RESET", None)
+            import sys as _sys
+
+            os.execvpe(_sys.executable, [_sys.executable, "-m", "ge_ne.startup", "start", "--profile", args.profile,
+                                         "--name", name, "--foreground"], env)
     else:
         stop(name)
     return 0
