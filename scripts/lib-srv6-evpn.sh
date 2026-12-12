@@ -64,12 +64,14 @@ wait_for() {  # wait_for <秒> <描述> <命令...>
 
 # ---------------------------------------------------------------- 配置
 # cfg_pe <网元> <编号 1|3> <link IPv4> <link IPv6> <对端 PE 编号>
+# sysname 取网元名（pe1→PE1 / pe2→PE2），与拓扑编号 id 解耦：id 用于 router-id / LoopBack / locator 编址
 cfg_pe() {
   local n="$1" id="$2" v4="$3" v6="$4" peer="$5"
-  local loc rd ce_gw
+  local loc rd ce_gw sys
+  sys="$(printf '%s' "$n" | tr '[:lower:]' '[:upper:]')"
   if [[ "$id" == 1 ]]; then loc="2001:db8:a::"; ce_gw="10.10.1.1"; else loc="2001:db8:b::"; ce_gw="10.20.1.1"; fi
   rd="${id}.${id}.${id}.${id}:1"
-  cli "$n" "system-view" "sysname PE${id}" \
+  cli "$n" "system-view" "sysname ${sys}" \
     "interface LoopBack0" "ip address ${id}.${id}.${id}.${id} 255.255.255.255" "ipv6 address 2001:db8:ff::${id} 128" "quit" \
     "interface GE0/0/0" "undo shutdown" "ip address ${v4} 255.255.255.0" "ipv6 address ${v6} 64" "quit" \
     "isis 1" "network-entity 49.0001.0000.0000.000${id}.00" "is-level level-2" "cost-style wide" "quit" \
