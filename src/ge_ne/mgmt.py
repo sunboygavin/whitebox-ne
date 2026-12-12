@@ -284,10 +284,6 @@ def _authorized(header: str, root: Path, peer: str = "") -> tuple[str, int] | No
             token = line.split(" ", 2)[-1].strip()
     if not token:
         return None
-    key = hashlib.sha256(f"{root}|{token}".encode()).hexdigest()
-    hit = _AUTH_CACHE.get(key)
-    if hit and hit[2] > time.time():
-        return hit[0], hit[1]
     try:
         user, _, password = base64.b64decode(token).decode("utf-8").partition(":")
     except Exception:  # noqa: BLE001
@@ -298,6 +294,12 @@ def _authorized(header: str, root: Path, peer: str = "") -> tuple[str, int] | No
         users = (json.loads((root / "state.json").read_text(encoding="utf-8")).get("aaa") or {}).get("users") or {}
     except (OSError, ValueError):
         users = {}
+    # 缓存按“这个用户当前的账号记录”区分：改口令、改级别、冻结或删除后旧凭据立即失效，不等缓存过期
+    fp = hashlib.sha256(json.dumps(users.get(user), sort_keys=True, default=str).encode()).hexdigest()
+    key = hashlib.sha256(f"{root}|{token}|{fp}".encode()).hexdigest()
+    hit = _AUTH_CACHE.get(key)
+    if hit and hit[2] > time.time() and not aaa.locked_for(root, user):
+        return hit[0], hit[1]
     if not users:
         # 还没有任何本地用户（老版本、开局前）：退回 mgmt.password
         u0, p0 = _creds(root)

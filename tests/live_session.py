@@ -344,7 +344,7 @@ def main() -> int:
     try:
         s = Sess("netadmin", "Huawei@2026")  # 服务器都停了：回落本地
         ok("AAA 服务器不通时回落本地账号登录")
-        check("Last" in s.buf or "上次" in s.buf, "再次登录时有上次登录提示", s.buf[:600])
+        check("last login" in s.buf.lower() or "上次" in s.buf, "再次登录时有上次登录提示", s.buf[:600])
         s.close()
     except Exception as exc:  # noqa: BLE001
         bad("服务器不通时回落本地", repr(exc))
