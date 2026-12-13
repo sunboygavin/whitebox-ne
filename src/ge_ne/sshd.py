@@ -285,7 +285,8 @@ class _Server(paramiko.ServerInterface if paramiko else object):
     def check_auth_password(self, username, password):
         from . import sshkey
 
-        if not self._ready(username):
+        if not self._ready(username) or self.fails >= AUTH_RETRIES:
+            # 已错满次数：连接马上会被断开，期间再送来的口令一律不验（不给多试、也不再计入账号锁定）
             return paramiko.AUTH_FAILED
         mode = sshkey.auth_type(self.ctx.root, username)
         if mode in ("rsa", "ecc"):
@@ -456,7 +457,7 @@ class Manager:
                 if srv.fails >= AUTH_RETRIES:
                     self.log(f"session {peer} closed: {srv.fails} failed password attempts")
                     return
-                chan = t.accept(1)
+                chan = t.accept(0.3)
             if chan is None:
                 return
             srv.key_login_done()
