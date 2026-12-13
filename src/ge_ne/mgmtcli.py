@@ -120,12 +120,15 @@ def _shell_view_entry(shell, view: str, ctx: dict | None = None) -> str:
 
 
 def handle_config(shell, parts: list[str], raw: str) -> str | None:
-    from . import remoteauth, sshkey
+    from . import remoteauth, sshclient, sshkey
 
     for mod in (remoteauth, sshkey):
         out = mod.handle_config(shell, parts, raw)
         if out is not None:
             return out
+    out = sshclient.handle_config(shell, parts)
+    if out is not None:
+        return out
     node = shell.node
     v = shell.view
     a = aaa.ensure_aaa(node)
@@ -376,7 +379,11 @@ def running_config(node) -> list[str]:
             kind = (a.get("peer_keys") or {}).get(su["key"], {}).get("kind", "rsa")
             lines.append(f"ssh user {name} assign {kind}-key {su['key']}")
         lines.append(f"ssh user {name} service-type {su.get('service', 'all')}")
-    if m.get("stelnet") or a["ssh_users"]:
+    from . import sshclient
+
+    client = sshclient.running_config(node)
+    lines += client
+    if m.get("stelnet") or a["ssh_users"] or client:
         lines.append("#")
     if int(m.get("max_vty") or 5) != 5:
         lines.append(f"user-interface maximum-vty {m['max_vty']}")
@@ -417,9 +424,9 @@ def _sessions(node) -> dict:
 
 
 def handle_display(shell, what: str) -> str | None:
-    from . import remoteauth, sshkey
+    from . import remoteauth, sshclient, sshkey
 
-    for mod in (remoteauth, sshkey):
+    for mod in (remoteauth, sshkey, sshclient):
         out = mod.handle_display(shell, what)
         if out is not None:
             return out

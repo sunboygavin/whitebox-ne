@@ -84,6 +84,8 @@ def mgmt_defaults() -> dict:
         "console": {"auth": "none", "level": 15, "idle_timeout": 600},
         "max_vty": 5,
         "header": {},
+        # STelnet 客户端：首次连接是否允许确认保存服务器公钥（华为缺省关闭）、服务器名 → 公钥绑定
+        "ssh_client": {"first_time": False, "peers": {}},
     }
 
 
@@ -347,6 +349,8 @@ def level_allows(level: int, line: str, view: str) -> bool:
         return False  # 诊断视图与组件原始状态只给 3 级以上
     if first in ("ping", "tracert", "quit", "return", "screen-length"):
         return True
+    if first == "stelnet" and view == "user":
+        return True  # 华为 stelnet 客户端是 0 级命令（登录对端要对端的账号口令）
     if level >= 1 and first == "display":
         return True
     if level >= 2 and first not in ("save", "reset", "reboot", "aaa", "local-user", "user-interface",

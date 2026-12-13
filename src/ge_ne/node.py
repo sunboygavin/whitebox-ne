@@ -180,8 +180,9 @@ class Node(Srv6EvpnMixin):
         path = self.root / "audit.log"
         with path.open("a", encoding="utf-8") as fh:
             fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
-        is_query = command.split()[:1] in (["display"], ["ping"], ["tracert"]) or command.endswith("?")
-        if not ok and not is_query and not source.startswith(("cli", "ssh")):
+        is_query = command.split()[:1] in (["display"], ["ping"], ["tracert"], ["stelnet"]) or command.endswith("?")
+        # console:<用户> 是 Console 登录后的命令（与 cli、ssh 一样是人在敲），敲错不该触发配置失败告警
+        if not ok and not is_query and not source.startswith(("cli", "ssh", "console")):
             # 自动化下发（NETCONF、启动恢复）失败才告警；人在命令行敲错不算告警
             self.raise_alarm("config-fail", f"{source} 失败: {command}")
         if not is_query:

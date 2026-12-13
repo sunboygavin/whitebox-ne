@@ -389,6 +389,10 @@ def handle(sh: Shell, req: dict) -> dict:
 
         with sh.locked():
             return {"ok": True, "err": change_own_password(sh, req["user"], req["new"])}
+    if op == "sshc":
+        from . import sshclient
+
+        return sshclient.bus_handle(sh, req)
     if op == "bye":
         return {"ok": True, "bye": True}
     return {"ok": False, "error": f"unknown op {op}"}

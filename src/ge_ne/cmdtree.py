@@ -500,7 +500,12 @@ def _build(patterns: list[str]) -> Node:
             hubs: list[tuple[Node, Node]] = []
             for tok in seq:
                 if tok.startswith("@"):
-                    loop = _optset(node, tok[1:])
+                    # 同一枢纽、同一选项集合只建一个选项环：[ ] 展开出的几条序列共用它，
+                    # 否则后面的可选段（端口、-vpn-instance 等）挂在别的环上，带了选项就接不上
+                    loops = node.__dict__.setdefault("_loops", {})
+                    loop = loops.get(tok[1:])
+                    if loop is None:
+                        loop = loops[tok[1:]] = _optset(node, tok[1:])
                     hubs.append((node, loop))
                     node = loop
                     continue
@@ -791,6 +796,14 @@ COMMON += _ra.DISPLAY_PATTERNS + _ra.USER_PATTERNS + _sk.DISPLAY_PATTERNS
 KW_HELP.update({k: v for k, v in _lic.KW_HELP.items() if k not in KW_HELP})
 USER += _lic.USER_PATTERNS
 COMMON += _lic.DISPLAY_PATTERNS
+
+from . import sshclient as _sc  # noqa: E402
+
+OPTSETS["STELNET"] = list(_sc.OPTSET)
+KW_HELP.update({k: v for k, v in _sc.KW_HELP.items() if k not in KW_HELP})
+USER += _sc.USER_PATTERNS
+SYSTEM += _sc.SYSTEM_PATTERNS
+COMMON += _sc.DISPLAY_PATTERNS
 
 # diagnose 视图：维护人员排障用（3 级以上），只读看内部组件的原始状态
 DIAGNOSE = [

@@ -59,6 +59,7 @@ def fake_paramiko(user, pw, chan):
             server.user, server.level, server.kind, server.auth = user, r.level, "cli", r
             server.event.set()
         def accept(self, t): return chan
+        def is_active(self): return True
         def close(self): chan.close()
     return types.SimpleNamespace(Transport=T)
 

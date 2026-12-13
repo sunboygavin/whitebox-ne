@@ -269,6 +269,14 @@ class Shell:
     def _after(self, line: str, result: str, source: str) -> None:
         from .aaa import mask_secret
 
+        if result.startswith("__STELNET__"):
+            # 连接请求：审计里写成人看得懂的样子；stelnet 是一次性操作，不进配置记录
+            from . import sshclient
+
+            req = sshclient.request_of(result) or {}
+            self.node.audit(source, mask_secret(line), f"Info: 发起 STelnet 连接 {sshclient.describe(req)}"
+                            if req else "")
+            return
         self.node.audit(source, mask_secret(line), result)
         from .node import is_error
 
@@ -454,6 +462,10 @@ class Shell:
             return self._component(line.split()[2:])
         if line.startswith("display "):
             return self._display(line[len("display ") :].strip())
+        if self.view == "user" and line.split()[0] == "stelnet":
+            from . import sshclient
+
+            return sshclient.handle_user(self, shlex.split(line)[1:])
         if line.startswith("ping ") or line.startswith("tracert "):
             from . import diag
 
@@ -2220,6 +2232,45 @@ def _on_freed(signum, frame) -> None:
     raise SessionFreed
 
 
+def _console_stelnet(shell, text: str, reg) -> str:
+    """Console 上 STelnet 到下一台网元：终端切到 raw 模式直接转发，窗口变化（SIGWINCH）转给对端"""
+    import signal
+    import termios
+    import tty as _tty
+
+    from . import sshclient
+
+    req = sshclient.request_of(text)
+    if req is None:
+        return "Error: 内部错误（STelnet 请求格式不对）"
+    fd = sys.stdin.fileno()
+    sys.stdout.flush()
+    try:
+        old = termios.tcgetattr(fd)
+    except termios.error:
+        old = None
+    hold: dict = {}
+    term = sshclient.tty_term()
+
+    def winch(*_a):
+        cb = hold.get("cb")
+        if cb is not None:
+            cb(*term.size())
+
+    prev = signal.signal(signal.SIGWINCH, winch)
+    try:
+        if old is not None:
+            _tty.setraw(fd, termios.TCSANOW)  # 不用缺省的 TCSAFLUSH：那会丢掉用户已经敲进来的字符
+        return sshclient.run(req, term, sshclient.store_for(shell), on_activity=lambda: _touch_console(reg),
+                             on_resize_hook=lambda cb: hold.__setitem__("cb", cb))
+    except sshclient.Aborted:
+        raise EOFError from None
+    finally:
+        signal.signal(signal.SIGWINCH, prev)
+        if old is not None:
+            termios.tcsetattr(fd, termios.TCSADRAIN, old)
+
+
 def _main_session(shell, args, tty: bool) -> int:
     lines: list[str] = []
     if args.file:
@@ -2266,6 +2317,12 @@ def _main_session(shell, args, tty: bool) -> int:
                 text = shell.execute(line.strip())
                 if text == "__EXIT__":
                     return 0
+                if text.startswith("__STELNET__"):
+                    try:
+                        text = _console_stelnet(shell, text, reg)
+                    except EOFError:
+                        print()
+                        return 0
                 if text:
                     print(align_caret(prompt, line, text))
         finally:

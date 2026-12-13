@@ -31,6 +31,10 @@ CLONE_NEWNET = 0x40000000
 _STATUS: dict = {}
 
 
+LOGIN_TIMEOUT = 60  # 秒：连上后这么久没登录成功就断开
+AUTH_RETRIES = 3  # 口令错这么多次断开
+
+
 def status(root: Path) -> dict:
     try:
         return json.loads((root / "ssh-status.json").read_text(encoding="utf-8"))
@@ -52,20 +56,22 @@ def mgmt_netns() -> str:
 
 
 def mgmt_socket(family: int, kind: int) -> socket.socket:
-    """在管理命名空间里建一个客户端套接字（AAA 服务器、Syslog 等都在管理网）。setns 只影响调用线程，
+    """在管理命名空间里建一个客户端套接字（AAA 服务器、Syslog、STelnet 客户端缺省都走管理网）。"""
+    return ns_socket(mgmt_netns(), family, kind)
+
+
+def ns_socket(ns: str, family: int, kind: int) -> socket.socket:
+    """在指定网络命名空间里建套接字（空串表示本进程所在的命名空间）。setns 只影响调用线程，
     放到临时线程里做；套接字建好后属于那个命名空间，回到哪个线程用都一样。"""
-    ns = mgmt_netns()
     if not ns:
         return socket.socket(family, kind)
     box: dict = {}
 
     def work():
         try:
-            import ctypes
-
             fd = os.open(f"/run/netns/{ns}", os.O_RDONLY)
             try:
-                if ctypes.CDLL("libc.so.6", use_errno=True).setns(fd, 0x40000000) != 0:
+                if ctypes.CDLL("libc.so.6", use_errno=True).setns(fd, CLONE_NEWNET) != 0:
                     raise OSError(ctypes.get_errno(), f"setns {ns} failed")
             finally:
                 os.close(fd)
@@ -208,6 +214,9 @@ class _Server(paramiko.ServerInterface if paramiko else object):
         self.auth = None
         self.pw_ok = ""  # password-rsa/password-ecc：口令已通过、还要验公钥的用户名
         self.pk_user = ""  # 只用公钥登录的用户名
+        self.fails = 0  # 口令认证失败次数（满 AUTH_RETRIES 次断开）
+        self.pty_size = (80, 24)  # 客户端终端大小（STelnet 到下一台网元时照此申请）
+        self.on_resize = None  # STelnet 进行中：客户端窗口变化转给下一台网元
 
     def get_banner(self):
         """header login information：SSH 认证前发给客户端（SSH_MSG_USERAUTH_BANNER），与华为一致"""
@@ -290,6 +299,8 @@ class _Server(paramiko.ServerInterface if paramiko else object):
             self.pw_ok, self.auth, self.level = username, r, r.level
             return paramiko.AUTH_PARTIALLY_SUCCESSFUL
         self._log_login(username, r.ok, r.reason, "password")
+        if not r.ok:
+            self.fails += 1
         if r.ok:
             self.user = username
             self.level = r.level
@@ -308,11 +319,27 @@ class _Server(paramiko.ServerInterface if paramiko else object):
         su = ((state.get("aaa") or {}).get("ssh_users") or {}).get(self.user)
         return not su or su.get("service") in (svc, "all")
 
-    def check_channel_pty_request(self, *a):
+    def check_channel_pty_request(self, channel, term, width, height, *a):
+        self._set_size(width, height)
         return True
 
-    def check_channel_window_change_request(self, *a):
+    def check_channel_window_change_request(self, channel, width, height, *a):
+        self._set_size(width, height)
+        cb = self.on_resize
+        if cb is not None:
+            try:
+                cb(*self.pty_size)
+            except Exception:  # noqa: BLE001
+                pass
         return True
+
+    def _set_size(self, width, height) -> None:
+        try:
+            w, h = int(width), int(height)
+        except (TypeError, ValueError):
+            return
+        if 0 < w <= 1000 and 0 < h <= 1000:
+            self.pty_size = (w, h)
 
     def check_channel_shell_request(self, channel):
         if not self.services.get("cli") or not self._ssh_user_allows("stelnet"):
@@ -422,7 +449,14 @@ class Manager:
                 t.add_server_key(k)
             srv = _Server(self, svc, peer)
             t.start_server(server=srv)
-            chan = t.accept(30)
+            # 与 display ssh server status 一致：60 秒内没登录上、或口令错满 3 次就断开（以前只等 30 秒、不限次数）
+            chan = None
+            end = time.time() + LOGIN_TIMEOUT
+            while chan is None and time.time() < end and t.is_active():
+                if srv.fails >= AUTH_RETRIES:
+                    self.log(f"session {peer} closed: {srv.fails} failed password attempts")
+                    return
+                chan = t.accept(1)
             if chan is None:
                 return
             srv.key_login_done()
@@ -503,7 +537,8 @@ class Manager:
     def _vty_idle(self) -> int:
         try:
             st = json.loads((self.root / "state.json").read_text(encoding="utf-8"))
-            return int(((st.get("mgmt") or {}).get("vty") or {}).get("idle_timeout") or 0)
+            # 没配过 idle-timeout 时按缺省 10 分钟（以前读不到就当 0，永不超时）；显式配 0 才是不超时
+            return int(((st.get("mgmt") or {}).get("vty") or {}).get("idle_timeout", 600) or 0)
         except Exception:
             return 600
 
@@ -589,6 +624,8 @@ class Manager:
                 res = sh.execute(line.strip(), source=sh.source)
                 if res == "__EXIT__":
                     break
+                if res.startswith("__STELNET__"):
+                    res = self._stelnet(sh, io, srv, sid, res)
                 if res:
                     from .cli import align_caret
 
@@ -606,6 +643,27 @@ class Manager:
                 chan.close()
             except Exception:
                 pass
+
+
+    def _stelnet(self, sh, io, srv: "_Server", sid: int, res: str) -> str:
+        """在本 VTY 会话里 STelnet 到下一台网元：在总线锁之外转发，对端 quit 后回到本网元。
+        本会话被 free user-interface 或断开时，出方向连接一起关掉。"""
+        from . import sshclient
+
+        req = sshclient.request_of(res)
+        if req is None:
+            return "Error: 内部错误（STelnet 请求格式不对）"
+        term = sshclient.chan_term(io, srv)
+        try:
+            out = sshclient.run(req, term, sshclient.store_for(sh), on_activity=lambda: self._touch(sid),
+                                on_resize_hook=lambda cb: setattr(srv, "on_resize", cb))
+        except sshclient.Aborted:
+            raise EOFError from None
+        finally:
+            srv.on_resize = None
+            io.pending = term.buf + io.pending
+        self._touch(sid)
+        return out
 
 
 class _ChanIO:

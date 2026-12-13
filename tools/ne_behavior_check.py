@@ -564,6 +564,53 @@ def c_ssh_pubkey() -> tuple[bool, str]:
     return ok, "可给 SSH 用户绑定 RSA/ECC 公钥，只认绑定的那把钥匙，不再要口令" if ok else "不支持 SSH 公钥登录"
 
 
+def c_stelnet() -> tuple[bool, str]:
+    """登录网元后在命令行里 stelnet 登录其他网元（命令、检查与服务器公钥配置；真实 SSH 互通见 tests/live_stelnet.py）"""
+    try:
+        from ge_ne import sshclient
+    except ImportError:
+        return False, "没有 stelnet 客户端：登录网元后不能再 SSH 到其他网元"
+    n = _boot(_root())
+    sh = Shell(n)
+    sh.interactive = True
+    r = sshclient.request_of(sh.execute("stelnet 10.1.1.2 2222"))
+    out = sh.run_lines(["system-view", "ssh client first-time enable", "return"])
+    ok = (r is not None and (r["host"], r["port"], r["plane"]) == ("10.1.1.2", 2222, "mgmt")
+          and "Error" not in out and "ssh client first-time enable" in n.running_config()
+          and "Error" in sh.execute("stelnet 10.1.1.2 -vpn-instance nosuch"))
+    return ok, ("用户视图 stelnet [-a|-i] 目的 [端口] [-vpn-instance]，首次连接确认保存服务器公钥，"
+                "公钥变了拒绝连接" if ok else "stelnet 命令不可用")
+
+
+def c_ssh_login_limits() -> tuple[bool, str]:
+    """SSH 登录：display ssh server status 说的 60 秒超时、口令错 3 次断开要真的生效；没配 idle-timeout 按 10 分钟"""
+    import types
+
+    from ge_ne import lifecycle, sshd
+
+    root = _root()
+    n = _boot(root)
+    st = json.loads((Path(root) / "state.json").read_text(encoding="utf-8"))
+    st.setdefault("mgmt", {}).setdefault("vty", {}).pop("idle_timeout", None)
+    (Path(root) / "state.json").write_text(json.dumps(st), encoding="utf-8")
+    idle = sshd.Manager._vty_idle(types.SimpleNamespace(root=Path(root)))
+    orig, ready = sshd.paramiko, lifecycle.is_ready
+    sshd.paramiko = types.SimpleNamespace(AUTH_SUCCESSFUL=0, AUTH_PARTIALLY_SUCCESSFUL=1, AUTH_FAILED=2)
+    lifecycle.is_ready = lambda r: True
+    try:
+        srv = sshd._Server(types.SimpleNamespace(root=n.root, log=lambda t: None), {"cli": True}, "10.0.0.9:1")
+        for _ in range(3):
+            srv.check_auth_password("admin", "bad")
+        limited = getattr(srv, "fails", 0) >= getattr(sshd, "AUTH_RETRIES", 99) \
+            and getattr(sshd, "LOGIN_TIMEOUT", 0) == 60
+    finally:
+        sshd.paramiko, lifecycle.is_ready = orig, ready
+    ok = limited and idle == 600
+    if ok:
+        return True, "口令错 3 次断开、60 秒没登录上断开；没配 idle-timeout 时 10 分钟无输入断开"
+    return False, ("显示 3 次/60 秒但不生效" if not limited else "") + ("；旧配置没有 idle-timeout 时永不超时" if idle != 600 else "")
+
+
 CHECKS = [
     ("配置融合", "两个会话同时配置不互相覆盖", c_concurrent),
     ("配置融合", "necli 经管理通道由主程序执行", c_bus),
@@ -593,6 +640,8 @@ CHECKS = [
     ("集中认证", "HWTACACS 逐条命令授权", c_tacacs_cmd_author),
     ("集中认证", "共享密钥只存密文", c_shared_key_cipher),
     ("集中认证", "SSH 公钥登录", c_ssh_pubkey),
+    ("SSH", "登录网元后再 SSH 登录其他网元", c_stelnet),
+    ("SSH", "SSH 登录超时与口令重试次数生效", c_ssh_login_limits),
 ]
 
 

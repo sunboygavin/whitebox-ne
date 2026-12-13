@@ -129,8 +129,9 @@ def handle_config(shell, parts: list[str], raw: str) -> str | None:
 
     if v == "system" and len(p) >= 3 and p[0] in KEY_TYPES and p[1] == "peer-public-key":
         kind, name = p[0], p[2]
-        if not 1 <= len(name) <= 40 or not all(c.isalnum() or c in "-_." for c in name):
-            return "Error: 公钥名称长度 1-40，只能含字母、数字和 - _ ."
+        if not 1 <= len(name) <= 40 or not all(c.isalnum() or c in "-_.:" for c in name):
+            # ':' 是给 IPv6 服务器地址用的（STelnet 首次连接按服务器地址给公钥命名）
+            return "Error: 公钥名称长度 1-40，只能含字母、数字和 - _ . :"
         if undo:
             rec = a["peer_keys"].get(name)
             if not rec or rec.get("kind") != kind:
@@ -140,6 +141,12 @@ def handle_config(shell, parts: list[str], raw: str) -> str | None:
                 first = sorted(used)[0]
                 return (f"Error: 公钥 {name} 正被 ssh user {', '.join(sorted(used))} 使用，"
                         f"先执行 undo ssh user {first} assign {kind}-key")
+            from . import sshclient
+
+            servers = sshclient.key_users(node, name)
+            if servers:
+                return (f"Error: 公钥 {name} 正被服务器 {', '.join(servers)} 使用，"
+                        f"先执行 undo ssh client peer {servers[0]} assign {kind}-key")
             a["peer_keys"].pop(name)
             node.save()
             return ""
