@@ -14,14 +14,9 @@ from .engine import AclRule, ApnInstance, DataEngine, IfitInstance, SecurityPoli
 from .ports import TOTAL_PORTS, parse_interface
 from .srv6evpn import Srv6EvpnMixin
 from .profile import (
-    APN_CAPACITY,
     BFD_MAX_DETECT_MS,
     BFD_MIN_TX_MS,
-    FORWARDING_MBPS,
-    HARDWARE,
-    IFIT_HEAD_CAPACITY,
     IFIT_PERIODS,
-    IPSEC_POLICY_CAPACITY,
     SID_CAPACITY,
     TELEMETRY_MIN_MS,
     FeatureDisabled,
@@ -141,6 +136,7 @@ class Node(Srv6EvpnMixin):
             "nqa": self.nqa,
             "mirrors": self.mirrors,
             "applied_cli": self.applied_cli,
+            "cli_format": 2,  # 见 startup.CLI_FORMAT
             "engine": self._engine_dump(),
         }
         path = self.root / "state.json"
@@ -804,10 +800,35 @@ class Node(Srv6EvpnMixin):
         if cur["net"]:
             lines.append(f"net {cur['net']}")
         lines.append(f"is-type {is_type}")
-        if self.profile.on("isisv6"):
-            lines.append("topology ipv6-unicast")
         lines.append("exit")
         self.backend.frr_set(*lines)
+
+    def isis_ipv6(self, topology: str | None) -> None:
+        """IS-IS 进程 ipv6 enable [ topology { standard | ipv6 } ] / undo ipv6 enable（与华为一致，IPv4、IPv6
+        分开使能：进程下先使能 IPv6，接口上再 isis ipv6 enable）。
+        standard 单拓扑（IPv4/IPv6 共用一个 SPF），ipv6 多拓扑（MT-ID 2，IPv6 单独算）。"""
+        self.require("isis")
+        if self.isis is None:
+            raise ValueError("先配置 isis")
+        pid = self.isis["id"]
+        if topology is None:
+            if self.isis.get("srv6_locator"):
+                raise ValueError("IS-IS 还在发布 SRv6 locator，先 undo segment-routing ipv6 locator")
+            for ifn in list(self.isis.get("ipv6_interfaces") or []):
+                try:
+                    spec = self.spec_of(ifn)
+                    self.backend.frr_set(self.if_frr_ctx(spec), f"no ipv6 router isis {pid}", "exit")
+                except Exception:  # noqa: BLE001
+                    pass
+            self.isis["ipv6_interfaces"] = []
+            self.isis.pop("ipv6", None)
+            self.drop_extra(lambda key, x: key.startswith("interface ") and x.startswith("isis ipv6 "))
+            self.backend.frr_set(f"router isis {pid}", "no topology ipv6-unicast", "exit")
+            return
+        self.require("isisv6")
+        self.isis["ipv6"] = topology
+        self.backend.frr_set(f"router isis {pid}",
+                             "topology ipv6-unicast" if topology == "ipv6" else "no topology ipv6-unicast", "exit")
 
     def isis_enable_if(self, spec: dict, pid: str) -> None:
         self.require("isis")
@@ -815,11 +836,8 @@ class Node(Srv6EvpnMixin):
             raise ValueError("先配置 isis")
         if spec["huawei"] not in self.isis["interfaces"]:
             self.isis["interfaces"].append(spec["huawei"])
-        lines = [self.if_frr_ctx(spec), f"ip router isis {pid}"]
-        if self.profile.on("isisv6") and not self.ifs.get(spec["huawei"], {}).get("isis_v6_off"):
-            lines.append(f"ipv6 router isis {pid}")
-        lines.append("exit")
-        self.backend.frr_set(*lines)
+        # 只使能 IPv4；IPv6 要接口上单独 isis ipv6 enable（与华为一致）
+        self.backend.frr_set(self.if_frr_ctx(spec), f"ip router isis {pid}", "exit")
 
     def spec_of(self, name: str) -> dict:
         spec = parse_interface(name)
@@ -827,15 +845,21 @@ class Node(Srv6EvpnMixin):
         return {**spec, "vpp": st.get("vpp", spec["vpp"])}
 
     def isis_disable_if(self, spec: dict) -> None:
-        """undo isis enable：接口退出 IS-IS（IPv4、IPv6 都停），配置里不再显示"""
+        """undo isis enable：接口只停 IPv4 IS-IS（IPv6 由 undo isis ipv6 enable 单独停，与华为一致）"""
         self.require("isis")
         if self.isis is None:
             return
         pid = self.isis["id"]
-        for key in ("interfaces", "ipv6_interfaces"):
-            if spec["huawei"] in (self.isis.get(key) or []):
-                self.isis[key].remove(spec["huawei"])
-        self.backend.frr_set(self.if_frr_ctx(spec), f"no ip router isis {pid}", f"no ipv6 router isis {pid}", "exit")
+        if spec["huawei"] in (self.isis.get("interfaces") or []):
+            self.isis["interfaces"].remove(spec["huawei"])
+        self.backend.frr_set(self.if_frr_ctx(spec), f"no ip router isis {pid}", "exit")
+
+    def drop_extra(self, pred) -> None:
+        """协议整体撤销时，把视图里记下的相关原样配置行一起清掉（pred(块键, 行) 为真的删除）"""
+        for key in list(self.cfg_extra):
+            self.cfg_extra[key] = [x for x in self.cfg_extra[key] if not pred(key, x)]
+            if not self.cfg_extra[key]:
+                del self.cfg_extra[key]
 
     def set_rip(self, pid: str, network: str) -> None:
         self.require("rip")
@@ -1148,6 +1172,7 @@ class Node(Srv6EvpnMixin):
 
         for name, v in self.vrfs.items():
             lines.append(f"ip vpn-instance {name}")
+            lines += [x[1:] for x in _vpn_af_lines(v.get("all") or {})]   # 实例视图：两个地址族共用
             lines.append(" ipv4-family")
             lines += _vpn_af_lines(v)
             if v.get("af6") is not None:
@@ -1189,11 +1214,16 @@ class Node(Srv6EvpnMixin):
             if self.isis.get("net"):
                 lines.append(f" network-entity {self.isis['net']}")
             lines.append(f" is-level {self.isis['level']}")
+            for x in [y for y in self.isis.get("extra") or [] if y.startswith("cost-style")]:
+                lines.append(f" {x}")
+            if self.isis.get("ipv6"):
+                lines.append(" ipv6 enable topology " + self.isis["ipv6"])
         if self.isis and self.isis.get("srv6_locator"):
             lines.append(f" segment-routing ipv6 locator {self.isis['srv6_locator']}")
         if self.isis:
             for x in self.isis.get("extra") or []:
-                lines.append(f" {x}")
+                if not x.startswith("cost-style"):
+                    lines.append(f" {x}")
             lines.append("#")
         from .firewall import running_config as _fw_rc
         from .ipsec import running_config as _ipsec_rc
@@ -1356,6 +1386,7 @@ class Node(Srv6EvpnMixin):
             if self.engine.nat64_prefix:
                 lines.append(f"nat64 prefix {self.engine.nat64_prefix}")
         lines.append(f"telemetry sample-interval {self.telemetry_ms}")
+        lines.append("#")
         from .mgmtcli import running_config as _mgmt_rc
         from .oam import running_config as _oam_rc
 
@@ -1400,27 +1431,30 @@ class Node(Srv6EvpnMixin):
         return out
 
     def device_text(self) -> str:
-        hw = HARDWARE
-        return "\n".join(
-            [
-                f"Device name          : {self.sysname}",
-                f"Product              : 数联CPE {'安全款' if self.profile.is_security else '基础款'}",
-                f"License              : {'安全 License' if self.profile.is_security else '未激活（display license 查看）'}",
-                f"Weight               : {hw['weight']} （规格声明，虚拟化网元）",
-                f"Memory               : {hw['memory']} （规格声明）",
-                f"CPU                  : {hw['cpu']} （规格声明）",
-                f"Interfaces           : {hw['interfaces']}",
-                f"Dimensions           : {hw['dimensions']} （规格声明）",
-                f"Power                : {hw['power']} （规格声明）",
-                f"Forwarding spec      : {FORWARDING_MBPS} Mbps （规格声明，非本机线速实测）",
-                f"SRv6 DT SID capacity : {SID_CAPACITY}",
-                f"APN capacity         : {APN_CAPACITY}",
-                f"IFIT head capacity   : {IFIT_HEAD_CAPACITY}",
-                f"IPsec policy/tunnel  : {IPSEC_POLICY_CAPACITY if self.profile.on('ipsec') else 0}",
-                "Control plane        : FRR",
-                "Data plane           : VPP + extension engine",
-            ]
-        )
+        """设备信息：只列本机真实的东西（不写重量、尺寸、电源这类虚拟化网元没有的硬件规格）"""
+        from . import __version__
+        from .license import device_esn
+
+        try:
+            model = next((ln.split(":", 1)[1].strip() for ln in open("/proc/cpuinfo", encoding="utf-8")
+                          if ln.lower().startswith(("model name", "hardware", "cpu model"))), os.uname().machine)
+        except OSError:
+            model = os.uname().machine
+        try:
+            mem_kb = int(next(ln.split()[1] for ln in open("/proc/meminfo", encoding="utf-8") if ln.startswith("MemTotal")))
+        except (OSError, StopIteration, ValueError):
+            mem_kb = 0
+        ports = [st["huawei"] for st in self.ifs.values() if st["huawei"].startswith("GE") and "." not in st["huawei"]]
+        return "\n".join([
+            f"Device name          : {self.sysname}",
+            f"Software             : WhiteBox-NE {__version__}",
+            f"Edition              : {'安全款' if self.profile.is_security else '基础款'}",
+            f"ESN                  : {device_esn(self.root) or '-'}",
+            f"CPU                  : {model} x {os.cpu_count()}（{os.uname().machine}）",
+            f"Memory               : {mem_kb // 1024} MB",
+            f"Service ports        : {len(ports)}（{', '.join(ports) or '-'}）",
+            f"Forwarding workers   : {os.environ.get('NE_VPP_WORKERS') or '无（主线程转发）'}",
+        ])
 
     def openconfig(self) -> dict:
         ifs = []
@@ -1442,7 +1476,9 @@ class Node(Srv6EvpnMixin):
         return {
             "openconfig-interfaces:interfaces": {"interface": ifs},
             "openconfig-network-instance:network-instances": {
-                "network-instance": [{"name": n, "config": {"route-distinguisher": v["rd"]}} for n, v in self.vrfs.items()]
+                "network-instance": [{"name": n, "config": {"route-distinguisher": self.vpn_af_eff(n, "ipv4")["rd"]
+                                                             or self.vpn_af_eff(n, "ipv6")["rd"]}}
+                                     for n in self.vrfs]
             },
             "profile": self.profile.name,
         }

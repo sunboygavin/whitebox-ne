@@ -2,15 +2,13 @@
 
 用户视图：save / compare configuration / reset saved-configuration / startup saved-configuration /
           reset counters interface / reset arp / reset ip statistics
-display：startup / saved-configuration / history-command / diagnostic-information / esn / elabel /
-         patch-information / health / temperature / fan / power / ip statistics /
+display：startup / saved-configuration / history-command / diagnostic-information / esn / ip statistics /
          icmp statistics / segment-routing ipv6 local-sid <behavior> / fib / lldp / mpls / qos
 """
 
 from __future__ import annotations
 
 import difflib
-import glob
 import json
 import os
 import re
@@ -32,27 +30,16 @@ DISPLAY_PATTERNS = [
     "display history-command",
     "display diagnostic-information [ <STRING> ]",
     "display esn",
-    "display elabel",
-    "display patch-information",
-    "display health",
-    "display temperature [ all ]",
-    "display fan",
-    "display power",
     "display ip statistics",
     "display icmp statistics",
     "display tcp statistics",
     "display segment-routing ipv6 local-sid { end | end-dt4 | end-dt6 | end-x } [ forwarding ]",
     "display fib [ vpn-instance <STRING> ]",
     "display ipv6 fib [ vpn-instance <STRING> ]",
-    "display mpls ldp session",
-    "display traffic policy",
-    "display bgp vpnv4 all routing-table",
-    "display bgp vpnv4 all peer",
     "display ip ip-prefix [ <STRING> ]",
     "display route-policy [ <STRING> ]",
     "display ospf interface",
     "display ospf lsdb",
-    "display dhcp server statistics",
     "display process",
 ]
 
@@ -245,56 +232,6 @@ def handle_display(shell, what: str) -> str | None:
         from .license import device_esn
 
         return f"ESN of master: {device_esn(node.root) or '-'}"
-    if w == ["elabel"]:
-        from .license import device_esn
-
-        rows = ["[Board Properties]", f"BoardType={_read('/sys/class/dmi/id/board_name') or os.uname().machine}",
-                f"BarCode={device_esn(node.root)}",
-                f"Item={_read('/sys/class/dmi/id/product_name') or 'WhiteBox NE'}",
-                f"Description=WhiteBox NE, {os.uname().machine}, {os.cpu_count()} CPU",
-                f"Manufactured={_read('/sys/class/dmi/id/bios_date') or '-'}",
-                f"VendorName={_read('/sys/class/dmi/id/sys_vendor') or '-'}"]
-        return "\n".join(rows)
-    if w == ["patch-information"]:
-        return f"Patch Package Name    :-\nPatch Package Version :-\nThe state of the patch state file is: Idle\n" \
-               f"Software version      : whitebox-ne {__import__('ge_ne').__version__}"
-    if w[0] in ("temperature", "health", "fan", "power"):
-        temps = []
-        for z in sorted(glob.glob("/sys/class/thermal/thermal_zone*")):
-            t = _read(f"{z}/temp")
-            if t.isdigit():
-                temps.append((_read(f"{z}/type") or os.path.basename(z), int(t) / 1000))
-        for h in sorted(glob.glob("/sys/class/hwmon/hwmon*/temp*_input")):
-            t = _read(h)
-            if t.isdigit():
-                temps.append((os.path.basename(os.path.dirname(h)) + "/" + os.path.basename(h), int(t) / 1000))
-        if w[0] == "temperature":
-            if not temps:
-                return "Info: 本主机没有可读的温度传感器（虚拟机或容器环境）"
-            return "\n".join(["Sensor                          Temperature(C)  Status"] +
-                             [f"{n:<31} {t:<15.1f} {'Normal' if t < 85 else 'Major'}" for n, t in temps])
-        if w[0] == "fan":
-            fans = [(os.path.basename(f), _read(f)) for f in sorted(glob.glob("/sys/class/hwmon/hwmon*/fan*_input"))]
-            return "\n".join(["FanID   Speed(RPM)  Status"] + [f"{n:<7} {v:<11} Normal" for n, v in fans]) if fans \
-                else "Info: 本主机没有可读的风扇传感器（虚拟机、容器或无风扇设备）"
-        if w[0] == "power":
-            ps = sorted(glob.glob("/sys/class/power_supply/*"))
-            return "\n".join(["PowerID  Online  Type"] + [f"{os.path.basename(p):<8} {_read(p + '/online') or '-':<7} {_read(p + '/type')}" for p in ps]) \
-                if ps else "Info: 本主机没有可读的电源信息（虚拟机或容器环境）"
-        mem = {}
-        for line in open("/proc/meminfo"):
-            k, v = line.split(":", 1)
-            mem[k] = int(v.split()[0])
-        used = 100 - 100 * mem.get("MemAvailable", 0) // max(1, mem.get("MemTotal", 1))
-        disk = os.statvfs(str(node.root))
-        dused = 100 - 100 * disk.f_bavail // max(1, disk.f_blocks)
-        return "\n".join([
-            "-------------------------------------------------------------",
-            "Slot  Card  Sub-Card  CPU Usage  Memory Usage  Disk Usage  Temperature",
-            f"0     -     -         {_cpu():.0f}%        {used}%           "
-            f"{dused}%         {(str(round(max(t for _, t in temps))) + 'C') if temps else '-'}",
-            "-------------------------------------------------------------",
-        ])
     if w in (["ip", "statistics"], ["icmp", "statistics"], ["tcp", "statistics"]):
         pat = {"ip": r"^ip[46]-", "icmp": r"icmp", "tcp": r"^tcp"}[w[0]]
         rows = _errors(node, pat)
@@ -348,12 +285,6 @@ def handle_display(shell, what: str) -> str | None:
                 nh, itf, fl = "-", "-", "D"
             rows.append(f"{pfx:<18} {nh:<24} {fl:<5} {itf:<14} 0x0")
         return "\n".join(rows)
-    if w[:2] == ["mpls", "ldp"]:
-        return "Info: 本设备不运行 MPLS LDP（承载网采用 SRv6）"
-    if w[:2] == ["traffic", "policy"]:
-        return "Info: 没有配置流策略（MQC 流策略暂不支持，接口限速请用 qos car）"
-    if w[:2] == ["bgp", "vpnv4"]:
-        return "Info: 本设备 L3VPN 采用 EVPN 承载（display bgp evpn all routing-table），不使用 VPNv4 地址族"
     if w[:2] == ["ip", "ip-prefix"]:
         text = b.vtysh("show ip prefix-list" + (f" {w[2]}" if len(w) > 2 else ""))
         rows = []
@@ -407,9 +338,4 @@ def handle_display(shell, what: str) -> str | None:
         return "\n".join(l for k in sorted(best) for l in best[k]) or "Info: 没有配置路由策略"
     if w[0] == "ospf" and w[1:2] in (["interface"], ["lsdb"]) and not node.ospf:
         return "Info: OSPF 未配置"
-    if w[:3] == ["dhcp", "server", "statistics"]:
-        if not node.dhcp.get("enabled"):
-            return "Info: DHCP 未使能"
-        return "\n".join(["DHCP Server Statistics:", f"  Pools configured : {len(node.dhcp.get('pools') or {})}",
-                          "  （地址分配统计需数据面 DHCP 插件，见功能对比表）"])
     return None

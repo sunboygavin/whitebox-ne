@@ -205,9 +205,22 @@ class Bgp4PlusTest(_Base):
         self.assertIn("Error", out)
 
 
+class VpnDisplayTest(_Base):
+    def test_display_shows_effective_rd_per_family(self):
+        self.ok("system-view", "ip vpn-instance v1", "route-distinguisher 1:1", "vpn-target 100:1 both evpn",
+                "ipv6-family", "quit", "quit",
+                "ip vpn-instance v2", "ipv4-family", "route-distinguisher 2:2", "quit", "ipv6-family", "quit", "quit")
+        out = self.sh.execute("display ip vpn-instance")
+        self.assertRegex(out, r"v1\s+1:1\s+IPv6")
+        self.assertRegex(out, r"v2\s+2:2\s+IPv4")
+        self.assertRegex(out, r"v2\s+-\s+IPv6")
+        verb = self.sh.execute("display ip vpn-instance verbose")
+        self.assertIn("未配置，地址族不可用", verb.split("v2,")[1])
+
+
 class IsisV6UndoTest(_Base):
     def test_undo_isis_ipv6_and_isis_enable(self):
-        self.ok("system-view", "isis 1", "network-entity 49.0001.0000.0000.0001.00", "ipv6 enable", "quit",
+        self.ok("system-view", "isis 1", "network-entity 49.0001.0000.0000.0001.00", "ipv6 enable topology ipv6", "quit",
                 "interface GE0/0/1", "ipv6 enable", "ipv6 address 2001:db8:1::1 64", "isis enable 1",
                 "isis ipv6 enable 1", "quit")
         blk = self.cfg().split("interface GE0/0/1")[1].split("#")[0]
@@ -220,6 +233,113 @@ class IsisV6UndoTest(_Base):
         self.assertIn("no ip router isis", "\n".join(self.frr()))
         blk = self.cfg().split("interface GE0/0/1")[1].split("#")[0]
         self.assertNotIn("isis", blk)
+
+
+class IsisDualStackTest(_Base):
+    """与华为一致：IS-IS 的 IPv4、IPv6 分开使能（进程下 ipv6 enable，接口上 isis ipv6 enable）"""
+
+    def frr_since(self, n0: int) -> str:
+        return "\n".join(ln for c in self.node.backend.calls[n0:] if c[0] == "frr" for ln in c[1])
+
+    def test_isis_enable_is_ipv4_only(self):
+        self.ok("system-view", "isis 1", "network-entity 49.0001.0000.0000.0001.00", "quit")
+        f = "\n".join(self.frr())
+        self.assertNotIn("topology ipv6-unicast", f.replace("no topology ipv6-unicast", ""))
+        n0 = len(self.node.backend.calls)
+        self.ok("interface GE0/0/1", "ip address 10.1.1.1 24", "ipv6 enable", "ipv6 address 2001:db8:1::1 64",
+                "isis enable 1")
+        f = self.frr_since(n0)
+        self.assertIn("ip router isis 1", f)
+        self.assertNotIn("ipv6 router isis", f)
+        out = self.run_("isis ipv6 enable 1")
+        self.assertIn("没有使能 IPv6", out)
+        blk = self.cfg().split("interface GE0/0/1")[1].split("#")[0]
+        self.assertIn(" isis enable 1", blk)
+        self.assertNotIn("isis ipv6 enable", blk)
+
+    def test_process_ipv6_topology(self):
+        self.ok("system-view", "isis 1", "network-entity 49.0001.0000.0000.0001.00", "ipv6 enable topology ipv6", "quit",
+                "interface GE0/0/1", "ipv6 enable", "ipv6 address 2001:db8:1::1 64", "isis ipv6 enable 1", "quit")
+        f = "\n".join(self.frr())
+        self.assertIn("topology ipv6-unicast", f)
+        self.assertIn("ipv6 router isis 1", f)
+        c = self.cfg()
+        self.assertIn("isis 1\n network-entity 49.0001.0000.0000.0001.00\n is-level level-1-2\n"
+                      " ipv6 enable topology ipv6\n", c)
+        self.assertIn(" isis ipv6 enable 1", c)
+        self.assertNotIn(" isis enable 1", c)  # 只开了 IPv6
+        # 单拓扑
+        self.ok("isis 1", "ipv6 enable topology standard", "quit")
+        self.assertIn("no topology ipv6-unicast", self.frr()[-2])
+        self.assertIn(" ipv6 enable topology standard", self.cfg())
+        # 进程撤销 IPv6：接口上的 IPv6 IS-IS 一起停
+        n0 = len(self.node.backend.calls)
+        self.ok("isis 1", "undo ipv6 enable", "quit")
+        self.assertIn("no ipv6 router isis 1", self.frr_since(n0))
+        self.assertNotIn("isis ipv6 enable", self.cfg())
+
+    def test_srv6_locator_needs_isis_ipv6(self):
+        self.ok("system-view", "segment-routing ipv6", "locator MAIN ipv6-prefix 2001:db8:a:: 64 static 16", "quit",
+                "isis 1", "network-entity 49.0001.0000.0000.0001.00")
+        out = self.run_("segment-routing ipv6 locator MAIN")
+        self.assertIn("ipv6 enable topology ipv6", out)
+        self.ok("ipv6 enable topology ipv6", "segment-routing ipv6 locator MAIN")
+        out = self.run_("undo ipv6 enable")
+        self.assertIn("locator", out)
+
+    def test_migrate_old_config(self):
+        from ge_ne.startup import migrate_cli
+
+        old = ["system-view", "isis 1", "network-entity 49.0001.0000.0000.0001.00", "quit",
+               "interface GE0/0/0", "isis enable 1", "undo isis ipv6 enable", "quit",
+               "interface LoopBack0", "isis enable 1", "quit", "interface GE0/0/2", "isis enable 1", "undo isis enable",
+               "return"]
+        new = migrate_cli(old, 1)
+        self.assertEqual(new[1:3], ["isis 1", "ipv6 enable topology ipv6"])
+        self.assertEqual(new[6:9], ["isis enable 1", "isis ipv6 enable 1", "undo isis ipv6 enable"])
+        self.assertEqual(new[11:13], ["isis enable 1", "isis ipv6 enable 1"])
+        self.assertEqual(new[-4:], ["isis ipv6 enable 1", "undo isis enable", "undo isis ipv6 enable", "return"])
+        self.assertEqual(migrate_cli(old, 2), old)
+        # 回放转换后的旧配置：行为与旧版本一致（GE0/0/0 只剩 IPv4，LoopBack0 双栈）
+        self.ok("system-view", "interface GE0/0/0", "ipv6 enable", "ipv6 address 2001:db8::1 64", "quit",
+                "interface LoopBack0", "ipv6 address 2001:db8:ff::1 128", "quit",
+                "interface GE0/0/2", "ipv6 enable", "ipv6 address 2001:db8:2::1 64", "return")
+        self.sh.run_lines(new, source="startup")
+        c = self.cfg()
+        self.assertNotIn("isis ipv6 enable", c.split("interface GE0/0/0")[1].split("#")[0])
+        self.assertIn("isis ipv6 enable 1", c.split("interface LoopBack0")[1].split("#")[0])
+        self.assertNotIn("isis", c.split("interface GE0/0/2")[1].split("#")[0])
+
+    def test_saved_payload_has_format(self):
+        import json
+
+        self.ok("system-view", "sysname X", "return")
+        self.node.save()
+        self.assertEqual(json.loads((Path(self.root) / "state.json").read_text(encoding="utf-8"))["cli_format"], 2)
+
+
+class ConfigLayoutTest(_Base):
+    def test_telemetry_aaa_oam_separated(self):
+        self.ok("system-view", "clock timezone BJ add 08:00:00", "snmp-agent", "ntp-service unicast-server 1.2.3.4",
+                "radius-server template r1", "quit", "aaa", "local-user netops password irreversible-cipher Huawei@2026",
+                "quit")
+        lines = self.cfg().splitlines()
+        i = lines.index("telemetry sample-interval 50")
+        self.assertEqual(lines[i + 1], "#")
+        for key in ("clock timezone", "snmp-agent", "ntp-service", "radius-server template", "aaa"):
+            j = next(k for k, x in enumerate(lines) if x.startswith(key))
+            self.assertEqual(lines[j - 1], "#", key)
+
+    def test_hardware_padding_removed(self):
+        for cmd in ("display fan", "display power", "display temperature", "display elabel",
+                    "display patch-information", "display health", "display mpls ldp session",
+                    "display traffic policy"):
+            out = self.sh.execute(cmd) or ""
+            self.assertTrue("Unrecognized" in out or "Wrong parameter" in out, cmd + ": " + out)
+        out = self.sh.execute("display device")
+        for bad in ("Weight", "Dimensions", "Power", "规格声明"):
+            self.assertNotIn(bad, out)
+        self.assertIn("Service ports", out)
 
 
 class AclTrafficFilterTest(_Base):
@@ -294,27 +414,75 @@ class Vrrp6Test(_Base):
 
 
 class Ipv6VpnTest(_Base):
-    def test_vpn_ipv6_family_and_bgp(self):
-        self.ok("system-view", "segment-routing ipv6", "encapsulation source-address 2001:db8:ff::1",
-                "locator MAIN ipv6-prefix 2001:db8:a:: 64 static 16", "quit", "quit",
-                "ip vpn-instance vpn1", "ipv4-family", "route-distinguisher 1.1.1.1:1", "vpn-target 100:1 both evpn",
-                "quit", "ipv6-family", "vpn-target 100:6 both evpn", "quit", "quit",
-                "bgp 100", "router-id 1.1.1.1", "ipv6-family vpn-instance vpn1")
-        self.assertEqual(self.sh.prompt(), "[CPE-RT-bgp-6-vpn1]")
-        self.ok("import-route direct", "advertise l2vpn evpn", "segment-routing ipv6 locator MAIN evpn",
-                "segment-routing ipv6 best-effort evpn", "quit", "quit")
-        f = "\n".join(self.frr())
-        self.assertIn("address-family ipv6 unicast", f)
-        self.assertIn("advertise ipv6 unicast", f)
-        self.assertIn("route-target import 100:6", f)   # 两个地址族的 RT 合并到 VRF
-        self.assertIn("route-target import 100:1", f)
+    SR = ("system-view", "segment-routing ipv6", "encapsulation source-address 2001:db8:ff::1",
+          "locator MAIN ipv6-prefix 2001:db8:a:: 64 static 16", "quit", "quit", "bgp 100", "router-id 1.1.1.1", "quit")
+
+    def evpn_lines(self) -> str:
+        f = self.frr()
+        i = max(i for i, x in enumerate(f) if x == "address-family l2vpn evpn")
+        return "\n".join(f[i:f.index("exit-address-family", i)])
+
+    def test_rd_per_family_v4_rd_not_used_for_v6(self):
+        """只在 ipv4-family 配 RD：IPv6 地址族没有 RD，不能用，也不会借 IPv4 的 RD"""
+        self.ok(*self.SR, "ip vpn-instance vpn1", "ipv4-family", "route-distinguisher 1.1.1.1:1",
+                "vpn-target 100:1 both evpn", "quit", "ipv6-family", "quit", "quit")
+        out = self.run_("bgp 100", "ipv6-family vpn-instance vpn1")
+        self.assertIn("没有配置 RD", out)
+        self.assertEqual(self.sh.prompt(), "[CPE-RT-bgp]")
+        self.ok("ipv4-family vpn-instance vpn1", "advertise l2vpn evpn", "quit", "quit")
+        ev = self.evpn_lines()
+        self.assertIn("advertise ipv4 unicast", ev)
+        self.assertNotIn("advertise ipv6 unicast", ev)
+
+    def test_rd_per_family_must_match_when_both_used(self):
+        self.ok(*self.SR, "ip vpn-instance vpn1", "ipv4-family", "route-distinguisher 1:1", "vpn-target 100:1 both evpn",
+                "quit", "ipv6-family", "route-distinguisher 2:2", "vpn-target 100:1 both evpn", "quit", "quit",
+                "bgp 100", "ipv4-family vpn-instance vpn1", "quit")
+        out = self.run_("ipv6-family vpn-instance vpn1")
+        self.assertIn("只能用一个 RD", out)
+        # 改成相同 RD 后可以用；之后再把 IPv6 的 RT 改得不同会被拒绝
+        self.ok("quit", "ip vpn-instance vpn1", "ipv6-family", "undo route-distinguisher", "route-distinguisher 1:1",
+                "quit", "quit", "bgp 100", "ipv6-family vpn-instance vpn1", "advertise l2vpn evpn", "quit", "quit")
+        self.assertIn("advertise ipv6 unicast", self.evpn_lines())
+        out = self.run_("ip vpn-instance vpn1", "ipv6-family", "vpn-target 100:9 both evpn")
+        self.assertIn("VPN Target", out)
+        self.assertIn("vpn-target 100:1 both evpn", self.cfg().split(" ipv6-family\n")[1].split("#")[0])
+        self.assertNotIn("100:9", self.cfg())
+        out = self.run_("undo route-distinguisher")
+        self.assertIn("BGP 下还有", out)
+
+    def test_common_rd_in_instance_view(self):
+        self.ok(*self.SR, "ip vpn-instance vpn1", "route-distinguisher 1:1", "vpn-target 100:1 both evpn",
+                "ipv4-family", "quit", "ipv6-family", "quit", "quit",
+                "bgp 100", "ipv4-family vpn-instance vpn1", "advertise l2vpn evpn", "quit",
+                "ipv6-family vpn-instance vpn1", "import-route direct", "advertise l2vpn evpn",
+                "segment-routing ipv6 locator MAIN evpn", "segment-routing ipv6 best-effort evpn", "quit", "quit")
+        ev = self.evpn_lines()
+        self.assertIn("rd 1:1", ev)
+        self.assertIn("route-target import 100:1", ev)
+        self.assertIn("advertise ipv4 unicast", ev)
+        self.assertIn("advertise ipv6 unicast", ev)
         c = self.cfg()
-        self.assertIn(" ipv6-family\n  vpn-target 100:6 both evpn", c)
+        self.assertIn("ip vpn-instance vpn1\n route-distinguisher 1:1\n vpn-target 100:1 both evpn\n ipv4-family\n"
+                      " ipv6-family\n#", c)
         self.assertIn(" ipv6-family vpn-instance vpn1\n  import-route direct\n  advertise l2vpn evpn", c)
+        # 实例视图有通用 RD 时地址族下不能再配
+        out = self.run_("ip vpn-instance vpn1", "ipv6-family", "route-distinguisher 3:3")
+        self.assertIn("通用 RD", out)
+
+    def test_instance_rd_conflicts_with_family_rd(self):
+        self.ok(*self.SR, "ip vpn-instance vpn1", "ipv4-family", "route-distinguisher 1:1", "quit")
+        out = self.run_("route-distinguisher 5:5")
+        self.assertIn("地址族下已经配置了 RD", out)
+
+    def test_rd_change_needs_undo(self):
+        self.ok(*self.SR, "ip vpn-instance vpn1", "ipv4-family", "route-distinguisher 1:1")
+        out = self.run_("route-distinguisher 2:2")
+        self.assertIn("undo route-distinguisher", out)
 
     def test_ipv6_family_required(self):
-        out = self.run_("system-view", "ip vpn-instance v2", "ipv4-family", "quit", "quit", "bgp 100",
-                        "ipv6-family vpn-instance v2")
+        out = self.run_(*self.SR, "ip vpn-instance v2", "route-distinguisher 1:1", "ipv4-family", "quit", "quit",
+                        "bgp 100", "ipv6-family vpn-instance v2")
         self.assertIn("ipv6-family", out)
         self.assertIn("Error", out)
 

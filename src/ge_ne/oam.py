@@ -299,11 +299,17 @@ def running_config(node) -> list[str]:
         off = abs(tz["offset"])
         lines.append(f"clock timezone {tz['name']} {'add' if tz['offset'] >= 0 else 'minus'} "
                      f"{off // 3600:02d}:{off % 3600 // 60:02d}:{off % 60:02d}")
+    # 与华为一样每个功能一段，段之间用 # 分隔
+    def _end():
+        if lines and lines[-1] != "#":
+            lines.append("#")
+    _end()
     if not o["syslog"]["enabled"]:
         lines.append("undo info-center enable")
     for h in o["syslog"]["hosts"]:
         lines.append(f"info-center loghost {h['ip']}" + (f" udp-port {h['port']}" if h["port"] != 514 else "")
                      + f" facility {h['facility']} level {h['level']}")
+    _end()
     if s["enabled"]:
         lines.append("snmp-agent")
         for name, c in s["communities"].items():
@@ -331,12 +337,12 @@ def running_config(node) -> list[str]:
                          + f" params securityname cipher {t['name']} {t['version']}" + (f" {t['level']}" if t.get("level") else ""))
         if s["trap"]:
             lines.append("snmp-agent trap enable")
+    _end()
     if not o["ntp"]["enabled"]:
         lines.append("undo ntp-service enable")
     for x in o["ntp"]["servers"]:
         lines.append(f"ntp-service unicast-server {x['ip']}" + (" preference" if x.get("preference") else ""))
-    if lines:
-        lines.append("#")
+    _end()
     return lines
 
 

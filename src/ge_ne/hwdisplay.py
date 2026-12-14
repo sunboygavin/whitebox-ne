@@ -696,30 +696,38 @@ def bfd_session(node, verbose: bool = False) -> str:
     return "\n".join(out)
 
 
+def _vpn_afs(node, name: str) -> list[tuple[str, dict]]:
+    """VPN 实例各地址族实际生效的 RD / VPN Target（实例视图通用配置 + 地址族自己的）"""
+    v = node.vrfs[name]
+    fams = ["ipv4"] + (["ipv6"] if v.get("af6") is not None else [])
+    return [(f, node.vpn_af_eff(name, f)) for f in fams]
+
+
 def vpn_instance(node, verbose: bool) -> str:
-    """display ip vpn-instance [verbose]"""
+    """display ip vpn-instance [verbose]：按地址族列出生效的 RD、VPN Target"""
     if not node.vrfs:
         return "Info: 没有配置 VPN 实例"
     if not verbose:
         rows = [f" Total VPN-Instances configured : {len(node.vrfs)}", "",
                 "  VPN-Instance Name               RD                    Address-family"]
-        for name, v in sorted(node.vrfs.items()):
-            rows.append(f"  {name:<31} {v.get('rd') or '-':<21} IPv4")
+        for name in sorted(node.vrfs):
+            for fam, eff in _vpn_afs(node, name):
+                rows.append(f"  {name:<31} {eff['rd'] or '-':<21} {'IPv4' if fam == 'ipv4' else 'IPv6'}")
         return "\n".join(rows)
     rows = [f" Total VPN-Instances configured : {len(node.vrfs)}"]
     for name, v in sorted(node.vrfs.items()):
         ifs = ", ".join(k for k, st in node.ifs.items() if st.get("vrf") == name) or "-"
-        rts = v.get("rt") or v.get("rts") or []
-        if isinstance(rts, str):
-            rts = [rts]
-        rows += ["", f" VPN-Instance Name and ID : {name}, {v.get('table') or '-'}",
-                 "  Address family ipv4",
-                 f"  Route Distinguisher : {v.get('rd') or '-'}",
-                 f"  Export VPN Targets :  {' '.join(str(r) for r in rts) or '-'}",
-                 f"  Import VPN Targets :  {' '.join(str(r) for r in rts) or '-'}",
-                 f"  Import Route Policy : {v.get('import_policy') or '-'}",
-                 f"  Tunnel Policy : {('SRv6-TE color ' + str(v['color'])) if v.get('color') else 'SRv6-BE'}",
-                 f"  Interfaces : {ifs}"]
+        rows += ["", f" VPN-Instance Name and ID : {name}, {v.get('table') or '-'}", f"  Interfaces : {ifs}"]
+        for fam, eff in _vpn_afs(node, name):
+            exp = list(dict.fromkeys(list(eff.get("rt_export") or []) + list(eff.get("evpn_rt_export") or [])))
+            imp = list(dict.fromkeys(list(eff.get("rt_import") or []) + list(eff.get("evpn_rt_import") or [])))
+            own = v if fam == "ipv4" else v.get("af6") or {}
+            rows += [f"  Address family {fam}",
+                     f"  Route Distinguisher : {eff['rd'] or '-（未配置，地址族不可用）'}",
+                     f"  Export VPN Targets :  {' '.join(exp) or '-'}",
+                     f"  Import VPN Targets :  {' '.join(imp) or '-'}",
+                     f"  Import Route Policy : {own.get('import_policy') or v.get('import_policy') or '-'}",
+                     f"  Tunnel Policy : {('SRv6-TE color ' + str(v['color'])) if v.get('color') else 'SRv6-BE'}"]
     return "\n".join(rows)
 
 
@@ -820,7 +828,6 @@ def interface_detail(node, names: list[str]) -> str:
         if o.get("mac"):
             lines.append(f"IP Sending Frames' Format is PKTFMT_ETHNT_2, Hardware address is {hwmac(o['mac'])}")
         if st.get("kind") == "ge":
-            lines.append(f"Port Mode: COMMON {'FIBER' if st.get('media') == 'optical' else 'COPPER'}")
             lines.append(f"Speed : {st.get('speed') or o.get('speed') or 'AUTO'},  Loopback: NONE")
             lines.append(f"Duplex: {(st.get('duplex') or 'FULL').upper()},  Negotiation: ENABLE")
         lines.append(f"Current system time: {now}")

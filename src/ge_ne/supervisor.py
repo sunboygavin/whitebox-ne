@@ -584,7 +584,8 @@ class Supervisor:
         except (OSError, ValueError):
             cli, snap_aaa = [], None
         (self.root / "recover-config.json").write_text(
-            json.dumps({"profile": self.profile, "applied_cli": cli, "aaa": snap_aaa, "why": why,
+            json.dumps({"profile": self.profile, "applied_cli": cli, "cli_format": cur.get("cli_format") or 1,
+                        "aaa": snap_aaa, "why": why,
                         "time": time.strftime("%F %T")},
                        ensure_ascii=False), encoding="utf-8")
         self.alarm("ne-hot-restart", f"网元热重启：{why}")

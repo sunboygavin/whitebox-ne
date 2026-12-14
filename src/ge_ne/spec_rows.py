@@ -25,7 +25,7 @@ def _add(sheet, row, category, module, item, cpe, kind, module_id, plane, eviden
 
 def _hw(sheet, row, item, cpe):
     _add(sheet, row, "硬件规格", item, item, cpe, "declared", "hardware", "规格声明",
-         "display device；虚拟化网元不仿真重量/电源", "规格声明，见 profile.HARDWARE")
+         "虚拟化网元没有重量、尺寸、电源，不在设备上显示", "规格声明，见 profile.HARDWARE")
 
 
 def _soft_pair():
@@ -74,7 +74,7 @@ _add(S, 35, "基础软件规格", "IFIT检测", "VPN+接口+五元组", "是", "
 _add(S, 36, "基础软件规格", "IFIT检测规格", "头节点实例数", "128个", "capacity", "ifit", "扩展数据面", "第 129 个被拒绝")
 _add(S, 37, "性能规格", "可信接入能力", "同时部署 SRv6 和 APN", "是", "feature_on", "srv6", "FRR+VPP+扩展", "同一配置里 locator 与 apn 同时存在")
 _add(S, 38, "性能规格", "转发性能", "1Gbps", "1Gbps", "declared", "perf", "规格声明",
-     "display device；虚拟机不把该数字当成实测线速", "无 CPE ASIC，性能为规格声明")
+     "实测见测试报告（perf_pg.py），不在设备上打印规格数字", "无 CPE ASIC，性能为规格声明")
 
 # ----- GE安全款 -----
 Z = "GE安全款"
@@ -133,7 +133,7 @@ _add(Z, 44, "安全", "高级应用安全", "应用≥4000、IPS≥15000、CVE�
      "内置规则可命中并阻断；目标库容为集成点，不把示例规则数量说成 15000",
      "商用特征库与 5 亿 URL 云端不随镜像分发。引擎、命令、计数器、阻断动作可用，feed 路径 NE_IPS_RULES")
 _add(Z, 45, "性能规格", "可信接入能力", "SRv6+APN+IPsec6 叠加转发 ≥1Gbps（包长<1460）", "是", "declared", "perf",
-     "规格声明", "display device 打印 1Gbps 规格声明，不伪称已测得线速")
+     "规格声明", "实测见测试报告（perf_pg.py），不伪称已测得线速")
 _add(Z, 46, "性能规格", "APNID规格", "APNID ≥1K", "是", "capacity", "apn", "扩展数据面", "上限 1024")
 _add(Z, 47, "性能规格", "IPSEC隧道数", "策略≥512 且并发隧道≥512", "是", "capacity", "ipsec", "VPP+引擎",
      "分配器接受 512、拒绝 513；live 在 VPP 安装实际 SA")

@@ -74,7 +74,7 @@ cfg_pe() {
   cli "$n" "system-view" "sysname ${sys}" \
     "interface LoopBack0" "ip address ${id}.${id}.${id}.${id} 255.255.255.255" "ipv6 address 2001:db8:ff::${id} 128" "quit" \
     "interface GE0/0/0" "undo shutdown" "ip address ${v4} 255.255.255.0" "ipv6 address ${v6} 64" "quit" \
-    "isis 1" "network-entity 49.0001.0000.0000.000${id}.00" "is-level level-2" "cost-style wide" "quit" \
+    "isis 1" "network-entity 49.0001.0000.0000.000${id}.00" "is-level level-2" "cost-style wide" "ipv6 enable topology ipv6" "quit" \
     "interface GE0/0/0" "isis enable 1" "isis ipv6 enable 1" "isis circuit-type p2p" "quit" \
     "interface LoopBack0" "isis enable 1" "isis ipv6 enable 1" "quit" \
     "segment-routing ipv6" "encapsulation source-address 2001:db8:ff::${id}" \
@@ -99,7 +99,7 @@ cfg_p() {
     "interface LoopBack0" "ip address 2.2.2.2 255.255.255.255" "ipv6 address 2001:db8:ff::2 128" "quit" \
     "interface GE0/0/0" "undo shutdown" "ip address 10.0.12.2 255.255.255.0" "ipv6 address 2001:db8:12::2 64" "quit" \
     "interface GE0/0/1" "undo shutdown" "ip address 10.0.23.2 255.255.255.0" "ipv6 address 2001:db8:23::2 64" "quit" \
-    "isis 1" "network-entity 49.0001.0000.0000.0002.00" "is-level level-2" "cost-style wide" "quit" \
+    "isis 1" "network-entity 49.0001.0000.0000.0002.00" "is-level level-2" "cost-style wide" "ipv6 enable topology ipv6" "quit" \
     "interface GE0/0/0" "isis enable 1" "isis ipv6 enable 1" "isis circuit-type p2p" "quit" \
     "interface GE0/0/1" "isis enable 1" "isis ipv6 enable 1" "isis circuit-type p2p" "quit" \
     "interface LoopBack0" "isis enable 1" "isis ipv6 enable 1" "quit" \

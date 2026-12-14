@@ -158,58 +158,120 @@ class Srv6EvpnMixin:
             self.backend.frr_set(f"vrf {name}", "exit-vrf")
         return v
 
+    _AF_KEYS = (("rd", ""), ("rt_import", []), ("rt_export", []), ("evpn_rt_import", []),
+                ("evpn_rt_export", []), ("import_policy", ""))
+
     def _vaf(self, name: str, af: str = "ipv4") -> dict:
-        """VPN 实例的地址族配置：ipv4 存在实例本身（兼容旧配置），ipv6 存在 v["af6"]"""
+        """VPN 实例各层的配置：
+        ipv4 —— ipv4-family 下的（存在实例本身，兼容旧配置）；ipv6 —— ipv6-family 下的（v["af6"]）；
+        all —— 直接在实例视图下配的 RD / VPN Target，两个地址族共用（v["all"]）。"""
         v = self._vrf(name)
-        if af != "ipv6":
+        if af == "ipv4":
             return v
-        a = v.get("af6")
+        key = "af6" if af == "ipv6" else "all"
+        a = v.get(key)
         if a is None:
-            a = v["af6"] = {}
-        for k, d in (("rd", ""), ("rt_import", []), ("rt_export", []), ("evpn_rt_import", []),
-                     ("evpn_rt_export", []), ("import_policy", "")):
-            a.setdefault(k, d)
+            a = v[key] = {}
+        for k, d in self._AF_KEYS:
+            a.setdefault(k, list(d) if isinstance(d, list) else d)
         return a
 
     def vpn_af_enable(self, name: str, af: str) -> None:
         if af == "ipv6":
             self._vaf(name, "ipv6")
 
-    @staticmethod
-    def _vrf_merged(v: dict) -> dict:
-        """FRR 里一个 VRF 只有一套 EVPN RD / RT：两个地址族合并下发（RD 以 IPv4 地址族为准）"""
-        a6 = v.get("af6") or {}
-        out = {"rd": v.get("rd") or a6.get("rd") or ""}
+    def vpn_af_eff(self, name: str, af: str) -> dict:
+        """某地址族实际生效的 RD / RT：实例视图的通用配置 + 本地址族的配置。
+        地址族没有生效的 RD 时视为未激活（与华为一致：没有 RD 的地址族不能用）。"""
+        v = self._vrf(name)
+        if af == "ipv6" and v.get("af6") is None:
+            return {"active": False, "rd": ""}
+        own = v if af == "ipv4" else v["af6"]
+        com = v.get("all") or {}
+        out = {"rd": com.get("rd") or own.get("rd") or ""}
         for k in ("evpn_rt_import", "evpn_rt_export", "rt_import", "rt_export"):
-            seen = []
-            for rt in list(v.get(k) or []) + list(a6.get(k) or []):
+            seen: list[str] = []
+            for rt in list(com.get(k) or []) + list(own.get(k) or []):
                 if rt not in seen:
                     seen.append(rt)
             out[k] = seen
+        out["active"] = bool(out["rd"])
         return out
 
-    def vpn_rd(self, name: str, rd: str, af: str = "ipv4") -> None:
-        a = self._vaf(name, af)
-        a["rd"] = rd
+    def _evpn_rt(self, eff: dict, key: str) -> list[str]:
+        return eff.get(f"evpn_rt_{key}") or eff.get(f"rt_{key}") or []
+
+    def _check_vrf_evpn(self, name: str) -> None:
+        """FRR 的 EVPN 里一个 VRF 只有一个 RD、一套 RT，两个地址族都激活时必须一致，否则拒绝（不悄悄合并）"""
+        e4, e6 = self.vpn_af_eff(name, "ipv4"), self.vpn_af_eff(name, "ipv6")
+        if not (e4["active"] and e6["active"]):
+            return
+        # 只有两个地址族都在 BGP 下使用时才会同时下到 FRR，这时才要求一致（配置过程中的先后顺序不受限制）
+        if not self.bgp or (self.bgp.get("vpn") or {}).get(name) is None \
+                or (self.bgp.get("vpn6") or {}).get(name) is None:
+            return
+        if e4["rd"] != e6["rd"]:
+            raise ValueError(f"VPN 实例 {name} 的 IPv4 地址族 RD {e4['rd']} 与 IPv6 地址族 RD {e6['rd']} 不同；"
+                             "本设备的 EVPN（SRv6）一个 VPN 实例只能用一个 RD：两个地址族配相同的 RD，"
+                             "或在 VPN 实例视图下配置两个地址族通用的 RD")
+        for key in ("import", "export"):
+            a, b = self._evpn_rt(e4, key), self._evpn_rt(e6, key)
+            if sorted(a) != sorted(b):
+                raise ValueError(f"VPN 实例 {name} 两个地址族的 {key} VPN Target 不同（IPv4：{' '.join(a) or '无'}；"
+                                 f"IPv6：{' '.join(b) or '无'}）；本设备的 EVPN（SRv6）一个 VPN 实例只能用一套 VPN Target："
+                                 "配成相同，或在 VPN 实例视图下配置通用的 VPN Target")
+
+    def _vrf_change(self, name: str, fn) -> None:
+        """改 RD / RT：先在副本上改、检查两个地址族是否冲突，冲突就回退并报错"""
+        import copy
+
+        v = self._vrf(name)
+        backup = copy.deepcopy(v)
+        fn()
+        try:
+            self._check_vrf_evpn(name)
+            if self.bgp:
+                for fam, key in (("ipv4", "vpn"), ("ipv6", "vpn6")):
+                    if (self.bgp.get(key) or {}).get(name) is not None and not self.vpn_af_eff(name, fam)["rd"]:
+                        raise ValueError(f"BGP 下还有 {fam}-family vpn-instance {name}，不能删除该地址族的 RD；"
+                                         f"先执行 bgp 下的 undo {fam}-family vpn-instance {name}")
+        except ValueError:
+            self.vrfs[name] = backup
+            raise
         self._apply_bgp_vrf(name)
+
+    def vpn_rd(self, name: str, rd: str, af: str = "ipv4") -> None:
+        v = self._vrf(name)
+        if rd:
+            if af == "all" and any((v.get("rd") if f == "ipv4" else (v.get("af6") or {}).get("rd")) for f in ("ipv4", "ipv6")):
+                raise ValueError("地址族下已经配置了 RD，先删除地址族下的 RD，再在 VPN 实例视图下配置通用 RD")
+            if af != "all" and (v.get("all") or {}).get("rd"):
+                raise ValueError(f"VPN 实例视图下已配置通用 RD {v['all']['rd']}，两个地址族都用它；"
+                                 "要每个地址族单独配，先在实例视图下 undo route-distinguisher")
+            cur = self._vaf(name, af).get("rd")
+            if cur and cur != rd:
+                raise ValueError(f"已配置 RD {cur}，要修改先 undo route-distinguisher")
+
+        def change():
+            self._vaf(name, af)["rd"] = rd
+        self._vrf_change(name, change)
 
     def vpn_target(self, name: str, rts: list[str], direction: str, evpn: bool, af: str = "ipv4",
                    undo: bool = False) -> None:
-        v = self._vaf(name, af)
-        if undo:
-            for k in ("evpn_rt_import", "evpn_rt_export") if evpn else ("rt_import", "rt_export"):
-                v[k] = [x for x in v[k] if x not in rts]
-            self._apply_bgp_vrf(name)
-            return
         keys = ("evpn_rt_import", "evpn_rt_export") if evpn else ("rt_import", "rt_export")
-        for rt in rts:
-            if direction in ("both", "import-extcommunity", "import"):
-                if rt not in v[keys[0]]:
-                    v[keys[0]].append(rt)
-            if direction in ("both", "export-extcommunity", "export"):
-                if rt not in v[keys[1]]:
-                    v[keys[1]].append(rt)
-        self._apply_bgp_vrf(name)
+
+        def change():
+            v = self._vaf(name, af)
+            for rt in rts:
+                for k, dirs in ((keys[0], ("both", "import-extcommunity", "import")),
+                                (keys[1], ("both", "export-extcommunity", "export"))):
+                    if direction not in dirs:
+                        continue
+                    if undo:
+                        v[k] = [x for x in v[k] if x != rt]
+                    elif rt not in v[k]:
+                        v[k].append(rt)
+        self._vrf_change(name, change)
 
     def vpn_import_policy(self, name: str, policy: str, af: str = "ipv4") -> None:
         v = self._vrf(name)
@@ -361,6 +423,8 @@ class Srv6EvpnMixin:
             raise ValueError("先配置 isis")
         if locator not in self._sx()["locators"]:
             raise ValueError(f"locator {locator} 不存在")
+        if not undo and not self.isis.get("ipv6"):
+            raise ValueError("IS-IS 进程没有使能 IPv6，先在 isis 视图下执行 ipv6 enable topology ipv6")
         self.isis["srv6_locator"] = "" if undo else locator
         lvl = "level-1" if self.isis.get("level") == "level-1" else "level-2"
         self.backend.frr_set(
@@ -379,6 +443,11 @@ class Srv6EvpnMixin:
             if self.isis is not None and spec["huawei"] in (self.isis.get("ipv6_interfaces") or []):
                 self.isis["ipv6_interfaces"].remove(spec["huawei"])
             return
+        if self.isis is None:
+            raise ValueError("先配置 isis")
+        if not self.isis.get("ipv6"):
+            raise ValueError(f"IS-IS 进程 {self.isis['id']} 没有使能 IPv6，先在 isis 视图下执行 ipv6 enable topology ipv6"
+                             "（或 ipv6 enable topology standard）")
         st.pop("isis_v6_off", None)
         self.backend.frr_set(self.if_frr_ctx(spec), f"ipv6 router isis {pid}", "exit")
         if self.isis is not None:
@@ -422,12 +491,22 @@ class Srv6EvpnMixin:
 
     def bgp_vpn_af(self, vrf: str, fam: str = "ipv4") -> dict:
         v = self._vrf(vrf)
-        if fam == "ipv6":
-            if "af6" not in v:
-                raise ValueError(f"VPN 实例 {vrf} 没有使能 IPv6 地址族，先在 ip vpn-instance {vrf} 下执行 ipv6-family")
+        if fam == "ipv6" and "af6" not in v:
+            raise ValueError(f"VPN 实例 {vrf} 没有使能 IPv6 地址族，先在 ip vpn-instance {vrf} 下执行 ipv6-family")
+        vpns0 = self.bgp.get("vpn6" if fam == "ipv6" else "vpn") or {}
+        if vrf not in vpns0 and not self.vpn_af_eff(vrf, fam)["rd"]:
+            raise ValueError(f"VPN 实例 {vrf} 的 {fam} 地址族没有配置 RD（在 {fam}-family 下或 VPN 实例视图下配置 "
+                             "route-distinguisher），不能在 BGP 下使用")
         vpns = self.bgp.setdefault("vpn6" if fam == "ipv6" else "vpn", {})
-        return vpns.setdefault(vrf, {"imports": [], "advertise_evpn": False, "locator": "",
-                                     "be": False, "te": False})
+        if vrf in vpns:
+            return vpns[vrf]
+        vpns[vrf] = {"imports": [], "advertise_evpn": False, "locator": "", "be": False, "te": False}
+        try:
+            self._check_vrf_evpn(vrf)
+        except ValueError:
+            vpns.pop(vrf)
+            raise
+        return vpns[vrf]
 
     def bgp_vpn_set(self, vrf: str, fam: str = "ipv4", **kw) -> None:
         af = self.bgp_vpn_af(vrf, fam)
@@ -458,9 +537,12 @@ class Srv6EvpnMixin:
         """把 VPN 实例 + BGP vpn-instance 地址族的华为配置整体落到 FRR（幂等）。"""
         if not self.bgp or vrf not in self.vrfs:
             return
-        v = self._vrf_merged(self.vrfs[vrf])
+        e4, e6 = self.vpn_af_eff(vrf, "ipv4"), self.vpn_af_eff(vrf, "ipv6")
+        # 只有激活（有 RD）的地址族下到 FRR；两个都激活时 RD / RT 一致（_check_vrf_evpn 保证）
         af4 = (self.bgp.get("vpn") or {}).get(vrf)
         af6 = (self.bgp.get("vpn6") or {}).get(vrf)
+        v = e4 if (af4 is not None and e4["active"]) or af6 is None or not e6["active"] else e6
+        vv = self.vrfs[vrf]
         if af4 is None and af6 is None:
             return
         asn = self.bgp["asn"]
@@ -496,21 +578,32 @@ class Srv6EvpnMixin:
                 lines.append("no sid vpn export auto")
             lines.append("exit-address-family")
         lines.append("address-family l2vpn evpn")
-        if v.get("rd"):
-            lines.append(f"rd {v['rd']}")
-        for rt in v.get("evpn_rt_import") or v.get("rt_import") or []:
-            lines.append(f"route-target import {rt}")
-        for rt in v.get("evpn_rt_export") or v.get("rt_export") or []:
-            lines.append(f"route-target export {rt}")
-        for fam, af in (("ipv4", af4), ("ipv6", af6)):
+        prev = vv.get("_frr_evpn") or {"rd": "", "import": [], "export": []}
+        rd = v.get("rd") or ""
+        if rd:
+            lines.append(f"rd {rd}")
+        elif prev["rd"]:
+            lines.append(f"no rd {prev['rd']}")
+        cur = {"rd": rd}
+        for key in ("import", "export"):
+            want = self._evpn_rt(v, key)
+            for rt in prev[key]:
+                if rt not in want:
+                    lines.append(f"no route-target {key} {rt}")
+            for rt in want:
+                lines.append(f"route-target {key} {rt}")
+            cur[key] = list(want)
+        vv["_frr_evpn"] = cur
+        for fam, af, eff in (("ipv4", af4, e4), ("ipv6", af6, e6)):
             if af is None:
                 continue
-            if af.get("advertise_evpn"):
+            if af.get("advertise_evpn") and eff["active"]:
                 lines.append(f"advertise {fam} unicast")
                 af["_frr_adv"] = True
             elif af.pop("_frr_adv", False):
                 lines.append(f"no advertise {fam} unicast")
-        if any(af and af.get("advertise_evpn") and af.get("locator") for af in (af4, af6)):
+        if any(af and af.get("advertise_evpn") and af.get("locator") and eff["active"]
+               for af, eff in ((af4, e4), (af6, e6))):
             lines.append("encapsulation srv6")
         lines += ["exit-address-family", "exit"]
         self.backend.frr_set(*lines)

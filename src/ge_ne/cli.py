@@ -1128,12 +1128,14 @@ class Shell:
         if proto == "ospf":
             n.ospf = None
             n.backend.frr_set("no router ospf")
+            n.drop_extra(lambda key, x: key == "ospf" or (key.startswith("interface ") and x.startswith("ospf ")))
         elif proto == "bgp":
             n.bgp = None
             n.backend.frr_set(f"no router bgp {ident}")
         elif proto == "isis":
             n.isis = None
             n.backend.frr_set(f"no router isis {ident}")
+            n.drop_extra(lambda key, x: key == "isis" or (key.startswith("interface ") and x.startswith("isis ")))
         n.save()
         return ""
 
@@ -1265,7 +1267,8 @@ class Shell:
             vv.pop("af6", None)
             n._apply_bgp_vrf(self.ctx["vrf"])
             return ""
-        vaf = self.ctx.get("vpn_af", "ipv4") if v == "vpn-af" else "ipv4"
+        # 地址族视图下的 RD / VPN Target 只给本地址族；VPN 实例视图下的两个地址族共用
+        vaf = self.ctx.get("vpn_af", "ipv4") if v == "vpn-af" else "all"
         if v in ("vpn", "vpn-af") and b[0] == "route-distinguisher" and (len(b) >= 2 or undo):
             n.vpn_rd(self.ctx["vrf"], "" if undo else b[1], vaf)
             return ""
@@ -1335,7 +1338,13 @@ class Shell:
             n.isis_srv6_locator(b[3], undo=undo)
             return ""
         if v == "isis" and b[:2] == ["ipv6", "enable"]:
-            return ""  # 单拓扑：接口上 isis ipv6 enable 即发布 IPv6
+            topo = "standard"
+            if "topology" in b:
+                topo = b[b.index("topology") + 1] if len(b) > b.index("topology") + 1 else "standard"
+            if not undo and (n.isis is None or n.isis.get("id") != self.ctx.get("isis")):
+                n.set_isis(self.ctx["isis"], self.ctx.get("net"), None)  # 华为进了 isis 视图进程就在，先配 ipv6 也行
+            n.isis_ipv6(None if undo else topo)
+            return ""
         # ---- BGP
         if v == "bgp" and b[0] == "peer" and len(b) >= 4 and b[2] == "connect-interface":
             n.bgp_connect_interface(b[1], b[3])
@@ -1614,11 +1623,11 @@ class Shell:
         if what in ("ip fib", "ipv6 fib"):
             return ops.handle_display(self, "fib" if what == "ip fib" else "ipv6 fib")
         if what in ("ip interface brief", "interface brief"):
-            rows = ["Interface                         IP Address/Mask    Physical   Protocol   Media"]
+            rows = ["Interface                         IP Address/Mask    Physical   Protocol"]
             for st in n.ifs.values():
                 rows.append(
                     f"{st['huawei']:<33} {(st.get('ipv4') or 'unassigned'):<18} "
-                    f"{'up' if st.get('admin_up') else 'down':<10} up         {st.get('media')}"
+                    f"{'up' if st.get('admin_up') else 'down':<10} up"
                 )
             return "\n".join(rows)
         if what == "interface":
@@ -1775,7 +1784,9 @@ class Shell:
                 if len(w) > 2 and w[2] not in ("verbose", name):
                     continue
                 ifs = ",".join(k for k, st in n.ifs.items() if st.get("vrf") == name)
-                rows.append(f"{name:<16}{v.get('rd') or '-':<16}{v.get('table') or '-':<8}"
+                rds = "/".join(dict.fromkeys(e["rd"] for f, e in ((f, n.vpn_af_eff(name, f)) for f in ("ipv4", "ipv6"))
+                                             if e["rd"])) or "-"
+                rows.append(f"{name:<16}{rds:<16}{v.get('table') or '-':<8}"
                             f"{v.get('mode') or '-':<8}{v.get('color') or '-':<7}{ifs}")
             return "\n".join(rows)
         if w == ["ipv6", "interface", "brief"]:

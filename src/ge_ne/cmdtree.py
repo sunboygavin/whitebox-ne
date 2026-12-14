@@ -24,8 +24,8 @@ from dataclasses import dataclass, field
 
 KW_HELP = {
     "process": "进程状态（主程序守护）", "nat": "NAT 地址转换", "diagnostic-information": "诊断信息汇总",
-    "health": "健康状态", "history-command": "历史命令", "license": "License", "esn": "设备序列号", "elabel": "电子标签",
-    "fan": "风扇", "power": "电源", "temperature": "温度", "patch-information": "补丁信息", "ssh": "SSH", "startup": "启动文件",
+    "history-command": "历史命令", "license": "License", "esn": "设备序列号",
+    "ssh": "SSH", "startup": "启动文件",
     "binding": "绑定",
     "l2vpn-family": "L2VPN 地址族视图",
     "evpn": "EVPN",
@@ -767,7 +767,8 @@ ISIS = [
     "undo import-route { direct | static | ospf | bgp | rip }",
     "segment-routing ipv6 locator <STRING>",
     "undo segment-routing ipv6 locator <STRING>",
-    "ipv6 enable [ topology ipv6 ]",
+    "ipv6 enable [ topology { standard | ipv6 } ]",
+    "undo ipv6 enable",
 ]
 
 from . import mgmtcli as _mgmtcli  # noqa: E402
@@ -888,8 +889,11 @@ VIEWS: dict[str, list[str]] = {
     "bgp-af": BGP_AF,
     "isis": ISIS,
     "vlan": ["description <TEXT>"],
-    "vpn": ["route-distinguisher <RD>", "ipv4-family", "ipv6-family", "undo ipv6-family",
-            "vpn-target <RD> [ { import-extcommunity | export-extcommunity | both } ]"],
+    # 实例视图下的 RD / VPN Target 两个地址族共用；地址族视图下的只给本地址族
+    "vpn": ["route-distinguisher <RD>", "undo route-distinguisher [ <RD> ]", "ipv4-family", "ipv6-family",
+            "undo ipv6-family",
+            "vpn-target <RD> [ { import-extcommunity | export-extcommunity | both } ] [ evpn ]",
+            "undo vpn-target <RD> [ { import-extcommunity | export-extcommunity | both } ] [ evpn ]"],
     "vpn-af": [
         "route-distinguisher <RD>",
         "undo route-distinguisher [ <RD> ]",

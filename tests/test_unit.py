@@ -629,7 +629,7 @@ class Srv6EvpnCliTest(unittest.TestCase):
         lines = [
             "system-view",
             "interface LoopBack0", "ip address 1.1.1.1 255.255.255.255", "ipv6 address 2001:db8:ff::1 128", "quit",
-            "isis 1", "network-entity 49.0001.0000.0000.0001.00", "is-level level-2", "quit",
+            "isis 1", "network-entity 49.0001.0000.0000.0001.00", "is-level level-2", "ipv6 enable topology ipv6", "quit",
             "segment-routing ipv6", "encapsulation source-address 2001:db8:ff::1",
             "locator MAIN ipv6-prefix 2001:db8:a:: 64 static 16", "quit",
             "segment-list SL1", "index 10 sid ipv6 2001:db8:c::1", "quit",

@@ -37,10 +37,10 @@ display ip vpn-instance verbose
 display ip vpn-instance vpn1
 display bgp peer
 display bgp evpn peer
+display bgp ipv6 peer
 display bgp evpn all routing-table
 display bgp evpn all routing-table prefix-route
 display bgp routing-table
-display bgp vpnv4 all routing-table
 display isis peer
 display isis interface
 display isis lsdb
@@ -52,6 +52,8 @@ display ospf lsdb
 display segment-routing ipv6 locator
 display segment-routing ipv6 local-sid
 display segment-routing ipv6 local-sid end-dt4
+display segment-routing ipv6 local-sid end-dt6
+display ip vpn-instance
 display srv6-te policy
 display srv6-te policy status
 display bfd session all
@@ -77,24 +79,16 @@ display local-user
 display aaa configuration
 display user-interface
 display vrrp
-display dhcp server statistics
 display nat session all
 display qos policy
-display traffic policy
-display mpls ldp session
 display diagnostic-information
 display license
-display patch-information
 display startup
 display ip statistics
 display icmp statistics
 display tcp statistics
-display elabel
 display esn
-display health
-display power
-display fan
-display temperature all
+display device
 ping 10.0.12.2
 ping -c 3 -s 200 10.0.12.2
 ping -a 1.1.1.1 -c 3 3.3.3.3

@@ -297,7 +297,7 @@ sudo necli --name pe1
 | TE 回退 | test-te.log | 撤 P locator 后回退 BE 不断流，恢复后回到 TE |
 | 管理面 | mgmt-A.log | PASS 41 FAIL 0（AAA、SSH 命令行、NETCONF 读写/candidate/锁/错误处理、权限级别） |
 | 运维面 | oam-A.log | PASS 16 FAIL 0（SNMP v2c/v3 读 IF-MIB、Trap、Syslog、NTP） |
-| 命令审计 | audit-A.md | 汇总里 ERR 只有 lldp、traffic policy 两条 |
+| 命令审计 | audit-A.md | 汇总里没有 ERR |
 | 进程健康 | 证据包里的 proc-*.txt | 每个网元 zebra/bgpd/isisd/bfdd/staticd 都在；`grep -l "Received signal"` 一行文件名都没有（有就是守护进程崩过） |
 
 ---

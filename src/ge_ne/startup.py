@@ -547,6 +547,31 @@ def _install_reboot_handler() -> None:
     signal.signal(signal.SIGUSR1, _on_usr1)
 
 
+CLI_FORMAT = 2  # 配置记录（applied_cli）的格式版本，随 state.json / 启动配置一起保存
+
+
+def migrate_cli(cmds: list[str], fmt: int) -> list[str]:
+    """把旧版本保存的配置记录转成当前语义，升级后业务不变。
+
+    格式 1 → 2：旧版本接口上 isis enable 会同时使能 IPv4 和 IPv6 IS-IS（进程固定多拓扑），
+    现在与华为一致分开配。转换：isis 进程下补 ipv6 enable topology ipv6，
+    每条 isis enable N 后补 isis ipv6 enable N（之后若有 undo isis ipv6 enable 照常生效），
+    undo isis enable 后补 undo isis ipv6 enable。"""
+    if fmt >= 2:
+        return cmds
+    out: list[str] = []
+    for c in cmds:
+        out.append(c)
+        w = c.split()
+        if len(w) == 2 and w[0] == "isis" and w[1].isdigit():
+            out.append("ipv6 enable topology ipv6")
+        elif w[:2] == ["isis", "enable"]:
+            out.append("isis ipv6 enable" + (f" {w[2]}" if len(w) > 2 else ""))
+        elif w[:3] == ["undo", "isis", "enable"]:
+            out.append("undo isis ipv6 enable")  # 旧版本 undo isis enable 把 IPv4、IPv6 一起停
+    return out
+
+
 def load_startup(root: Path, node=None) -> dict:
     """读启动配置。文件损坏（保存时掉电等）时退回上一份 startup-config.json.bak 并告警，都坏了按出厂配置起，
     不能让网元因为一个坏文件反复启动失败。"""
@@ -690,6 +715,8 @@ def start(profile_name: str, name: str, foreground: bool) -> None:
     cmds = bootstrap_lines(profile.name, datapath)
     recover_file = root / "recover-config.json"
     source = "startup"
+    cli_fmt = CLI_FORMAT
+    run_fmt = CLI_FORMAT
     snap_aaa = None  # 恢复来源里的本地用户快照：回放后对一遍，旧版本没进配置记录的用户补回来
     saved = {}
     if os.environ.get("NE_FACTORY_RESET") != "1" and startup_file.exists():
@@ -697,6 +724,7 @@ def start(profile_name: str, name: str, foreground: bool) -> None:
         # 版本跟着 License 走：License 增减后配置照样恢复，没有 License 的安全配置恢复时报失败（有告警），不整份丢弃
         if saved.get("applied_cli"):
             cmds = list(saved["applied_cli"])
+            cli_fmt = int(saved.get("cli_format") or 1)
             snap_aaa = saved.get("aaa")
             restored = True
     # 进程级恢复（不是开机）：用运行配置而不是启动配置，未保存的配置不丢
@@ -708,6 +736,7 @@ def start(profile_name: str, name: str, foreground: bool) -> None:
             _rec = json.loads(recover_file.read_text(encoding="utf-8"))
             run_cli = _rec.get("applied_cli")
             run_aaa = _rec.get("aaa")
+            run_fmt = int(_rec.get("cli_format") or 1)
             source = "recover(hot-restart)"
         elif prev_rt.get("boot_id") == boot_id() and prev_rt.get("clean_stop") is False \
                 and (root / "state.json").exists():
@@ -715,13 +744,18 @@ def start(profile_name: str, name: str, foreground: bool) -> None:
                 st = json.loads((root / "state.json").read_text(encoding="utf-8"))
                 run_cli = st.get("applied_cli")
                 run_aaa = st.get("aaa")
+                run_fmt = int(st.get("cli_format") or 1)
                 source = "recover(unclean-exit)"
             except ValueError:
                 pass
         if run_cli:
             cmds = list(run_cli)
+            cli_fmt = run_fmt
             snap_aaa = run_aaa or snap_aaa
             restored = True
+    if restored and cli_fmt < CLI_FORMAT:
+        cmds = migrate_cli(cmds, cli_fmt)
+        node.note(f"migrated saved config from cli_format {cli_fmt} to {CLI_FORMAT}")
     total = len([c for c in cmds if c.strip() and not c.strip().startswith(("#", "!"))])
     lifecycle.mark(root, "restoring", f"0/{total}（{source if restored else 'factory'}）")
 
