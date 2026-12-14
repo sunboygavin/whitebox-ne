@@ -1048,14 +1048,17 @@ class FirewallTest(unittest.TestCase):
         in_rules = acls["GE0/0/1"]["in"]
         out_rules = acls["GE0/0/1"]["out"]
         # trust 网段 = 直连 + 静态路由；去往 trust 自己的不管
-        self.assertEqual(in_rules[:2], ["permit src 0.0.0.0/0 dst 10.1.0.0/24", "permit src 0.0.0.0/0 dst 10.8.0.0/16"])
+        # 前 5 条放行 ND（ICMPv6 133-137），接着才是 IPv4 区域规则
+        self.assertTrue(all(" proto 58 " in x for x in in_rules[:5]))
+        self.assertEqual(in_rules[5:7], ["permit src 0.0.0.0/0 dst 10.1.0.0/24", "permit src 0.0.0.0/0 dst 10.8.0.0/16"])
         self.assertIn("permit+reflect src 0.0.0.0/0 dst 0.0.0.0/0 proto 6 sport 0-65535 dport 80-80", in_rules)
         self.assertIn("deny src 0.0.0.0/0 dst 0.0.0.0/0", in_rules)
         self.assertLess(in_rules.index("permit+reflect src 0.0.0.0/0 dst 0.0.0.0/0 proto 1"),
                         in_rules.index("deny src 0.0.0.0/0 dst 0.0.0.0/0"))
         self.assertIn("permit+reflect src 0.0.0.0/0 dst 10.1.0.10/32 proto 6 sport 0-65535 dport 80-80", out_rules)
         self.assertIn("deny src 0.0.0.0/0 dst 0.0.0.0/0", out_rules)
-        self.assertEqual(out_rules[-1], "permit src 0.0.0.0/0 dst 0.0.0.0/0")
+        self.assertIn("permit src 0.0.0.0/0 dst 0.0.0.0/0", out_rules)
+        self.assertEqual(out_rules[-1], "permit src ::/0 dst ::/0")
         vpp = [c[1] for c in be.calls if c[0] == "vpp"]
         self.assertTrue(any(v.startswith("set acl-plugin interface host-ge001 input acl") for v in vpp))
         self.assertTrue(any(v.startswith("set acl-plugin interface host-ge001 output acl") for v in vpp))

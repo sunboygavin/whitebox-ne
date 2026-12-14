@@ -16,6 +16,8 @@ import ctypes
 import json
 import os
 import socket
+import sys
+import subprocess
 import threading
 import time
 from pathlib import Path
@@ -374,6 +376,8 @@ class Manager:
         self.sessions: dict[int, dict] = {}
         self.next_sid = 1
         self.lock = threading.Lock()
+        self.inband: dict[str, dict] = {}   # VRF（公网为空串）→ {"args", "proc", "vpp_pid", "since"}
+        self.unix = None
 
     def log(self, text: str) -> None:
         try:
@@ -409,6 +413,10 @@ class Manager:
 
     def reconcile(self) -> None:
         want = _desired(self.root)
+        try:
+            self._reconcile_inband(want)
+        except Exception as exc:  # noqa: BLE001
+            self.status.setdefault("inband", {})["error"] = str(exc)
         for port in list(self.listeners):
             if port not in want:
                 self.listeners[port]["sock"].close()
@@ -431,6 +439,136 @@ class Manager:
             threading.Thread(target=self._accept, args=(port, entry), name=f"ssh-{port}", daemon=True).start()
             self.log(f"listening {port} {svc}")
         self._dump()
+
+    # ------------------------------------------------------------------ 带内（业务口）登录
+    def _inband_want(self, want: dict[int, dict]) -> dict[str, list[str]]:
+        """VRF → 监听列表（地址:端口）。按 ssh server-source 配置算"""
+        try:
+            state = json.loads((self.root / "state.json").read_text(encoding="utf-8"))
+        except Exception:
+            return {}
+        if (state.get("mgmt") or {}) .get("server_source") is None:
+            return {}
+        srcs = state["mgmt"]["server_source"] or {}
+        ports = sorted(want)
+        out: dict[str, list[str]] = {}
+        if srcs.get("all"):
+            out[""] = [f"0.0.0.0:{p}" for p in ports] + [f"[::]:{p}" for p in ports]
+        for ifn in srcs.get("ifs") or []:
+            st = (state.get("ifs") or {}).get(ifn) or {}
+            vrf = st.get("vrf") or ""
+            if vrf == "" and srcs.get("all"):
+                continue
+            for key in ("ipv4", "ipv6"):
+                a = (st.get(key) or "").split("/")[0]
+                if not a:
+                    continue
+                for p in ports:
+                    spec = f"[{a}]:{p}" if ":" in a else f"{a}:{p}"
+                    if spec not in out.setdefault(vrf, []):
+                        out[vrf].append(spec)
+        self._vrf_tables = {k: (v or {}).get("table") for k, v in (state.get("vrfs") or {}).items()}
+        return {k: v for k, v in out.items() if v}
+
+    def _vpp_pid(self) -> int:
+        try:
+            return int(json.loads((self.root / "runtime.json").read_text(encoding="utf-8")).get("vpp_pid") or 0)
+        except Exception:
+            return 0
+
+    def _reconcile_inband(self, want: dict[int, dict]) -> None:
+        from . import inband
+
+        targets = self._inband_want(want)
+        st = self.status.setdefault("inband", {})
+        st.pop("error", None)
+        if targets and self.unix is None:
+            path = inband.unix_path(self.root)
+            try:
+                path.unlink()
+            except OSError:
+                pass
+            u = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            u.bind(str(path))
+            os.chmod(path, 0o600)
+            u.listen(16)
+            self.unix = u
+            threading.Thread(target=self._accept_unix, args=(u,), name="ssh-inband", daemon=True).start()
+        vpp_pid = self._vpp_pid()
+        for vrf in list(self.inband):
+            cur = self.inband[vrf]
+            if vrf not in targets or cur["args"] != targets[vrf] or cur["vpp_pid"] != vpp_pid \
+                    or cur["proc"].poll() is not None:
+                if cur["proc"].poll() is None:
+                    cur["proc"].terminate()
+                    try:
+                        cur["proc"].wait(3)
+                    except Exception:  # noqa: BLE001
+                        cur["proc"].kill()
+                elif vrf in targets and cur["args"] == targets[vrf] and cur["vpp_pid"] == vpp_pid \
+                        and time.time() - cur["since"] < 5:
+                    continue  # 刚退出：等几秒再拉，避免转发面没就绪时疯狂重启
+                self.inband.pop(vrf)
+                st.pop(vrf or "_public_", None)
+        for vrf, specs in targets.items():
+            if vrf in self.inband:
+                continue
+            if not vpp_pid:
+                continue
+            if vrf:
+                note = inband.ensure_ns(self.name, vrf, int(self._vrf_tables.get(vrf) or 0))
+                if note and "error" in note.lower():
+                    st[vrf] = {"listen": specs, "state": f"failed: {note.strip()[:80]}"}
+                    continue
+            args = [sys.executable, "-m", "ge_ne.inband", "serve", "--unix", str(inband.unix_path(self.root)),
+                    "--vrf", vrf] + [x for spec in specs for x in ("--listen", spec)]
+            logf = open(self.root / f"inband-{inband.nsid_of(vrf)}.log", "ab")
+            proc = subprocess.Popen(inband.cmd_prefix(self.name) + args, env=inband.spawn_env(self.name, vrf),
+                                    stdout=logf, stderr=subprocess.STDOUT, close_fds=True)
+            logf.close()
+            self.inband[vrf] = {"args": specs, "proc": proc, "vpp_pid": vpp_pid, "since": time.time()}
+            st[vrf or "_public_"] = {"listen": specs, "state": "running", "pid": proc.pid}
+            self.log(f"in-band listener {vrf or '_public_'} {specs} pid {proc.pid}")
+        if not targets and self.unix is not None:
+            try:
+                self.unix.close()
+            except OSError:
+                pass
+            self.unix = None
+
+    def _accept_unix(self, u: socket.socket) -> None:
+        while True:
+            try:
+                conn, _ = u.accept()
+            except OSError:
+                return
+            threading.Thread(target=self._inband_conn, args=(conn,), daemon=True).start()
+
+    def _inband_conn(self, conn: socket.socket) -> None:
+        line = b""
+        conn.settimeout(5)
+        try:
+            while not line.endswith(b"\n") and len(line) < 256:
+                ch = conn.recv(1)
+                if not ch:
+                    conn.close()
+                    return
+                line += ch
+        except OSError:
+            conn.close()
+            return
+        conn.settimeout(None)
+        w = line.decode(errors="replace").split()
+        if len(w) < 5 or w[0] != "PEER":
+            conn.close()
+            return
+        ip, pport, lport, vrf = w[1].removeprefix("::ffff:"), w[2], int(w[3]), w[4]
+        entry = self.listeners.get(lport)
+        svc = entry["svc"] if entry else (_desired(self.root).get(lport) or {"cli": False, "netconf": False})
+        peer = f"{ip}:{pport}"
+        if vrf != "-":
+            self.log(f"in-band connection from {peer} in vpn-instance {vrf}")
+        self._conn(conn, peer, lport, svc)
 
     def _accept(self, port: int, entry: dict) -> None:
         s = entry["sock"]

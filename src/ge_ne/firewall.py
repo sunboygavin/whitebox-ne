@@ -80,10 +80,10 @@ VIEW_PATTERNS = {
         "undo source-zone <STRING>",
         "destination-zone <STRING>",
         "undo destination-zone <STRING>",
-        "source-address { <A.B.C.D> { <0-32> | mask <MASK> } | any }",
-        "undo source-address { <A.B.C.D> { <0-32> | mask <MASK> } | any }",
-        "destination-address { <A.B.C.D> { <0-32> | mask <MASK> } | any }",
-        "undo destination-address { <A.B.C.D> { <0-32> | mask <MASK> } | any }",
+        "source-address { <A.B.C.D> { <0-32> | mask <MASK> } | <X:X::X:X> <0-128> | any }",
+        "undo source-address { <A.B.C.D> { <0-32> | mask <MASK> } | <X:X::X:X> <0-128> | any }",
+        "destination-address { <A.B.C.D> { <0-32> | mask <MASK> } | <X:X::X:X> <0-128> | any }",
+        "undo destination-address { <A.B.C.D> { <0-32> | mask <MASK> } | <X:X::X:X> <0-128> | any }",
         "service <STRING>",
         "undo service <STRING>",
         "service protocol { tcp | udp } [ source-port <0-65535> [ to <0-65535> ] ] "
@@ -160,9 +160,11 @@ def _rule(d: dict, name: str) -> dict | None:
 
 
 def _prefix(tok: list[str]) -> str:
-    """source-address 10.1.0.0 24 | 10.1.0.0 mask 255.255.255.0 | any"""
+    """source-address 10.1.0.0 24 | 10.1.0.0 mask 255.255.255.0 | 2001:db8:: 64 | any"""
     if tok[0] == "any":
-        return "0.0.0.0/0"
+        return "any"
+    if ":" in tok[0]:
+        return str(ipaddress.IPv6Network(f"{tok[0]}/{tok[1] if len(tok) > 1 else 128}", strict=False))
     if len(tok) >= 3 and tok[1] == "mask":
         return str(ipaddress.IPv4Network(f"{tok[0]}/{tok[2]}", strict=False))
     return str(ipaddress.IPv4Network(f"{tok[0]}/{tok[1] if len(tok) > 1 else 32}", strict=False))
@@ -407,30 +409,40 @@ def handle_config(shell, parts: list[str]) -> str | None:
 # ----------------------------------------------------------------------
 # 计算与下发
 
-def zone_nets(node, d: dict, zone: str) -> list[str]:
+ANY = {4: "0.0.0.0/0", 6: "::/0"}
+
+
+def _fam(cidr: str) -> int:
+    return 6 if ":" in cidr else 4
+
+
+def zone_nets(node, d: dict, zone: str, fam: int = 4) -> list[str]:
+    """区域网段：区域内接口的直连网段 + 出接口/下一跳在这些网段的静态路由（按地址族）"""
     nets: set[str] = set()
     ifs = d["zones"].get(zone, {}).get("interfaces", [])
     for ifn in ifs:
-        cidr = (node.ifs.get(ifn) or {}).get("ipv4") or ""
-        if cidr:
-            nets.add(str(ipaddress.IPv4Network(cidr, strict=False)))
+        st = node.ifs.get(ifn) or {}
+        for cidr in ([st.get("ipv4") or ""] if fam == 4 else [st.get("ipv6") or ""] + list(st.get("ipv6_extra") or [])):
+            if cidr:
+                nets.add(str(ipaddress.ip_network(cidr, strict=False)))
+    want = "ipv4" if fam == 4 else "ipv6"
     for r in node.routes or []:
-        if r.get("vrf") or r.get("family", "ipv4") != "ipv4" or r.get("blackhole"):
+        if r.get("vrf") or r.get("family", "ipv4") != want or r.get("blackhole"):
             continue
         cidr = r.get("cidr") or ""
         if r.get("ifname") in ifs:
             nets.add(cidr)
             continue
         try:
-            nh_ip = ipaddress.IPv4Address(r.get("nh") or "")
+            nh_ip = ipaddress.ip_address(r.get("nh") or "")
         except ValueError:
             continue
-        if any(nh_ip in ipaddress.IPv4Network(n) for n in list(nets)):
+        if any(nh_ip.version == fam and nh_ip in ipaddress.ip_network(n) for n in list(nets)):
             nets.add(cidr)
     return sorted(nets)
 
 
-def _services(r: dict) -> list[tuple[int, tuple, tuple]]:
+def _services(r: dict, fam: int = 4) -> list[tuple[int, tuple, tuple]]:
     out = []
     for s in r["service"] or ["any"]:
         if ":" in s:
@@ -438,6 +450,8 @@ def _services(r: dict) -> list[tuple[int, tuple, tuple]]:
             out.append((6 if proto == "tcp" else 17, tuple(map(int, sp.split("-"))), tuple(map(int, dp.split("-")))))
         else:
             proto, ports = SERVICES[s]
+            if proto == 1 and fam == 6:
+                proto = 58  # icmp 服务对 IPv6 即 ICMPv6
             out.append((proto, (0, 65535), ports or (0, 65535)))
     return out
 
@@ -452,68 +466,85 @@ def _acl_line(action: str, src: str, dst: str, proto: int, sp: tuple, dp: tuple)
     return line
 
 
+def _addrs(lst: list[str], fam: int) -> list[str] | None:
+    """规则地址里属于本地址族的部分。规则只写了另一族的地址时返回 None（该规则不作用于本族）"""
+    if not lst:
+        return []
+    mine = [ANY[fam] if x in ("any", "0.0.0.0/0") else x for x in lst
+            if x in ("any", "0.0.0.0/0") or _fam(x) == fam]
+    return mine or None
+
+
 def compile_acls(node) -> dict[str, dict[str, list[str]]]:
-    """返回 {接口: {"in": [规则...], "out": [规则...]}}。
+    """返回 {接口: {"in": [规则...], "out": [规则...]}}，IPv4、IPv6 规则在同一个 ACL 里。
 
     跨区域流量在"优先级较高一侧"的区域接口上执行（较低一侧通常是做 NAT 的 WAN 口；
     VPP 的 NAT 在 ACL 之前/之后的位置会改写地址，放在 LAN 侧看到的永远是内网真实地址，
     与华为"安全策略按 NAT 前/内网地址匹配"的语义一致）：
       本区域 → 较低区域：本区域接口 input（命中 permit 建会话，回程在本接口 output 按会话放行）
       较低区域 → 本区域：本区域接口 output（NAT Server 已把目的改成内网地址）
-    最低优先级区域的接口不挂 ACL。"""
+    最低优先级区域的接口不挂 ACL。
+    IPv6 与 IPv4 同样处理：区域网段按接口 IPv6 地址和 IPv6 静态路由算，最低优先级区域视为 ::/0；
+    service icmp 对 IPv6 即 ICMPv6；只写了 IPv4 地址的规则不作用于 IPv6（反之亦然）。
+    另外放行 ND（ICMPv6 133-137），否则接口挂 ACL 后邻居发现被挡，IPv6 整体不通。"""
     d = ensure(node)
     zones = {z: zz for z, zz in d["zones"].items() if z != "local" and zz["interfaces"]}
     if len(zones) < 2:
         return {}
     prio = {z: zz["priority"] for z, zz in zones.items()}
     lowest = min(prio.values())
-    nets = {z: (["0.0.0.0/0"] if prio[z] == lowest else zone_nets(node, d, z)) for z in zones}
+    nets = {(z, f): ([ANY[f]] if prio[z] == lowest else zone_nets(node, d, z, f)) for z in zones for f in (4, 6)}
     res: dict[str, dict[str, list[str]]] = {}
     rules = [r for r in d["rules"] if r.get("enabled", True) and r.get("action")]
+    nd = [f"permit src ::/0 dst ::/0 proto 58 sport {t}-{t} dport 0-255" for t in (133, 134, 135, 136, 137)]
     for za, zz in zones.items():
         lower = [z for z in zones if (prio[z], z) < (prio[za], za)]
         if not lower:
             continue
         upper = [za] + [z for z in zones if (prio[z], z) > (prio[za], za)]
-        upper_nets = sorted({n for z in upper for n in nets[z]})
-        in_rules: list[str] = []
-        out_rules: list[str] = []
-        # 去往本区域及更高区域：不在这里管
-        for n in upper_nets:
-            in_rules.append(f"permit src 0.0.0.0/0 dst {n}")
-        for r in rules:
-            if za not in (r["src_zone"] or []):
-                continue
-            dstz = [z for z in (r["dst_zone"] or []) if z in lower]
-            if not dstz:
-                continue
-            srcs = r["src"] or ["0.0.0.0/0"]
-            dsts = r["dst"] or sorted({n for z in dstz for n in nets[z]})
-            for s_ in srcs:
-                for t in dsts:
-                    for proto, sp, dp in _services(r):
-                        in_rules.append(_acl_line(r["action"], s_, t, proto, sp, dp))
-        for n in sorted({n for z in lower for n in nets[z]}):
-            in_rules.append(_acl_line(d["default"], "0.0.0.0/0", n, 0, (), ()))
-        in_rules.append("permit src 0.0.0.0/0 dst 0.0.0.0/0")
-        # 来自本区域及更高区域：不在这里管
-        for n in upper_nets:
-            out_rules.append(f"permit src {n} dst 0.0.0.0/0")
-        for r in rules:
-            if za not in (r["dst_zone"] or []):
-                continue
-            srcz = [z for z in (r["src_zone"] or []) if z in lower]
-            if not srcz:
-                continue
-            srcs = r["src"] or sorted({n for z in srcz for n in nets[z]})
-            dsts = r["dst"] or ["0.0.0.0/0"]
-            for s_ in srcs:
-                for t in dsts:
-                    for proto, sp, dp in _services(r):
-                        out_rules.append(_acl_line(r["action"], s_, t, proto, sp, dp))
-        for n in sorted({n for z in lower for n in nets[z]}):
-            out_rules.append(_acl_line(d["default"], n, "0.0.0.0/0", 0, (), ()))
-        out_rules.append("permit src 0.0.0.0/0 dst 0.0.0.0/0")
+        in_rules: list[str] = list(nd)
+        out_rules: list[str] = list(nd)
+        for fam in (4, 6):
+            upper_nets = sorted({n for z in upper for n in nets[(z, fam)]})
+            lower_nets = sorted({n for z in lower for n in nets[(z, fam)]})
+            # 去往本区域及更高区域：不在这里管
+            for n in upper_nets:
+                in_rules.append(f"permit src {ANY[fam]} dst {n}")
+            for r in rules:
+                if za not in (r["src_zone"] or []):
+                    continue
+                dstz = [z for z in (r["dst_zone"] or []) if z in lower]
+                srcs, dsts = _addrs(r["src"], fam), _addrs(r["dst"], fam)
+                if not dstz or srcs is None or dsts is None:
+                    continue
+                srcs = srcs or [ANY[fam]]
+                dsts = dsts or sorted({n for z in dstz for n in nets[(z, fam)]})
+                for s_ in srcs:
+                    for t in dsts:
+                        for proto, sp, dp in _services(r, fam):
+                            in_rules.append(_acl_line(r["action"], s_, t, proto, sp, dp))
+            for n in lower_nets:
+                in_rules.append(_acl_line(d["default"], ANY[fam], n, 0, (), ()))
+            in_rules.append(f"permit src {ANY[fam]} dst {ANY[fam]}")
+            # 来自本区域及更高区域：不在这里管
+            for n in upper_nets:
+                out_rules.append(f"permit src {n} dst {ANY[fam]}")
+            for r in rules:
+                if za not in (r["dst_zone"] or []):
+                    continue
+                srcz = [z for z in (r["src_zone"] or []) if z in lower]
+                srcs, dsts = _addrs(r["src"], fam), _addrs(r["dst"], fam)
+                if not srcz or srcs is None or dsts is None:
+                    continue
+                srcs = srcs or sorted({n for z in srcz for n in nets[(z, fam)]})
+                dsts = dsts or [ANY[fam]]
+                for s_ in srcs:
+                    for t in dsts:
+                        for proto, sp, dp in _services(r, fam):
+                            out_rules.append(_acl_line(r["action"], s_, t, proto, sp, dp))
+            for n in lower_nets:
+                out_rules.append(_acl_line(d["default"], n, ANY[fam], 0, (), ()))
+            out_rules.append(f"permit src {ANY[fam]} dst {ANY[fam]}")
         for ifn in zz["interfaces"]:
             res[ifn] = {"in": in_rules, "out": out_rules}
     return res
@@ -529,7 +560,9 @@ def apply_all(node) -> str:
     d = ensure(node)
     b = node.backend
     msgs: list[str] = []
-    want = compile_acls(node)
+    from . import acl as _acl
+
+    want = _acl.compile_interfaces(node, compile_acls(node))
     applied = d["applied"]
     # 1. 拆掉不再需要的
     for ifn in list(applied):
@@ -549,6 +582,8 @@ def apply_all(node) -> str:
             _detach(node, ifn, cur)
         rec = {"sig": sig, "vif": vif}
         for direction in ("in", "out"):
+            if not dirs[direction]:
+                continue
             idx = _make_acl(b, dirs[direction], f"fw-{ifn}-{direction}")
             if idx is None:
                 msgs.append(f"Error: VPP 拒绝 {ifn} {direction} 方向策略")
@@ -575,8 +610,10 @@ def apply_all(node) -> str:
     for ifn in have_spoof - want_spoof:
         if _vpp_if(node, ifn):
             b.vpp(f"set urpf ip4 off rx {_vpp_if(node, ifn)}")
+            b.vpp(f"set urpf ip6 off rx {_vpp_if(node, ifn)}")
     for ifn in want_spoof - have_spoof:
         b.vpp(f"set urpf ip4 strict rx {_vpp_if(node, ifn)}")
+        b.vpp(f"set urpf ip6 strict rx {_vpp_if(node, ifn)}")
     d["spoof_applied"] = sorted(want_spoof)
     return "\n".join(msgs)
 
@@ -710,13 +747,13 @@ def running_config(node) -> list[str]:
                 lines.append(f"  source-zone {z}")
             for z in r["dst_zone"]:
                 lines.append(f"  destination-zone {z}")
-            for n in r["src"]:
-                net = ipaddress.IPv4Network(n)
-                lines.append(f"  source-address {'any' if net.prefixlen == 0 else f'{net.network_address} {net.prefixlen}'}")
-            for n in r["dst"]:
-                net = ipaddress.IPv4Network(n)
-                lines.append(f"  destination-address "
-                             f"{'any' if net.prefixlen == 0 else f'{net.network_address} {net.prefixlen}'}")
+            for key, lst in (("source-address", r["src"]), ("destination-address", r["dst"])):
+                for n in lst:
+                    if n in ("any", "0.0.0.0/0"):
+                        lines.append(f"  {key} any")
+                        continue
+                    net = ipaddress.ip_network(n)
+                    lines.append(f"  {key} {net.network_address} {net.prefixlen}")
             for s in r["service"]:
                 if ":" in s:
                     proto, sp, dp = s.split(":")

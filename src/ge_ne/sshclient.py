@@ -294,7 +294,12 @@ def resolve(node, o: dict) -> dict:
             vpn = owner or ""
     else:
         plane = "data" if vpn else "mgmt"
-    return {"plane": plane, "src": src, "vpn": vpn, "netns": data_netns(node.root) if plane == "data" else ""}
+    rt = _runtime(node.root)
+    out = {"plane": plane, "src": src, "vpn": vpn, "netns": data_netns(node.root) if plane == "data" else ""}
+    if plane == "data" and rt.get("datapath") == "cpbridge":
+        # 合一模式：业务口地址只在转发面里，经 VPP 会话层（VCL 中继）建连
+        out["inband"] = {"ne": rt.get("name") or "", "table": int((node.vrfs.get(vpn) or {}).get("table") or 0)}
+    return out
 
 
 def handle_user(shell, args: list[str]) -> str:
@@ -619,6 +624,11 @@ def open_socket(o: dict) -> socket.socket:
     from . import sshd
 
     fam = socket.AF_INET6 if o.get("ipv6") else socket.AF_INET
+    if o.get("plane") == "data" and o.get("inband"):
+        from .inband import InbandSocket
+
+        ib = o["inband"]
+        return InbandSocket(ib["ne"], o.get("vpn") or "", ib["table"], o.get("src") or "", bool(o.get("ipv6")))
     ns = sshd.mgmt_netns() if o.get("plane") != "data" else (o.get("netns") or "")
     s = sshd.ns_socket(ns, fam, socket.SOCK_STREAM)
     try:

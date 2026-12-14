@@ -331,6 +331,17 @@ def _wait_vtysh(name: str, timeout: float = 20) -> None:
     raise SystemExit(f"FRR 实例 {name} 没有起来: {last}")
 
 
+def _default_unreach(backend, table: int) -> None:
+    """没有路由的报文回 ICMP / ICMPv6 目的不可达（与华为一致；转发面缺省是静默丢弃）。
+    挂在缺省路由上，优先级低于路由协议下发的缺省路由；差错报文由转发面限速。"""
+    tbl = f" table {table}" if table else ""
+    for pfx in ("0.0.0.0/0", "::/0"):
+        try:
+            backend.vpp(f"ip route add {pfx}{tbl} via null-send-unreach")
+        except Exception:  # noqa: BLE001  老版本转发面不支持时保持静默丢弃
+            pass
+
+
 def _wait_vpp(sock: str, timeout: float = 20) -> None:
     deadline = time.time() + timeout
     last = ""
@@ -618,6 +629,8 @@ def start(profile_name: str, name: str, foreground: bool) -> None:
     # 进程已经在目标 netns 内，backend 不再套一层 ip netns。
     backend = LiveBackend(None, name, sock, datapath)
     port_mode = _create_ports(backend)
+    if datapath == DATAPATH_CPBRIDGE:
+        _default_unreach(backend, 0)
     _prepare_frr(name)
     if datapath == DATAPATH_CPBRIDGE:
         frr_pids = _start_frr_cpbridge(name, log_dir)

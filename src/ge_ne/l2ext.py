@@ -44,6 +44,17 @@ INTERFACE_PATTERNS = [
     "undo vrrp vrid <1-255> preempt-mode",
     "vrrp vrid <1-255> track interface <IFNAME> reduced <1-255>",
     "undo vrrp vrid <1-255> track interface <IFNAME>",
+    # IPv6 VRRP（VRRPv3）：先配链路本地虚地址，再配全局虚地址；通告间隔单位厘秒（缺省 100，即 1 秒）
+    "vrrp6 vrid <1-255> virtual-ip <X:X::X:X> [ link-local ]",
+    "undo vrrp6 vrid <1-255> [ virtual-ip <X:X::X:X> ]",
+    "vrrp6 vrid <1-255> priority <1-254>",
+    "undo vrrp6 vrid <1-255> priority",
+    "vrrp6 vrid <1-255> timer advertise <10-4095>",
+    "undo vrrp6 vrid <1-255> timer advertise",
+    "vrrp6 vrid <1-255> preempt-mode disable",
+    "undo vrrp6 vrid <1-255> preempt-mode",
+    "vrrp6 vrid <1-255> track interface <IFNAME> reduced <1-255>",
+    "undo vrrp6 vrid <1-255> track interface <IFNAME>",
 ]
 DISPLAY_PATTERNS = [
     "display lldp neighbor [ brief ]",
@@ -51,12 +62,14 @@ DISPLAY_PATTERNS = [
     "display lldp local",
     "display vrrp [ brief ]",
     "display vrrp interface <IFNAME> [ vrid <1-255> ]",
+    "display vrrp6 [ brief ]",
+    "display vrrp6 interface <IFNAME> [ vrid <1-255> ]",
 ]
 KW_HELP = {
     "lldp": "链路层发现协议", "message-transmission": "LLDP 报文发送参数", "hold-multiplier": "TTL 倍数",
     "neighbor": "邻居", "local": "本端信息", "vrrp": "虚拟路由冗余协议", "vrid": "备份组号",
     "virtual-ip": "虚拟 IP", "preempt-mode": "抢占模式", "advertise": "通告间隔（秒）", "reduced": "降低的优先级",
-    "track": "联动",
+    "track": "联动", "vrrp6": "IPv6 虚拟路由冗余协议（VRRPv3）", "link-local": "链路本地地址",
 }
 
 
@@ -102,6 +115,8 @@ def handle_config(shell, parts: list[str]) -> str | None:
         elif not undo and ifn in lst:
             lst.remove(ifn)
         return apply(node) or _save(node)
+    if p[:1] == ["vrrp6"] and len(p) >= 3 and p[1] == "vrid":
+        return _vrrp6(node, ifn, p, undo)
     if p[:1] == ["vrrp"] and len(p) >= 3 and p[1] == "vrid":
         node.require("vrrp")
         d = ensure(node)
@@ -163,6 +178,95 @@ def handle_config(shell, parts: list[str]) -> str | None:
     return None
 
 
+def _vrrp6(node, ifn: str, p: list[str], undo: bool) -> str | None:
+    import ipaddress
+
+    node.require("vrrp")
+    d = ensure(node)
+    vrid = int(p[2])
+    key = f"{ifn}:{vrid}:v6"
+    rest = p[3:]
+    cur = d["vrrp"].get(key)
+    if undo and not rest:
+        d["vrrp"].pop(key, None)
+        return apply(node) or _save(node)
+    if not rest:
+        return None
+    if rest[0] == "virtual-ip":
+        if undo:
+            if cur is None:
+                return f"Error: 备份组 {vrid} 不存在"
+            if len(rest) > 1:
+                a = str(ipaddress.IPv6Address(rest[1]))
+                if a == cur.get("ll"):
+                    if cur.get("vips"):
+                        return "Error: 先删除全局虚地址，再删除链路本地虚地址"
+                    d["vrrp"].pop(key, None)
+                elif a in cur.get("vips", []):
+                    cur["vips"].remove(a)
+                else:
+                    return f"Error: 备份组 {vrid} 没有虚地址 {a}"
+            else:
+                d["vrrp"].pop(key, None)
+            return apply(node) or _save(node)
+        st = node.ifs.get(ifn) or {}
+        if not (st.get("ipv6") or st.get("ipv6_enable")):
+            return "Error: 先在接口上执行 ipv6 enable 并配置 IPv6 地址"
+        try:
+            a = ipaddress.IPv6Address(rest[1])
+        except ValueError:
+            return f"Error: 虚地址 {rest[1]} 格式错误"
+        ll = len(rest) > 2 and rest[2] == "link-local"
+        if ll != a.is_link_local:
+            return ("Error: 链路本地虚地址要带 link-local 关键字" if a.is_link_local
+                    else "Error: link-local 只能用于 FE80::/10 的地址")
+        if cur is None:
+            if not ll:
+                return "Error: 先配置链路本地虚地址（vrrp6 vrid N virtual-ip FE80::X link-local）"
+            cur = d["vrrp"][key] = {"if": ifn, "vrid": vrid, "v6": True, "ll": "", "vips": [], "priority": 100,
+                                    "interval": 100, "preempt": True, "track": {}}
+        if ll:
+            cur["ll"] = str(a)
+        else:
+            if st.get("ipv6"):
+                net = ipaddress.IPv6Interface(st["ipv6"]).network
+                if a not in net:
+                    return f"Error: 虚地址 {a} 不在接口网段 {net} 内"
+                if str(a) == st["ipv6"].split("/")[0]:
+                    return "Error: 虚地址不能与接口地址相同（本设备不做 IP 拥有者）"
+            for k, o in d["vrrp"].items():
+                if k != key and str(a) in (o.get("vips") or []):
+                    return f"Error: 虚地址 {a} 已被备份组 {k} 使用"
+            if str(a) not in cur["vips"]:
+                if len(cur["vips"]) >= 15:
+                    return "Error: 每个备份组最多 16 个虚地址"
+                cur["vips"].append(str(a))
+        return apply(node) or _save(node)
+    if cur is None:
+        return f"Error: 备份组 {vrid} 不存在，先配置 vrrp6 vrid {vrid} virtual-ip FE80::X link-local"
+    if rest[0] == "priority":
+        cur["priority"] = 100 if undo else int(rest[1])
+    elif rest[:2] == ["timer", "advertise"]:
+        cur["interval"] = 100 if undo else int(rest[2])
+    elif rest[0] == "preempt-mode":
+        cur["preempt"] = undo
+    elif rest[:2] == ["track", "interface"]:
+        from .ports import parse_interface
+
+        tif = parse_interface(rest[2])["huawei"]
+        if undo:
+            cur["track"].pop(tif, None)
+        else:
+            if tif not in node.ifs:
+                if not tif.startswith("GE") or "." in tif:
+                    return f"Error: 接口 {tif} 不存在"
+                node.ensure_if(tif)
+            cur["track"][tif] = int(rest[4])
+    else:
+        return None
+    return apply(node) or _save(node)
+
+
 def _save(node) -> str:
     node.save()
     return ""
@@ -209,23 +313,28 @@ def apply(node) -> str:
     for key, o in d["vrrp"].items():
         st = node.ifs.get(o["if"]) or {}
         vif = st.get("vpp")
-        if not vif or not o.get("vip"):
+        v6 = bool(o.get("v6"))
+        addrs = ([o["ll"]] + list(o.get("vips") or [])) if v6 else [o.get("vip")]
+        if not vif or not all(addrs) or (v6 and not o.get("ll")):
             continue
         tracks = {}
         for tif, red in o.get("track", {}).items():
             tvif = (node.ifs.get(tif) or {}).get("vpp")
             if tvif:
                 tracks[tvif] = red
-        want_v[key] = {"vif": vif, "vrid": o["vrid"], "vip": o["vip"], "prio": o["priority"],
-                       "int": o["interval"] * 100, "preempt": o["preempt"], "track": tracks}
+        want_v[key] = {"vif": vif, "vrid": o["vrid"], "vip": " ".join(addrs), "prio": o["priority"],
+                       "int": o["interval"] if v6 else o["interval"] * 100, "preempt": o["preempt"],
+                       "track": tracks, "v6": v6}
     for key, h in have_v.items():
         if want_v.get(key) != h:
-            b.vpp(f"vrrp proto stop {h['vif']} vr_id {h['vrid']}")
-            b.vpp(f"vrrp vr del {h['vif']} vr_id {h['vrid']}")
+            six = " ipv6" if h.get("v6") else ""
+            b.vpp(f"vrrp proto stop {h['vif']} vr_id {h['vrid']}{six}")
+            b.vpp(f"vrrp vr del {h['vif']} vr_id {h['vrid']}{six}")
     for key, w in want_v.items():
         if have_v.get(key) == w:
             continue
-        cmd = (f"vrrp vr add {w['vif']} vr_id {w['vrid']} priority {w['prio']} interval {w['int']} accept_mode"
+        six = " ipv6" if w.get("v6") else ""
+        cmd = (f"vrrp vr add {w['vif']} vr_id {w['vrid']}{six} priority {w['prio']} interval {w['int']} accept_mode"
                + ("" if w["preempt"] else " no_preempt") + f" {w['vip']}")
         out = b.vpp(cmd)
         if out.strip() and ("error" in out.lower() or "unknown" in out.lower() or "failed" in out.lower()):
@@ -238,8 +347,8 @@ def apply(node) -> str:
                 if idx is not None:
                     sw.append(f"track-index {idx} priority {red}")
             if sw:
-                b.vpp(f"vrrp vr track-if add {w['vif']} vr_id {w['vrid']} " + " ".join(sw))
-        b.vpp(f"vrrp proto start {w['vif']} vr_id {w['vrid']}")
+                b.vpp(f"vrrp vr track-if add {w['vif']} vr_id {w['vrid']}{six} " + " ".join(sw))
+        b.vpp(f"vrrp proto start {w['vif']} vr_id {w['vrid']}{six}")
     d["applied"]["vrrp"] = want_v
     return "\n".join(msgs)
 
@@ -283,6 +392,19 @@ def interface_lines(node, ifn: str) -> list[str]:
         out.append(" undo lldp enable")
     for key, o in sorted(d.get("vrrp", {}).items()):
         if o["if"] != ifn:
+            continue
+        if o.get("v6"):
+            out.append(f" vrrp6 vrid {o['vrid']} virtual-ip {o['ll'].upper()} link-local")
+            for a in o.get("vips") or []:
+                out.append(f" vrrp6 vrid {o['vrid']} virtual-ip {a.upper()}")
+            if o["priority"] != 100:
+                out.append(f" vrrp6 vrid {o['vrid']} priority {o['priority']}")
+            if o["interval"] != 100:
+                out.append(f" vrrp6 vrid {o['vrid']} timer advertise {o['interval']}")
+            if not o["preempt"]:
+                out.append(f" vrrp6 vrid {o['vrid']} preempt-mode disable")
+            for tif, red in o.get("track", {}).items():
+                out.append(f" vrrp6 vrid {o['vrid']} track interface {tif} reduced {red}")
             continue
         out.append(f" vrrp vrid {o['vrid']} virtual-ip {o['vip']}")
         if o["priority"] != 100:
@@ -339,14 +461,19 @@ def handle_display(shell, what: str) -> str | None:
                     f"Last heard     :{n['heard']}",
                     "（数据面 LLDP 只保存对端机箱 ID 与端口 ID，系统名等 TLV 不保存）", ""]
         return "\n".join(out) or "Info: 没有 LLDP 邻居"
-    if w[:1] == ["vrrp"]:
+    if w[:1] in (["vrrp"], ["vrrp6"]):
         node.require("vrrp")
         d = ensure(node)
+        v6 = w[0] == "vrrp6"
         st = parse_vrrp(node.backend.vpp("show vrrp vr"), node)
         rows = []
         for key, o in sorted(d["vrrp"].items()):
+            if bool(o.get("v6")) != v6:
+                continue
             vif = (node.ifs.get(o["if"]) or {}).get("vpp")
-            s = st.get((vif, o["vrid"])) or {}
+            s = st.get((vif, o["vrid"], v6)) or {}
+            if v6:
+                o = dict(o, vip=" ".join([o.get("ll", "").upper()] + [a.upper() for a in o.get("vips") or []]))
             rows.append((o, s))
         if "interface" in w:
             from .ports import parse_interface
@@ -372,17 +499,18 @@ def handle_display(shell, what: str) -> str | None:
                     f"    PriorityRun     : {s.get('prio_run', o['priority'])}",
                     f"    PriorityConfig  : {o['priority']}",
                     f"    Preempt         : {'YES' if o['preempt'] else 'NO'}   Delay Time : 0 s",
-                    f"    TimerRun        : {o['interval']} s",
-                    f"    TimerConfig     : {o['interval']} s",
+                    *([f"    TimerRun        : {o['interval']} cs", f"    TimerConfig     : {o['interval']} cs"]
+                      if v6 else
+                      [f"    TimerRun        : {o['interval']} s", f"    TimerConfig     : {o['interval']} s"]),
                     f"    Auth type       : NONE",
-                    f"    Virtual MAC     : 0000-5e00-01{o['vrid']:02x}",
+                    f"    Virtual MAC     : 0000-5e00-0{'2' if v6 else '1'}{o['vrid']:02x}",
                     f"    Check TTL       : YES",
                     f"    Config type     : normal-vrrp",
                     f"    Backup-forward  : disabled",
                     *[f"    Track IF        : {t}   Priority reduced : {r}   IF state : {_ifstate(node, t)}"
                       for t, r in o.get("track", {}).items()],
                     ""]
-        return "\n".join(out) or "Info: 没有配置 VRRP 备份组"
+        return "\n".join(out) or f"Info: 没有配置 {'VRRP6' if v6 else 'VRRP'} 备份组"
     return None
 
 
@@ -434,10 +562,13 @@ def parse_vrrp(text: str, node) -> dict:
     cur: dict | None = None
     for raw in text.splitlines():
         line = raw.strip()
-        m = re.match(r"\[\d+\] sw_if_index (\d+) VR ID (\d+) IPv4", line)
+        m = re.match(r"\[\d+\] sw_if_index (\d+) VR ID (\d+) (IPv4|IPv6)", line)
         if m:
             cur = {"state": "Initialize"}
-            out[(sw2vif.get(int(m.group(1)), ""), int(m.group(2)))] = cur
+            vif = sw2vif.get(int(m.group(1)), "")
+            out[(vif, int(m.group(2)), m.group(3) == "IPv6")] = cur
+            if m.group(3) == "IPv4":
+                out[(vif, int(m.group(2)))] = cur  # 老调用方按 (接口, vrid) 取 IPv4
             continue
         if cur is None:
             continue

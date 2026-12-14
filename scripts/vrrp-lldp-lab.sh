@@ -129,6 +129,39 @@ if show r1 "display lldp neighbor brief" | grep -E '^GE0/0/0 ' | grep -qE '([0-9
 else bad "邻居机箱 ID/端口不对"; fi
 show r1 "display current-configuration" | grep -E "lldp|vrrp" | tee -a "$REPORT" >/dev/null
 
+log "===== 7. IPv6 VRRP（vrrp6，VRRPv3）====="
+V6H="python3 ${ROOT}/tests/v6host.py"
+(ip netns exec vs $V6H serve --dev vs0 --ip 2001:db8:6::10 --seconds 900 >/dev/null 2>&1 &)
+vh6() { ip netns exec vh $V6H ping --dev vh0 --ip 2001:db8:5::10 --gw 2001:db8:5::1 --dst "$1" --count "${2:-2}" --timeout 2; }
+state6() { python3 -m ge_ne.cli --name "$1" -c 'display vrrp6 brief' | awk '$1=="2"{print $2}'; }
+cfg6() {  # cfg6 <网元> <末位> <优先级>
+  cli "$1" "system-view" \
+    "interface GE0/0/0" "ipv6 enable" "ipv6 address 2001:db8:5::$2 64" \
+    "vrrp6 vrid 2 virtual-ip FE80::1 link-local" "vrrp6 vrid 2 virtual-ip 2001:db8:5::1" "vrrp6 vrid 2 priority $3" \
+    "vrrp6 vrid 2 track interface GE0/0/1 reduced 30" "quit" \
+    "interface GE0/0/1" "ipv6 enable" "ipv6 address 2001:db8:6::$2 64" "return"
+}
+cfg6 r1 2 120 && ok "R1 vrrp6 配置下发"
+cfg6 r2 3 100 && ok "R2 vrrp6 配置下发"
+wait_for 20 "R1 vrrp6 为 Master" sh -c "[ \"\$(python3 -m ge_ne.cli --name r1 -c 'display vrrp6 brief' | awk '\$1==\"2\"{print \$2}')\" = Master ]"
+wait_for 20 "R2 vrrp6 为 Backup" sh -c "[ \"\$(python3 -m ge_ne.cli --name r2 -c 'display vrrp6 brief' | awk '\$1==\"2\"{print \$2}')\" = Backup ]"
+show r1 "display vrrp6" | tee -a "$REPORT" >/dev/null
+show r1 "display vrrp6 brief" | tee -a "$REPORT"
+[[ "$(state r1)" == Master ]] && ok "IPv4 VRRP 备份组 1 不受影响（R1 仍为 Master）" || bad "IPv4 VRRP 状态被影响"
+wait_for 15 "主机 ping IPv6 虚地址 2001:db8:5::1" vh6 2001:db8:5::1 1
+wait_for 15 "主机经 IPv6 虚网关访问服务器 2001:db8:6::10" vh6 2001:db8:6::10 1
+cli r1 "system-view" "interface GE0/0/0" "shutdown" "return"
+wait_for 15 "R1 下行 down：R2 vrrp6 升为 Master" sh -c "[ \"\$(python3 -m ge_ne.cli --name r2 -c 'display vrrp6 brief' | awk '\$1==\"2\"{print \$2}')\" = Master ]"
+wait_for 15 "切换后主机经虚网关访问服务器" vh6 2001:db8:6::10 1
+cli r1 "system-view" "interface GE0/0/0" "undo shutdown" "return"
+wait_for 20 "R1 恢复后 vrrp6 抢占回 Master" sh -c "[ \"\$(python3 -m ge_ne.cli --name r1 -c 'display vrrp6 brief' | awk '\$1==\"2\"{print \$2}')\" = Master ]"
+cli r1 "system-view" "interface GE0/0/1" "shutdown" "return"
+wait_for 15 "R1 上行 down（联动降 30）：R2 vrrp6 为 Master" sh -c "[ \"\$(python3 -m ge_ne.cli --name r2 -c 'display vrrp6 brief' | awk '\$1==\"2\"{print \$2}')\" = Master ]"
+cli r1 "system-view" "interface GE0/0/1" "undo shutdown" "return"
+wait_for 20 "R1 上行恢复后 vrrp6 回到 Master" sh -c "[ \"\$(python3 -m ge_ne.cli --name r1 -c 'display vrrp6 brief' | awk '\$1==\"2\"{print \$2}')\" = Master ]"
+show r1 "display current-configuration interface GE0/0/0" | tee -a "$REPORT" | grep -q "vrrp6 vrid 2 virtual-ip FE80::1 link-local" && ok "配置显示 vrrp6" || bad "配置里没有 vrrp6"
+pkill -f "v6host.py serve --dev vs0" 2>/dev/null
+
 log "===== 结果：PASS $PASS FAIL $FAIL ====="
 for n in r1 r2; do vppctl -s "/run/vpp/$n.sock" show vrrp vr > "$EVID/vpp-vrrp-$n.txt" 2>&1; vppctl -s "/run/vpp/$n.sock" show lldp detail > "$EVID/vpp-lldp-$n.txt" 2>&1; done
 [[ $KEEP -eq 1 ]] || cleanup

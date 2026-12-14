@@ -147,7 +147,7 @@ chk "跳数 1 → R61 回跳数超时（Time exceeded），源是 R61" grep -qi 
 out="$(v6ping 2001:db8:2::10 --count 1 --hlim 2 --expect time-exceeded 2>&1)"; echo "$out" >> "$EVID/icmp6.txt"
 chk "跳数 2 → R62 回跳数超时，源是 R62" grep -qi "time-exceeded from 2001:db8:12::2" <<<"$out"
 out="$(v6ping 2001:db8:99::1 --count 1 --expect unreachable 2>&1)"; echo "$out" >> "$EVID/icmp6.txt"
-if grep -qi "unreachable" <<<"$out"; then ok "没有路由的目的 → 目的不可达"; else log "INFO 没有路由的目的：转发面直接丢弃，不回目的不可达（${out}）"; fi
+if grep -qi "unreachable" <<<"$out"; then ok "没有路由的目的 → 目的不可达（$(head -1 <<<"$out")）"; else bad "没有路由的目的没回目的不可达（${out}）"; fi
 
 log "===== 6. 网元自身 ping / tracert ipv6 ====="
 out="$(show r61 "ping ipv6 -c 3 2001:db8:2::10")"

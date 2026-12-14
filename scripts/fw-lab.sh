@@ -169,6 +169,38 @@ show fw1 "display firewall statistics" | tee -a "$REPORT"
 cli fw1 "reset firewall session table" && ok "reset firewall session table"
 cli fw1 "reset nat session all" && ok "reset nat session all"
 
+log "===== 8. IPv6：安全策略（有状态）与接口报文过滤 traffic-filter（ACL6）====="
+V6H="python3 ${ROOT}/tests/v6host.py"
+(ip netns exec inet $V6H serve --dev ge000f --ip 2001:db8:f0::20 --seconds 1200 >/dev/null 2>&1 &)
+(ip netns exec lan $V6H serve --dev ge001f --ip 2001:db8:f1::10 --seconds 1200 >/dev/null 2>&1 &)
+lan6() { ip netns exec lan $V6H ping --dev ge001f --ip 2001:db8:f1::10 --gw 2001:db8:f1::1 --dst "$1" --count 2 --timeout 2; }
+inet6() { ip netns exec inet $V6H ping --dev ge000f --ip 2001:db8:f0::20 --gw 2001:db8:f0::1 --dst "$1" --count 2 --timeout 2; }
+cli fw1 "system-view" \
+  "interface GE0/0/0" "ipv6 enable" "ipv6 address 2001:db8:f0::1 64" "quit" \
+  "interface GE0/0/1" "ipv6 enable" "ipv6 address 2001:db8:f1::1 64" "quit" \
+  "security-policy" "rule name lan6-out" "source-zone trust" "destination-zone untrust" \
+  "source-address 2001:db8:f1:: 64" "service icmp" "action permit" "quit" "quit" "return" && ok "IPv6 地址与 IPv6 安全策略下发"
+show fw1 "display security-policy rule name lan6-out" | grep -q "source-address: 2001:db8:f1::/64" && ok "策略显示 IPv6 源地址" || bad "策略里没有 IPv6 源地址"
+show fw1 "display current-configuration" | grep -q "  source-address 2001:db8:f1:: 64" && ok "配置里 IPv6 源地址按华为写法显示" || bad "配置里 IPv6 源地址显示不对"
+wait_for 20 "trust→untrust IPv6 ping 按策略放行（回包按会话放行）" lan6 2001:db8:f0::20
+if inet6 2001:db8:f1::10 >/dev/null 2>&1; then bad "untrust→trust IPv6 直接访问内网却能通"; else ok "untrust→trust IPv6 缺省拒绝"; fi
+lan6 2001:db8:f1::1 >/dev/null 2>&1 && ok "接口挂 ACL 后 IPv6 邻居发现照常（ND 放行）" || bad "挂 ACL 后连网关都 ping 不通（ND 被挡）"
+ping_ok lan 198.51.100.20 && ok "IPv4 业务不受 IPv6 策略影响" || bad "IPv4 业务被影响"
+cli fw1 "system-view" "acl ipv6 number 3001" "rule 5 deny icmpv6 destination 2001:db8:f0::20/128" "quit" \
+  "interface GE0/0/1" "traffic-filter inbound acl ipv6 3001" "return" && ok "traffic-filter inbound acl ipv6 3001 下发"
+if lan6 2001:db8:f0::20 >/dev/null 2>&1; then bad "ACL6 deny 没生效"; else ok "ACL6 deny：到 2001:db8:f0::20 的 ICMPv6 被过滤"; fi
+ping_ok lan 198.51.100.20 && ok "IPv6 ACL 不影响 IPv4" || bad "IPv6 ACL 把 IPv4 也挡了"
+cli fw1 "system-view" "acl number 3002" "rule 5 deny icmp destination 198.51.100.20 0" "quit" \
+  "interface GE0/0/1" "traffic-filter inbound acl 3002" "return"
+if ping_ok lan 198.51.100.20; then bad "IPv4 ACL deny 没生效"; else ok "IPv4 ACL deny：到 198.51.100.20 的 ICMP 被过滤"; fi
+http_ok lan http://198.51.100.20/ && ok "ACL 没写的流量继续走安全策略（HTTP 仍放行）" || bad "ACL 未命中的流量被挡了"
+show fw1 "display traffic-filter applied-record" | tee -a "$REPORT" | grep -q "Success" && ok "display traffic-filter applied-record" || bad "applied-record 不对"
+show fw1 "display acl ipv6 all" | tee -a "$REPORT" >/dev/null
+cli fw1 "system-view" "interface GE0/0/1" "undo traffic-filter inbound acl ipv6 3001" "undo traffic-filter inbound acl 3002" "return"
+wait_for 10 "撤销 traffic-filter 后 IPv6 恢复" lan6 2001:db8:f0::20
+ping_ok lan 198.51.100.20 && ok "撤销后 IPv4 恢复" || bad "撤销后 IPv4 没恢复"
+pkill -f "v6host.py serve --dev ge00" 2>/dev/null
+
 log "===== 结果：PASS $PASS FAIL $FAIL ====="
 vppctl -s /run/vpp/fw1.sock show acl-plugin acl > "$EVID/vpp-acl.txt" 2>&1
 vppctl -s /run/vpp/fw1.sock show acl-plugin interface > "$EVID/vpp-acl-if.txt" 2>&1

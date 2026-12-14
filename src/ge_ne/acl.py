@@ -1,0 +1,573 @@
+"""ACL（IPv4 / IPv6）与接口报文过滤（traffic-filter），华为写法：
+
+    acl number 3000                              基本 ACL 2000-2999（只匹配源地址），高级 ACL 3000-3999
+     description 文本
+     step 5                                      自动编号步长（缺省 5）
+     rule 5 permit tcp source 10.1.0.0 0.0.0.255 destination 10.9.0.0 0.0.255.255 destination-port eq 80
+     rule deny ip                                不写编号时按步长自动编号
+    acl ipv6 number 3001                         IPv6 ACL，编号空间与 IPv4 独立
+     rule 5 deny icmpv6 source 2001:db8:1::/64 destination any
+     rule 10 permit tcp source 2001:db8:1:: 64 destination-port range 1000 2000
+    interface GE0/0/1
+     traffic-filter inbound acl 3000             同一方向可同时挂一个 IPv4 ACL 和一个 IPv6 ACL
+     traffic-filter outbound acl ipv6 3001
+
+语义（与华为 AR 一致）：
+- 规则按编号从小到大匹配，命中即按 permit / deny 处理；
+- 报文过滤里没有命中任何规则的报文放行；IPv4 ACL 只管 IPv4 报文，IPv6 ACL 只管 IPv6 报文；
+- 接口同时在安全区域里时，报文要先过 traffic-filter、再过安全策略，两者都放行才转发。
+
+落地：VPP acl-plugin，每个接口每个方向一个 ACL（traffic-filter 与安全策略编译进同一个 ACL：
+traffic-filter 的 permit 规则与安全策略规则取交集，deny 规则直接丢弃），线速路径，不经控制面。
+"""
+
+from __future__ import annotations
+
+import ipaddress
+import re
+
+PROTO = {"ip": 0, "ipv6": 0, "icmp": 1, "igmp": 2, "tcp": 6, "udp": 17, "gre": 47, "esp": 50,
+         "ah": 51, "icmpv6": 58, "ospf": 89, "pim": 103, "sctp": 132}
+PORT_NAMES = {"ftp": 21, "ssh": 22, "telnet": 23, "smtp": 25, "domain": 53, "dns": 53, "www": 80, "http": 80,
+              "pop3": 110, "ntp": 123, "snmp": 161, "bgp": 179, "https": 443, "syslog": 514}
+
+SYSTEM_PATTERNS = [
+    "acl [ number ] <2000-3999>",
+    "acl ipv6 [ number ] <2000-3999>",
+    "undo acl [ number ] <2000-3999>",
+    "undo acl ipv6 [ number ] <2000-3999>",
+    "undo acl { all | ipv6 all }",
+]
+ACL_VIEW_PATTERNS = [
+    # 规则体由 parse_rule 逐项校验并给出具体报错（协议、地址、通配符、端口、icmp-type）
+    "rule [ <0-4294967294> ] { permit | deny } [ <TEXT> ]",
+    "undo rule <0-4294967294>",
+    "description <TEXT>",
+    "undo description",
+    "step <1-20>",
+    "undo step",
+]
+INTERFACE_PATTERNS = [
+    "traffic-filter { inbound | outbound } acl [ ipv6 ] <2000-3999>",
+    "undo traffic-filter { inbound | outbound } [ ipv6 ]",
+    "undo traffic-filter { inbound | outbound } acl [ ipv6 ] <2000-3999>",
+]
+DISPLAY_PATTERNS = [
+    "display acl { all | <2000-3999> }",
+    "display acl ipv6 { all | <2000-3999> }",
+    "display traffic-filter applied-record [ interface <IFNAME> ]",
+]
+KW_HELP = {
+    "traffic-filter": "报文过滤", "inbound": "入方向", "outbound": "出方向", "step": "规则自动编号步长",
+    "source-port": "源端口", "destination-port": "目的端口", "eq": "等于", "gt": "大于", "lt": "小于",
+    "range": "范围", "icmp-type": "ICMP 类型", "fragment": "分片报文", "applied-record": "应用记录",
+    "icmpv6": "ICMPv6",
+}
+
+
+class AclError(ValueError):
+    pass
+
+
+def _db(node) -> dict:
+    d = getattr(node, "acl", None)
+    if not isinstance(d, dict):
+        d = {}
+        node.acl = d
+    d.setdefault("ipv4", {})
+    d.setdefault("ipv6", {})
+    return d
+
+
+def _fam(v6: bool) -> str:
+    return "ipv6" if v6 else "ipv4"
+
+
+def get(node, fam: str, num: str) -> dict | None:
+    return _db(node)[fam].get(str(num))
+
+
+# ---------------------------------------------------------------------- 解析
+def _wildcard_prefix(addr: str, wc: str) -> str:
+    try:
+        w = int(ipaddress.IPv4Address(wc))
+    except ValueError:
+        raise AclError(f"通配符 {wc} 格式错误")
+    inv = ~w & 0xFFFFFFFF
+    plen = bin(inv).count("1")
+    if inv != (0xFFFFFFFF << (32 - plen)) & 0xFFFFFFFF:
+        raise AclError(f"通配符 {wc} 不连续，转发面只支持连续通配符（如 0.0.0.255）")
+    return str(ipaddress.IPv4Network(f"{addr}/{plen}", strict=False))
+
+
+def _parse_addr(tok: list[str], i: int, v6: bool) -> tuple[str, int]:
+    """返回 (前缀或 'any', 下一个位置)"""
+    if i >= len(tok):
+        raise AclError("缺少地址")
+    a = tok[i]
+    if a == "any":
+        return "any", i + 1
+    if v6:
+        if "/" in a:
+            try:
+                return str(ipaddress.IPv6Network(a, strict=False)), i + 1
+            except ValueError:
+                raise AclError(f"IPv6 前缀 {a} 格式错误")
+        try:
+            ipaddress.IPv6Address(a)
+        except ValueError:
+            raise AclError(f"IPv6 ACL 里的地址 {a} 不是 IPv6 地址")
+        if i + 1 < len(tok) and tok[i + 1].isdigit():
+            return str(ipaddress.IPv6Network(f"{a}/{tok[i + 1]}", strict=False)), i + 2
+        return f"{ipaddress.IPv6Address(a)}/128", i + 1
+    if ":" in a:
+        raise AclError(f"IPv4 ACL 里不能写 IPv6 地址 {a}，IPv6 用 acl ipv6 number")
+    if "/" in a:
+        try:
+            return str(ipaddress.IPv4Network(a, strict=False)), i + 1
+        except ValueError:
+            raise AclError(f"前缀 {a} 格式错误")
+    try:
+        ipaddress.IPv4Address(a)
+    except ValueError:
+        raise AclError(f"地址 {a} 格式错误")
+    if i + 1 < len(tok) and re.fullmatch(r"\d+\.\d+\.\d+\.\d+", tok[i + 1]):
+        return _wildcard_prefix(a, tok[i + 1]), i + 2
+    if i + 1 < len(tok) and tok[i + 1] == "0":
+        return f"{a}/32", i + 2
+    return f"{a}/32", i + 1
+
+
+def _port(t: str) -> int:
+    if t.isdigit() and 0 <= int(t) <= 65535:
+        return int(t)
+    if t in PORT_NAMES:
+        return PORT_NAMES[t]
+    raise AclError(f"端口 {t} 不合法")
+
+
+def _parse_ports(tok: list[str], i: int) -> tuple[tuple[int, int], int]:
+    op = tok[i] if i < len(tok) else ""
+    if op == "eq":
+        p = _port(tok[i + 1])
+        return (p, p), i + 2
+    if op == "gt":
+        p = _port(tok[i + 1])
+        if p >= 65535:
+            raise AclError("gt 65535 没有可匹配的端口")
+        return (p + 1, 65535), i + 2
+    if op == "lt":
+        p = _port(tok[i + 1])
+        if p <= 0:
+            raise AclError("lt 0 没有可匹配的端口")
+        return (0, p - 1), i + 2
+    if op == "range":
+        a, b = _port(tok[i + 1]), _port(tok[i + 2])
+        if a > b:
+            raise AclError("range 的起始端口不能大于结束端口")
+        return (a, b), i + 3
+    raise AclError("端口要写 eq / gt / lt / range")
+
+
+def parse_rule(words: list[str], v6: bool, basic: bool) -> dict:
+    """rule 之后、编号之后的部分：{ permit | deny } [协议] [source ...] ..."""
+    if not words or words[0] not in ("permit", "deny"):
+        raise AclError("规则要以 permit 或 deny 开头")
+    r = {"action": words[0], "proto": 0, "pname": "", "src": "any", "dst": "any", "sport": None,
+         "dport": None, "icmp": None, "fragment": False}
+    i = 1
+    if i < len(words) and words[i] not in ("source", "destination", "source-port", "destination-port",
+                                            "icmp-type", "fragment"):
+        p = words[i]
+        if basic:
+            raise AclError("基本 ACL（2000-2999）只能匹配源地址，协议、目的、端口请用高级 ACL（3000-3999）")
+        if p in PROTO:
+            if p == "icmp" and v6:
+                raise AclError("IPv6 ACL 里用 icmpv6")
+            if p == "icmpv6" and not v6:
+                raise AclError("IPv4 ACL 里用 icmp")
+            r["proto"], r["pname"] = PROTO[p], p
+        elif p.isdigit() and 0 <= int(p) <= 255:
+            r["proto"], r["pname"] = int(p), p
+        else:
+            raise AclError(f"协议 {p} 不认识（ip/tcp/udp/icmp/icmpv6/gre/esp/ospf 或 0-255）")
+        i += 1
+    while i < len(words):
+        w = words[i]
+        if w == "source":
+            r["src"], i = _parse_addr(words, i + 1, v6)
+        elif w == "destination":
+            if basic:
+                raise AclError("基本 ACL 只能匹配源地址")
+            r["dst"], i = _parse_addr(words, i + 1, v6)
+        elif w in ("source-port", "destination-port"):
+            if r["proto"] not in (6, 17):
+                raise AclError("只有 tcp / udp 规则能匹配端口")
+            rng, i = _parse_ports(words, i + 1)
+            r["sport" if w == "source-port" else "dport"] = list(rng)
+        elif w == "icmp-type":
+            if r["proto"] not in (1, 58):
+                raise AclError("只有 icmp / icmpv6 规则能匹配 icmp-type")
+            t = int(words[i + 1])
+            code = int(words[i + 2]) if i + 2 < len(words) and words[i + 2].isdigit() else None
+            r["icmp"] = [t, code]
+            i += 3 if code is not None else 2
+        elif w == "fragment":
+            r["fragment"] = True
+            i += 1
+        else:
+            raise AclError(f"无法识别的参数 {w}")
+    return r
+
+
+def rule_text(r: dict, v6: bool) -> str:
+    out = [r["action"]]
+    if r.get("pname"):
+        out.append(r["pname"])
+    for key, kw, pkey, pkw in (("src", "source", "sport", "source-port"),
+                               ("dst", "destination", "dport", "destination-port")):
+        a = r.get(key, "any")
+        if a != "any":
+            net = ipaddress.ip_network(a)
+            if v6:
+                out += [kw, f"{net.network_address}/{net.prefixlen}"]
+            else:
+                wc = ipaddress.IPv4Address(int(net.hostmask))
+                out += [kw, str(net.network_address), "0" if net.prefixlen == 32 else str(wc)]
+        if r.get(pkey):
+            out += [pkw, *_port_text(r[pkey])]
+    if r.get("icmp"):
+        out += ["icmp-type", str(r["icmp"][0])] + ([str(r["icmp"][1])] if r["icmp"][1] is not None else [])
+    if r.get("fragment"):
+        out.append("fragment")
+    return " ".join(out)
+
+
+def _port_text(rng: list[int]) -> list[str]:
+    a, b = rng
+    if a == b:
+        return ["eq", str(a)]
+    if b == 65535:
+        return ["gt", str(a - 1)]
+    if a == 0:
+        return ["lt", str(b + 1)]
+    return ["range", str(a), str(b)]
+
+
+# ---------------------------------------------------------------------- 命令
+def handle_config(shell, parts: list[str]) -> str | None:
+    node = shell.node
+    v = shell.view
+    undo = parts[0] == "undo"
+    p = parts[1:] if undo else parts
+    if not p:
+        return None
+    if v == "system" and p[0] == "acl":
+        rest = p[1:]
+        v6 = bool(rest) and rest[0] == "ipv6"
+        if v6:
+            rest = rest[1:]
+        if rest[:1] == ["number"]:
+            rest = rest[1:]
+        if undo and rest == ["all"]:
+            _db(node)[_fam(v6)] = {}
+            return _done(node)
+        if len(rest) != 1 or not rest[0].isdigit():
+            return None  # acl name 等交给原处理
+        num = int(rest[0])
+        if not 2000 <= num <= 3999:
+            return "Error: ACL 编号范围 2000-3999（基本 2000-2999，高级 3000-3999）"
+        fam = _fam(v6)
+        if undo:
+            if str(num) not in _db(node)[fam]:
+                return f"Error: ACL {'ipv6 ' if v6 else ''}{num} 不存在"
+            _db(node)[fam].pop(str(num))
+            return _done(node)
+        node.require("acl")
+        _db(node)[fam].setdefault(str(num), {"desc": "", "step": 5, "rules": []})
+        shell.ctx["acl"] = str(num)
+        shell.ctx["acl_fam"] = fam
+        shell.stack.append("acl")
+        node.save()
+        return ""
+    if v == "acl" and shell.ctx.get("acl_fam"):
+        fam = shell.ctx["acl_fam"]
+        a = get(node, fam, shell.ctx["acl"])
+        if a is None:
+            return "Error: ACL 已被删除"
+        v6 = fam == "ipv6"
+        if p[0] == "description":
+            a["desc"] = "" if undo else " ".join(p[1:]).strip('"')[:127]
+            node.save()
+            return ""
+        if p[0] == "step":
+            a["step"] = 5 if undo else int(p[1])
+            node.save()
+            return ""
+        if p[0] == "rule":
+            if undo:
+                if len(p) < 2 or not p[1].isdigit():
+                    return "Error: undo rule 要写规则编号"
+                before = len(a["rules"])
+                a["rules"] = [r for r in a["rules"] if r["id"] != int(p[1])]
+                if len(a["rules"]) == before:
+                    return f"Error: 规则 {p[1]} 不存在"
+                return _done(node)
+            words = p[1:]
+            rid = None
+            if words and words[0].isdigit():
+                rid = int(words[0])
+                words = words[1:]
+            try:
+                r = parse_rule(words, v6, int(shell.ctx["acl"]) < 3000)
+            except AclError as exc:
+                return f"Error: {exc}"
+            except (IndexError, ValueError):
+                return "Error: Incomplete command found at '^' position."
+            if rid is None:
+                top = max((x["id"] for x in a["rules"]), default=0)
+                step = a.get("step", 5)
+                rid = (top // step + 1) * step
+            r["id"] = rid
+            a["rules"] = sorted([x for x in a["rules"] if x["id"] != rid] + [r], key=lambda x: x["id"])
+            return _done(node)
+        return None
+    if v == "interface" and p[0] == "traffic-filter":
+        spec = shell.ctx["spec"]
+        st = node.ifs[spec["huawei"]]
+        tf = st.setdefault("traffic_filter", {})
+        if len(p) < 2 or p[1] not in ("inbound", "outbound"):
+            return None
+        dirn = p[1]
+        rest = p[2:]
+        v6 = "ipv6" in rest
+        nums = [x for x in rest if x.isdigit()]
+        fam = _fam(v6)
+        if undo:
+            cur = (tf.get(dirn) or {}).get(fam)
+            if nums and cur and cur != nums[0]:
+                return f"Error: 接口 {dirn} 方向挂的是 ACL {cur}，不是 {nums[0]}"
+            (tf.get(dirn) or {}).pop(fam, None)
+            if not tf.get(dirn):
+                tf.pop(dirn, None)
+            if not tf:
+                st.pop("traffic_filter", None)
+            return _done(node)
+        node.require("acl")
+        if not nums:
+            return "Error: Incomplete command found at '^' position."
+        tf.setdefault(dirn, {})[fam] = nums[0]
+        msg = _done(node)
+        if get(node, fam, nums[0]) is None:
+            msg = (msg + "\n" if msg else "") + f"Info: ACL {'ipv6 ' if v6 else ''}{nums[0]} 还没有配置，暂按不过滤处理"
+        return msg
+    return None
+
+
+def _done(node) -> str:
+    from . import firewall
+
+    msg = firewall.apply_all(node)
+    node.save()
+    return msg
+
+
+# ---------------------------------------------------------------------- 编译
+_RULE_RE = re.compile(r"^(?P<act>\S+) src (?P<src>\S+) dst (?P<dst>\S+)"
+                      r"(?: proto (?P<proto>\d+)(?: sport (?P<sp>\d+-\d+) dport (?P<dp>\d+-\d+))?)?$")
+
+
+def _vpp_rule(act: str, src: str, dst: str, proto: int, sp, dp) -> str:
+    line = f"{act} src {src} dst {dst}"
+    if proto:
+        line += f" proto {proto}"
+        if sp is not None or dp is not None:
+            sp = sp or (0, 65535)
+            dp = dp or (0, 65535)
+            line += f" sport {sp[0]}-{sp[1]} dport {dp[0]}-{dp[1]}"
+    return line
+
+
+def _any(fam: str) -> str:
+    return "::/0" if fam == "ipv6" else "0.0.0.0/0"
+
+
+def _tf_rules(node, fam: str, num: str) -> list[tuple]:
+    """ACL → [(动作, src, dst, proto, sport, dport)]（icmp-type 用 sport/dport 承载类型/代码）"""
+    a = get(node, fam, num)
+    out = []
+    for r in (a or {}).get("rules", []):
+        src = _any(fam) if r["src"] == "any" else r["src"]
+        dst = _any(fam) if r["dst"] == "any" else r["dst"]
+        sp, dp = r.get("sport"), r.get("dport")
+        if r.get("icmp"):
+            t, c = r["icmp"]
+            sp, dp = (t, t), ((c, c) if c is not None else (0, 255))
+        out.append((r["action"], src, dst, r["proto"], tuple(sp) if sp else None, tuple(dp) if dp else None))
+    return out
+
+
+def _isect_net(a: str, b: str) -> str | None:
+    na, nb = ipaddress.ip_network(a), ipaddress.ip_network(b)
+    if na.version != nb.version:
+        return None
+    if na.subnet_of(nb):
+        return a
+    if nb.subnet_of(na):
+        return b
+    return None
+
+
+def _isect_rng(a, b):
+    if a is None:
+        return b
+    if b is None:
+        return a
+    lo, hi = max(a[0], b[0]), min(a[1], b[1])
+    return (lo, hi) if lo <= hi else False
+
+
+def _parse_fw(line: str):
+    m = _RULE_RE.match(line)
+    if not m:
+        return None
+    sp = tuple(map(int, m["sp"].split("-"))) if m["sp"] else None
+    dp = tuple(map(int, m["dp"].split("-"))) if m["dp"] else None
+    return (m["act"], m["src"], m["dst"], int(m["proto"] or 0), sp, dp)
+
+
+def merge(tf: list[tuple], fw: list[str] | None, fams: set[str]) -> list[str]:
+    """traffic-filter 规则在前；permit 规则与安全策略规则取交集（两者都放行才放行），
+    deny 规则直接丢弃。没有安全策略时 permit 就是放行，最后按华为语义放行未命中的报文。"""
+    out: list[str] = []
+    fw_t = [x for x in (_parse_fw(l) for l in fw or []) if x]
+    for act, src, dst, proto, sp, dp in tf:
+        if act == "deny":
+            out.append(_vpp_rule("deny", src, dst, proto, sp, dp))
+            continue
+        if not fw_t:
+            out.append(_vpp_rule("permit", src, dst, proto, sp, dp))
+            continue
+        for fact, fsrc, fdst, fproto, fsp, fdp in fw_t:
+            s_, d_ = _isect_net(src, fsrc), _isect_net(dst, fdst)
+            if not s_ or not d_:
+                continue
+            if proto and fproto and proto != fproto:
+                continue
+            pr = proto or fproto
+            if pr in (6, 17, 1, 58):
+                sp2, dp2 = _isect_rng(sp, fsp), _isect_rng(dp, fdp)
+                if sp2 is False or dp2 is False:
+                    continue
+            else:
+                sp2 = dp2 = None
+            out.append(_vpp_rule(fact, s_, d_, pr, sp2, dp2))
+    if fw is not None:
+        out += list(fw)
+    else:
+        for fam in ("ipv4", "ipv6"):
+            out.append(f"permit src {_any(fam)} dst {_any(fam)}")
+    return out
+
+
+def compile_interfaces(node, fw_want: dict[str, dict[str, list[str]]]) -> dict[str, dict[str, list[str]]]:
+    """把各接口的 traffic-filter 合进安全策略编译结果（firewall.apply_all 调用）"""
+    res = {k: dict(v) for k, v in fw_want.items()}
+    for ifn, st in node.ifs.items():
+        tf = st.get("traffic_filter") or {}
+        for dirn, key in (("inbound", "in"), ("outbound", "out")):
+            fams = tf.get(dirn) or {}
+            rules = []
+            for fam in ("ipv4", "ipv6"):
+                if fams.get(fam):
+                    rules += _tf_rules(node, fam, fams[fam])
+            if not fams:
+                continue
+            cur = res.setdefault(ifn, {"in": None, "out": None})
+            cur[key] = merge(rules, cur.get(key), set(fams))
+    # 只有一个方向有过滤的接口：另一方向保持不挂
+    for ifn, dirs in res.items():
+        for key in ("in", "out"):
+            if dirs.get(key) is None:
+                dirs[key] = []
+    return res
+
+
+# ---------------------------------------------------------------------- 显示与配置
+def config_lines(node) -> list[str]:
+    d = getattr(node, "acl", None)
+    if not isinstance(d, dict):
+        return []
+    lines = []
+    for fam in ("ipv4", "ipv6"):
+        for num in sorted(d.get(fam, {}), key=int):
+            a = d[fam][num]
+            lines.append(f"acl {'ipv6 ' if fam == 'ipv6' else ''}number {num}")
+            if a.get("desc"):
+                lines.append(f" description {a['desc']}")
+            if a.get("step", 5) != 5:
+                lines.append(f" step {a['step']}")
+            for r in a.get("rules", []):
+                lines.append(f" rule {r['id']} {rule_text(r, fam == 'ipv6')}")
+            lines.append("#")
+    return lines
+
+
+def interface_lines(node, ifn: str) -> list[str]:
+    tf = (node.ifs.get(ifn) or {}).get("traffic_filter") or {}
+    out = []
+    for dirn in ("inbound", "outbound"):
+        for fam in ("ipv4", "ipv6"):
+            num = (tf.get(dirn) or {}).get(fam)
+            if num:
+                out.append(f" traffic-filter {dirn} acl {'ipv6 ' if fam == 'ipv6' else ''}{num}")
+    return out
+
+
+def display(node, w: list[str]) -> str | None:
+    """w：display 之后的词"""
+    if w[:1] == ["acl"]:
+        rest = w[1:]
+        fam = "ipv4"
+        if rest[:1] == ["ipv6"]:
+            fam, rest = "ipv6", rest[1:]
+        d = _db(node)[fam]
+        nums = sorted(d, key=int) if rest[:1] == ["all"] or not rest else [rest[0]]
+        out = []
+        for num in nums:
+            a = d.get(num)
+            if a is None:
+                return f"Info: ACL {'ipv6 ' if fam == 'ipv6' else ''}{num} 不存在"
+            kind = "Basic" if int(num) < 3000 else "Advanced"
+            out.append(f"{kind} {'IPv6 ' if fam == 'ipv6' else ''}ACL {num}, {len(a['rules'])} rule"
+                       f"{'s' if len(a['rules']) != 1 else ''}")
+            if a.get("desc"):
+                out.append(f"Description: {a['desc']}")
+            out.append(f"ACL's step is {a.get('step', 5)}")
+            for r in a["rules"]:
+                out.append(f" rule {r['id']} {rule_text(r, fam == 'ipv6')}")
+            used = [f"{ifn} {dirn}" for ifn, st in node.ifs.items()
+                    for dirn, fams in (st.get("traffic_filter") or {}).items() if fams.get(fam) == num]
+            if used:
+                out.append(f" Applied: traffic-filter {', '.join(used)}")
+            out.append("")
+        return "\n".join(out) if out else "Info: 没有配置 ACL"
+    if w[:2] == ["traffic-filter", "applied-record"]:
+        only = ""
+        if "interface" in w:
+            from .ports import parse_interface
+
+            only = parse_interface(w[w.index("interface") + 1])["huawei"]
+        rows = [f"{'Interface':<14}{'Direction':<11}{'AppliedRecord':<22}{'State'}", "-" * 60]
+        fw = getattr(node, "firewall", None) or {}
+        applied = fw.get("applied") or {}
+        for ifn, st in sorted(node.ifs.items()):
+            if only and ifn != only:
+                continue
+            for dirn, fams in (st.get("traffic_filter") or {}).items():
+                for fam, num in fams.items():
+                    ok = applied.get(ifn, {}).get("in" if dirn == "inbound" else "out") is not None
+                    rows.append(f"{ifn:<14}{dirn:<11}{('acl ipv6 ' if fam == 'ipv6' else 'acl ') + num:<22}"
+                                f"{'Success' if ok else 'Pending'}")
+        return "\n".join(rows)
+    return None

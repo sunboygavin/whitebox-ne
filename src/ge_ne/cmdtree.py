@@ -567,14 +567,16 @@ COMMON = [
     "display bfd session [ all ]",
     "display arp [ all ]",
     "display ipv6 neighbors",
-    "display acl all",
     "display srv6 local-sid",
     "display segment-routing ipv6 local-sid",
     "display srv6-te policy [ <STRING> ]",
     "display srv6-te steering",
     "display bgp evpn peer",
     "display bgp evpn all routing-table [ prefix-route ]",
-    "display ip routing-table vpn-instance <STRING>",
+    "display ip routing-table vpn-instance <STRING> [ <A.B.C.D> [ <MASK> ] ] [ verbose ]",
+    "display ipv6 routing-table vpn-instance <STRING> [ <X:X::X:X> [ <0-128> ] ] [ verbose ]",
+    "display ip routing-table vpn-instance <STRING> statistics",
+    "display ipv6 routing-table vpn-instance <STRING> statistics",
     "display ip vpn-instance [ verbose ]",
     "display vlan",
     "display evpn",
@@ -638,7 +640,6 @@ SYSTEM = [
     "ip vpn-instance <STRING>",
     "route-policy <STRING> { permit | deny } node <0-65535>",
     "undo route-policy <STRING>",
-    "acl [ number ] <2000-3999>",
     "acl name <STRING>",
     "evpn vni <1-16777215> rd <RD> rt <RD> mac <STRING> interface <IFNAME>",
     "segment-routing ipv6",
@@ -738,6 +739,7 @@ BGP = [
     "ipv4-family unicast",
     "ipv6-family unicast",
     "ipv4-family vpn-instance <STRING>",
+    "ipv6-family vpn-instance <STRING>",
     "l2vpn-family evpn",
 ]
 
@@ -745,8 +747,8 @@ BGP_AF = [
     "network <A.B.C.D> [ <MASK> ]",
     "network <X:X::X:X> <0-128>",
     "undo network <A.B.C.D> [ <MASK> ]",
-    "import-route { direct | static | ospf | isis | rip } [ <1-65535> ]",
-    "undo import-route { direct | static | ospf | isis | rip } [ <1-65535> ]",
+    "import-route { direct | static | ospf | ospfv3 | isis | rip } [ <1-65535> ]",
+    "undo import-route { direct | static | ospf | ospfv3 | isis | rip } [ <1-65535> ]",
     "peer <IPADDR> enable",
     "advertise l2vpn evpn",
     "undo advertise l2vpn evpn",
@@ -754,6 +756,7 @@ BGP_AF = [
     "segment-routing ipv6 best-effort evpn",
     "segment-routing ipv6 traffic-engineer evpn",
     "undo segment-routing ipv6 { best-effort | traffic-engineer } evpn",
+    "undo segment-routing ipv6 locator <STRING> evpn",
 ]
 
 ISIS = [
@@ -787,6 +790,12 @@ INTERFACE += _ipsec.INTERFACE_PATTERNS
 COMMON += _ipsec.DISPLAY_PATTERNS
 USER += _ipsec.USER_PATTERNS
 from . import firewall as _fw  # noqa: E402
+from . import acl as _acl  # noqa: E402
+
+KW_HELP.update({k: v for k, v in _acl.KW_HELP.items() if k not in KW_HELP})
+SYSTEM += _acl.SYSTEM_PATTERNS
+INTERFACE += _acl.INTERFACE_PATTERNS
+COMMON += _acl.DISPLAY_PATTERNS
 
 KW_HELP.update({k: v for k, v in _fw.KW_HELP.items() if k not in KW_HELP})
 SYSTEM += _fw.SYSTEM_PATTERNS
@@ -879,10 +888,15 @@ VIEWS: dict[str, list[str]] = {
     "bgp-af": BGP_AF,
     "isis": ISIS,
     "vlan": ["description <TEXT>"],
-    "vpn": ["route-distinguisher <RD>", "ipv4-family", "ipv6-family", "vpn-target <RD> [ { import-extcommunity | export-extcommunity | both } ]"],
+    "vpn": ["route-distinguisher <RD>", "ipv4-family", "ipv6-family", "undo ipv6-family",
+            "vpn-target <RD> [ { import-extcommunity | export-extcommunity | both } ]"],
     "vpn-af": [
         "route-distinguisher <RD>",
+        "undo route-distinguisher [ <RD> ]",
+        "ipv4-family",
+        "ipv6-family",
         "vpn-target <RD> [ { import-extcommunity | export-extcommunity | both } ] [ evpn ]",
+        "undo vpn-target <RD> [ { import-extcommunity | export-extcommunity | both } ] [ evpn ]",
         "import route-policy <STRING> [ evpn ]",
         "undo import route-policy <STRING> [ evpn ]",
     ],
@@ -902,11 +916,7 @@ VIEWS: dict[str, list[str]] = {
         "undo candidate-path preference <1-65535>",
     ],
     "te-cp": ["segment-list <STRING> [ weight <1-4294967295> ]", "undo segment-list <STRING>"],
-    "acl": [
-        "rule <0-4294967294> { permit | deny } [ { ip | tcp | udp | icmp } ] [ source <IPADDR> [ <WILDCARD> ] ] "
-        "[ destination <IPADDR> [ <WILDCARD> ] ] [ destination-port eq <0-65535> ]",
-        "rule <0-4294967294> { permit | deny } <TEXT>",
-    ],
+    "acl": _acl.ACL_VIEW_PATTERNS,
     "srv6": [
         "encapsulation source-address <X:X::X:X>",
         "locator <STRING> ipv6-prefix <X:X::X:X> <32-120> [ static <0-64> ]",

@@ -1164,6 +1164,53 @@ SHIM_EXPORT ssize_t __recvfrom_chk(int fd, void *buf, size_t len,
 #include <signal.h>
 #include <time.h>
 
+/*
+ * VCL 的 LDP poll 带超时等待时是忙轮询（VPP 会话与内核 fd 交替以 0 超时查询，直到超时），
+ * bgpd 主线程和 I/O 线程空闲时各占大半个核。这里改成：0 超时查一次，没有事件就睡一小会，
+ * 睡眠从 50 微秒起按倍数增长到上限（CPB_SHIM_POLL_MAX_US，缺省 1000 微秒），有事件立即返回。
+ * 事件延迟最多增加约 1 毫秒，对 BGP 无影响；CPB_SHIM_POLL_MAX_US=0 恢复原来的忙轮询。
+ */
+static int poll_backoff(int (*real_poll)(struct pollfd *, nfds_t, int),
+			struct pollfd *fds, nfds_t nfds, int ms)
+{
+	static long max_us = -1;
+	struct timespec t0, now, ts;
+	long sleep_us = 50, left_us;
+	int r;
+
+	if (max_us < 0) {
+		const char *e = getenv("CPB_SHIM_POLL_MAX_US");
+		max_us = e && *e ? atol(e) : 1000;
+	}
+	if (ms == 0 || max_us == 0)
+		return real_poll(fds, nfds, ms);
+	clock_gettime(CLOCK_MONOTONIC, &t0);
+	for (;;) {
+		r = real_poll(fds, nfds, 0);
+		if (r != 0)
+			return r;
+		left_us = sleep_us;
+		if (ms > 0) {
+			clock_gettime(CLOCK_MONOTONIC, &now);
+			left_us = (long)ms * 1000 -
+				  ((now.tv_sec - t0.tv_sec) * 1000000L +
+				   (now.tv_nsec - t0.tv_nsec) / 1000);
+			if (left_us <= 0)
+				return 0;
+			if (left_us > sleep_us)
+				left_us = sleep_us;
+		}
+		ts.tv_sec = 0;
+		ts.tv_nsec = left_us * 1000;
+		nanosleep(&ts, NULL);
+		if (sleep_us < max_us) {
+			sleep_us *= 2;
+			if (sleep_us > max_us)
+				sleep_us = max_us;
+		}
+	}
+}
+
 SHIM_EXPORT int ppoll(struct pollfd *fds, nfds_t nfds,
 		      const struct timespec *tmo, const sigset_t *sigmask)
 {
@@ -1186,7 +1233,7 @@ SHIM_EXPORT int ppoll(struct pollfd *fds, nfds_t nfds,
 		ms = -1;
 	else
 		ms = (int)(tmo->tv_sec * 1000 + (tmo->tv_nsec + 999999) / 1000000);
-	return real_poll(fds, nfds, ms);
+	return poll_backoff(real_poll, fds, nfds, ms);
 }
 
 /*

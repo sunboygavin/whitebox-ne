@@ -83,6 +83,7 @@ class Node(Srv6EvpnMixin):
         self.oam: dict = {}
         self.ipsec: dict = {}
         self.firewall: dict = {}
+        self.acl: dict = {}
         self.l2ext: dict = {}
         self.phys_ports: list[str] = []
         self.cfg_extra: dict[str, list[str]] = {}
@@ -131,6 +132,7 @@ class Node(Srv6EvpnMixin):
             "oam": self.oam,
             "ipsec": self.ipsec,
             "firewall": self.firewall,
+            "acl": self.acl,
             "l2ext": self.l2ext,
             "phys_ports": self.phys_ports,
             "cfg_extra": self.cfg_extra,
@@ -1129,19 +1131,28 @@ class Node(Srv6EvpnMixin):
             f"# EDITION {p.name}",
             "#",
         ]
+        def _vpn_af_lines(a: dict) -> list[str]:
+            out = []
+            if a.get("rd"):
+                out.append(f"  route-distinguisher {a['rd']}")
+            for suffix, imp, exp in (("", "rt_import", "rt_export"), (" evpn", "evpn_rt_import", "evpn_rt_export")):
+                for rt in a.get(imp) or []:
+                    d = "both" if rt in (a.get(exp) or []) else "import-extcommunity"
+                    out.append(f"  vpn-target {rt} {d}{suffix}")
+                for rt in a.get(exp) or []:
+                    if rt not in (a.get(imp) or []):
+                        out.append(f"  vpn-target {rt} export-extcommunity{suffix}")
+            if a.get("import_policy"):
+                out.append(f"  import route-policy {a['import_policy']} evpn")
+            return out
+
         for name, v in self.vrfs.items():
             lines.append(f"ip vpn-instance {name}")
             lines.append(" ipv4-family")
-            if v.get("rd"):
-                lines.append(f"  route-distinguisher {v['rd']}")
-            for rt in v.get("evpn_rt_import", []):
-                d = "both" if rt in v.get("evpn_rt_export", []) else "import-extcommunity"
-                lines.append(f"  vpn-target {rt} {d} evpn")
-            for rt in v.get("evpn_rt_export", []):
-                if rt not in v.get("evpn_rt_import", []):
-                    lines.append(f"  vpn-target {rt} export-extcommunity evpn")
-            if v.get("import_policy"):
-                lines.append(f"  import route-policy {v['import_policy']} evpn")
+            lines += _vpn_af_lines(v)
+            if v.get("af6") is not None:
+                lines.append(" ipv6-family")
+                lines += _vpn_af_lines(v["af6"])
             lines.append("#")
         sx = self.srv6
         if sx.get("locators") or sx.get("encap_source"):
@@ -1189,6 +1200,9 @@ class Node(Srv6EvpnMixin):
 
         from .l2ext import running_config as _l2_rc
 
+        from .acl import config_lines as _acl_rc
+
+        lines.extend(_acl_rc(self))
         lines.extend(_l2_rc(self))
         lines.extend(_ipsec_rc(self))
         lines.extend(_fw_rc(self))
@@ -1226,9 +1240,11 @@ class Node(Srv6EvpnMixin):
                 from .ipsec import interface_lines
 
                 lines.extend(interface_lines(st))
+            from .acl import interface_lines as _acl_if
             from .firewall import interface_lines as _fw_if
             from .l2ext import interface_lines as _l2_if
 
+            lines.extend(_acl_if(self, st["huawei"]))
             lines.extend(_fw_if(self, st["huawei"]))
             lines.extend(_l2_if(self, st["huawei"]))
             if st["huawei"] in isis_ifs and self.isis:
@@ -1276,8 +1292,9 @@ class Node(Srv6EvpnMixin):
                 lines.append(" l2vpn-family evpn")
                 for peer in self.bgp["evpn_peers"]:
                     lines.append(f"  peer {peer} enable")
-            for vrf, af in (self.bgp.get("vpn") or {}).items():
-                lines.append(f" ipv4-family vpn-instance {vrf}")
+            for vrf, af, famkw in [(x, y, "ipv4") for x, y in (self.bgp.get("vpn") or {}).items()] + \
+                    [(x, y, "ipv6") for x, y in (self.bgp.get("vpn6") or {}).items()]:
+                lines.append(f" {famkw}-family vpn-instance {vrf}")
                 for imp in af.get("imports", []):
                     lines.append(f"  import-route {imp}")
                 if af.get("advertise_evpn"):

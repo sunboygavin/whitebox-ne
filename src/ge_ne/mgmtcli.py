@@ -21,6 +21,8 @@ SYSTEM_PATTERNS = [
     "undo snetconf server enable",
     "ssh server port <1-65535>",
     "undo ssh server port",
+    "ssh server-source { all-interface | -i <IFNAME> }",
+    "undo ssh server-source { all-interface | -i <IFNAME> }",
     "ssh user <STRING>",
     "ssh user <STRING> service-type { stelnet | snetconf | all }",
     "undo ssh user <STRING>",
@@ -89,6 +91,7 @@ KW_HELP = {
     "block": "阻塞（禁止登录）",
     "active": "激活",
     "stelnet": "STelnet（SSH 命令行）",
+    "server-source": "SSH 服务在哪些业务接口上提供（带内管理）", "all-interface": "所有公网业务接口",
     "snetconf": "NETCONF over SSH",
     "user-interface": "用户界面",
     "vty": "虚拟终端（SSH 登录）",
@@ -149,6 +152,35 @@ def handle_config(shell, parts: list[str], raw: str) -> str | None:
             return ""
         if p[:3] == ["ssh", "server", "port"]:
             m["ssh_port"] = 22 if undo else int(p[3])
+            node.save()
+            return ""
+        if p[:2] == ["ssh", "server-source"] and len(p) >= 3:
+            src = m.get("server_source") or {"all": False, "ifs": []}
+            if p[2] == "all-interface":
+                src["all"] = not undo
+            elif p[2] == "-i" and len(p) >= 4:
+                from .ports import parse_interface
+
+                try:
+                    ifn = parse_interface(p[3])["huawei"]
+                except ValueError as exc:
+                    return f"Error: {exc}"
+                if undo:
+                    if ifn not in src["ifs"]:
+                        return f"Error: 接口 {ifn} 不是 SSH 服务源接口"
+                    src["ifs"].remove(ifn)
+                else:
+                    if ifn not in node.ifs:
+                        return f"Error: 接口 {ifn} 不存在"
+                    if not ((node.ifs[ifn].get("ipv4") or node.ifs[ifn].get("ipv6"))):
+                        return f"Error: 接口 {ifn} 没有 IP 地址"
+                    if ifn not in src["ifs"]:
+                        if len(src["ifs"]) >= 5:
+                            return "Error: SSH 服务源接口最多 5 个"
+                        src["ifs"].append(ifn)
+            else:
+                return None
+            m["server_source"] = src if (src["all"] or src["ifs"]) else None
             node.save()
             return ""
         if p[:2] == ["ssh", "user"] and len(p) >= 3:
@@ -367,6 +399,11 @@ def running_config(node) -> list[str]:
         lines.append("snetconf server enable")
     if int(m.get("ssh_port") or 22) != 22:
         lines.append(f"ssh server port {m['ssh_port']}")
+    ss = m.get("server_source") or {}
+    if ss.get("all"):
+        lines.append("ssh server-source all-interface")
+    for ifn in ss.get("ifs") or []:
+        lines.append(f"ssh server-source -i {ifn}")
     keys = sshkey.running_config(node)
     if keys and lines and lines[-1] != "#":
         lines.append("#")
@@ -475,7 +512,12 @@ def handle_display(shell, what: str) -> str | None:
             f" SNETCONF server                     :{'Enable' if (m.get('snetconf') or nc.get('enabled')) else 'Disable'}",
             f" NETCONF port                        :{nc.get('port') or '-'}  ({nlst.get('state', 'not listening') if nc.get('port') else '-'})",
             f" Management namespace                :{st.get('netns', '-')}",
-        ] + ([f" Error                               :{st['error']}"] if st.get("error") else []))
+            f" Server source (data plane)          :"
+            + (", ".join((["all-interface"] if (m.get("server_source") or {}).get("all") else [])
+                         + list((m.get("server_source") or {}).get("ifs") or [])) or "none（只在管理网监听）"),
+        ] + [f" In-band listener {k:<19}:{v.get('state')}  {' '.join(v.get('listen') or [])}"
+             for k, v in sorted((st.get("inband") or {}).items()) if isinstance(v, dict)]
+          + ([f" Error                               :{st['error']}"] if st.get("error") else []))
     if w[:2] == ["configuration-occupied", "user"]:
         from . import sessions
 

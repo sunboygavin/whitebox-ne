@@ -243,6 +243,23 @@ def run_ping(node, args: list[str]) -> str:
     return "\n".join(lines)
 
 
+def _srv6_ttl_offset(node, o: dict) -> int:
+    """VPN 里经 SRv6 封装出去的目的：转发面封装（H.Encaps）时把内层 TTL 减 1，本机发出的探测在入口 PE
+    就少了一跳，不补的话出口 PE 会连续两跳都回超时。这种目的探测 TTL 多给 1，显示的跳数与华为一致。"""
+    vpn = o.get("vpn")
+    if not vpn or vpn not in getattr(node, "vrfs", {}):
+        return 0
+    try:
+        host = ipaddress.ip_address(o["host"])
+        table = node.vrfs[vpn].get("table")
+        for r in (node.zvpp_status() or {}).get("steering", []):
+            if r.get("table") == table and host in ipaddress.ip_network(r.get("prefix", ""), strict=False):
+                return 1
+    except (ValueError, AttributeError, TypeError):
+        pass
+    return 0
+
+
 def run_tracert(node, args: list[str]) -> str:
     try:
         o = parse_tracert(args)
@@ -256,13 +273,14 @@ def run_tracert(node, args: list[str]) -> str:
     port = o.get("port", 33434)
     probes = o.get("probes", 3)
     timeout = o.get("timeout", 5000) or 1
+    off = _srv6_ttl_offset(node, o)
     host = o["host"]
     plen = 40 + (20 if o["ipv6"] else 0)
     lines = [f" traceroute to {host}({host}), max hops: {maxttl} ,packet length: {plen},press CTRL_C to break"
              + (f" vpn-instance {o['vpn']}" if o.get("vpn") else "")]
     dport = port
     for ttl in range(first, maxttl + 1):
-        line = f"{base} ttl {ttl} size 12 count {probes} interval 0 timeout {timeout} udp port {dport}"
+        line = f"{base} ttl {ttl + off} size 12 count {probes} interval 0 timeout {timeout} udp port {dport}"
         dport += probes
         try:
             rows = _run_probe(node, line)

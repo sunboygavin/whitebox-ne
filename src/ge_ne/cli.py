@@ -79,11 +79,19 @@ class Shell:
         if v == "bgp":
             return f"[{name}-bgp]"
         if v == "bgp-af":
-            return f"[{name}-bgp-af-{self.ctx.get('bgp_af', 'ipv4')}]"
+            baf = self.ctx.get("bgp_af", "ipv4")
+            if baf.startswith("vpn6-"):
+                return f"[{name}-bgp-6-{baf[5:]}]"
+            if baf.startswith("vpn-"):
+                return f"[{name}-bgp-{baf[4:]}]"
+            return f"[{name}-bgp-af-{baf}]"
         if v == "isis":
             return f"[{name}-isis-{self.ctx.get('isis')}]"
         if v == "acl":
-            return f"[{name}-acl-{self.ctx.get('acl')}]"
+            num = self.ctx.get("acl") or ""
+            kind = "basic" if num.isdigit() and int(num) < 3000 else "adv"
+            six = "6" if self.ctx.get("acl_fam") == "ipv6" else ""
+            return f"[{name}-acl{six}-{kind}-{num}]" if num.isdigit() else f"[{name}-acl-{num}]"
         if v == "srv6":
             return f"[{name}-segment-routing-ipv6]"
         if v == "locator":
@@ -91,7 +99,7 @@ class Shell:
         if v == "vpn":
             return f"[{name}-vpn-instance-{self.ctx.get('vrf')}]"
         if v == "vpn-af":
-            return f"[{name}-vpn-instance-{self.ctx.get('vrf')}-af-ipv4]"
+            return f"[{name}-vpn-instance-{self.ctx.get('vrf')}-af-{self.ctx.get('vpn_af', 'ipv4')}]"
         if v == "sr-sl":
             return f"[{name}-segment-routing-ipv6-segment-list-{self.ctx.get('sl')}]"
         if v == "te-policy":
@@ -339,8 +347,9 @@ class Shell:
 
                 l2ext.apply(n)
             fw = getattr(n, "firewall", None)
-            if isinstance(fw, dict) and (any(z.get("interfaces") for z in fw.get("zones", {}).values())
-                                         or fw.get("nat_out") or fw.get("nat_server")):
+            if (isinstance(fw, dict) and (any(z.get("interfaces") for z in fw.get("zones", {}).values())
+                                          or fw.get("nat_out") or fw.get("nat_server"))) \
+                    or any(st.get("traffic_filter") for st in n.ifs.values()):
                 from . import firewall
 
                 firewall.apply_all(n)
@@ -578,6 +587,11 @@ class Shell:
         handled = firewall.handle_config(self, parts)
         if handled is not None:
             return handled
+        from . import acl as _acl
+
+        handled = _acl.handle_config(self, parts)
+        if handled is not None:
+            return handled
         from . import l2ext
 
         handled = l2ext.handle_config(self, parts)
@@ -682,8 +696,13 @@ class Shell:
             self.ctx["bgp_af"] = "ipv6" if parts[0] == "ipv6-family" else "ipv4"
             self.stack.append("bgp-af")
             return ""
-        if self.view == "bgp" and parts[:2] == ["ipv4-family", "vpn-instance"]:
-            self.ctx["bgp_af"] = "vpn-" + parts[2]
+        if self.view == "bgp" and parts[:2] in (["ipv4-family", "vpn-instance"], ["ipv6-family", "vpn-instance"]):
+            fam = "ipv6" if parts[0] == "ipv6-family" else "ipv4"
+            try:
+                self.node.bgp_vpn_af(parts[2], fam)
+            except ValueError as exc:
+                return f"Error: {exc}"
+            self.ctx["bgp_af"] = ("vpn6-" if fam == "ipv6" else "vpn-") + parts[2]
             self.stack.append("bgp-af")
             return ""
         if self.view == "bgp" and parts[:2] == ["undo", "peer"] and len(parts) > 3:
@@ -1231,19 +1250,32 @@ class Shell:
             self.ctx["vrf"] = b[2]
             self.stack.append("vpn")
             return ""
-        if v in ("vpn", "vpn-af") and b[0] == "ipv4-family" and not undo:
+        if v in ("vpn", "vpn-af") and b[0] in ("ipv4-family", "ipv6-family") and not undo:
+            fam = "ipv6" if b[0] == "ipv6-family" else "ipv4"
+            n.vpn_af_enable(self.ctx["vrf"], fam)
+            if v == "vpn-af":
+                self.stack.pop()
+            self.ctx["vpn_af"] = fam
             self.stack.append("vpn-af")
             return ""
-        if v in ("vpn", "vpn-af") and b[0] == "route-distinguisher" and len(b) >= 2:
-            n.vpn_rd(self.ctx["vrf"], "" if undo else b[1])
+        if v == "vpn" and b[0] == "ipv6-family" and undo:
+            vv = n._vrf(self.ctx["vrf"])
+            if (n.bgp or {}).get("vpn6", {}).get(self.ctx["vrf"]):
+                return f"Error: 先删除 BGP 下的 ipv6-family vpn-instance {self.ctx['vrf']}"
+            vv.pop("af6", None)
+            n._apply_bgp_vrf(self.ctx["vrf"])
+            return ""
+        vaf = self.ctx.get("vpn_af", "ipv4") if v == "vpn-af" else "ipv4"
+        if v in ("vpn", "vpn-af") and b[0] == "route-distinguisher" and (len(b) >= 2 or undo):
+            n.vpn_rd(self.ctx["vrf"], "" if undo else b[1], vaf)
             return ""
         if v in ("vpn", "vpn-af") and b[0] == "vpn-target" and len(b) >= 2:
             rts = [x for x in b[1:] if ":" in x]
             direction = next((x for x in b[1:] if x in ("both", "export-extcommunity", "import-extcommunity")), "both")
-            n.vpn_target(self.ctx["vrf"], rts, direction, evpn="evpn" in b)
+            n.vpn_target(self.ctx["vrf"], rts, direction, evpn="evpn" in b, af=vaf, undo=undo)
             return ""
         if v == "vpn-af" and b[:2] == ["import", "route-policy"] and len(b) >= 3:
-            n.vpn_import_policy(self.ctx["vrf"], "" if undo else b[2])
+            n.vpn_import_policy(self.ctx["vrf"], "" if undo else b[2], vaf)
             return ""
         # ---- 接口
         if v == "interface" and b[:3] == ["ip", "binding", "vpn-instance"] and len(b) >= 4:
@@ -1317,26 +1349,30 @@ class Shell:
             return ""
         if v == "bgp-evpn" and b[0] == "peer" and "advertise" in b and "encap-type" in b:
             return ""  # SRv6 封装由 VPN 实例的 segment-routing ipv6 ... evpn 决定
-        vrf = (self.ctx.get("bgp_af") or "")[4:] if (self.ctx.get("bgp_af") or "").startswith("vpn-") else ""
+        baf = self.ctx.get("bgp_af") or ""
+        fam = "ipv6" if baf.startswith("vpn6-") else "ipv4"
+        vrf = baf.split("-", 1)[1] if baf.startswith(("vpn-", "vpn6-")) else ""
         if v == "bgp-af" and vrf:
             if b[0] == "import-route" and len(b) >= 2:
                 if undo:
-                    n.bgp_vpn_set(vrf, undo_import=b[1])
+                    n.bgp_vpn_set(vrf, fam, undo_import=b[1])
                 else:
-                    n.bgp_vpn_set(vrf, imports=[b[1]])
+                    n.bgp_vpn_set(vrf, fam, imports=[b[1]])
                 return ""
             if b[:2] == ["advertise", "l2vpn"]:
-                n.bgp_vpn_set(vrf, advertise_evpn=not undo)
+                n.bgp_vpn_set(vrf, fam, advertise_evpn=not undo)
                 return ""
             if b[:3] == ["segment-routing", "ipv6", "locator"] and len(b) >= 4:
-                n.bgp_vpn_set(vrf, locator="" if undo else b[3])
+                n.bgp_vpn_set(vrf, fam, locator="" if undo else b[3])
                 return ""
             if b[:3] == ["segment-routing", "ipv6", "best-effort"]:
-                n.bgp_vpn_set(vrf, be=not undo)
+                n.bgp_vpn_set(vrf, fam, be=not undo)
                 return ""
             if b[:3] == ["segment-routing", "ipv6", "traffic-engineer"]:
-                n.bgp_vpn_set(vrf, te=not undo)
+                n.bgp_vpn_set(vrf, fam, te=not undo)
                 return ""
+            if b[0] == "network" and len(b) >= 2:
+                return "Error: VPN 实例地址族里请用 import-route 引入路由"
         # ---- route-policy（颜色）
         if v == "system" and b[0] == "route-policy" and len(b) >= 4 and not undo:
             rp = n.route_policies.setdefault(b[1], {"nodes": {}, "color": 0})
@@ -1595,6 +1631,12 @@ class Shell:
             return hwdisplay.isis_peer(n, False)
         if what.startswith("bfd"):
             return hwdisplay.bfd_session(n, "verbose" in what)
+        if what.startswith(("acl", "traffic-filter")):
+            from . import acl as _acl
+
+            got = _acl.display(n, what.split())
+            if got is not None:
+                return got
         if what.startswith("acl"):
             lines = []
             for acl, rules in n.engine.acls.items():

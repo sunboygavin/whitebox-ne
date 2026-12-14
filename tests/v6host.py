@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """最小 IPv6 主机（纯用户态，原始以太帧收发）：内核没有 IPv6 时也能当组网里的 IPv6 主机。
 
-只用标准库：AF_PACKET 收发以太帧，自己组 IPv6/ICMPv6（邻居请求/通告、回显请求/应答），自己算校验和。
+只用标准库：AF_PACKET 收发以太帧，自己组 IPv6/ICMPv6（邻居请求/通告、回显请求/应答、UDP 端口不可达），自己算校验和。
 
   # 当一台“在线主机”：应答发给 ADDR 的邻居请求和 ping
   ip netns exec h2 python3 tests/v6host.py serve --dev h2i --ip 2001:db8:2::10 [--seconds 600]
@@ -111,6 +111,12 @@ class Host:
         ip = frame[14:]
         nh, hlim = ip[6], ip[7]
         src, dst = ip[8:24], ip[24:40]
+        if nh == 17 and dst == self.ip:
+            # 像真实主机一样：UDP 没有监听端口时回端口不可达（tracert 靠它判断到达目的）
+            orig = ip[:40 + struct.unpack("!H", ip[4:6])[0]][:1232]
+            unr = struct.pack("!BBHI", 1, 4, 0, 0) + orig
+            self.send(eth(smac, self.mac, ip6(self.ip, src, icmp6(self.ip, src, unr))))
+            return None
         if nh != 58:
             return None
         body = ip[40:40 + struct.unpack("!H", ip[4:6])[0]]

@@ -222,6 +222,103 @@ class IsisV6UndoTest(_Base):
         self.assertNotIn("isis", blk)
 
 
+class AclTrafficFilterTest(_Base):
+    def test_acl_v4_v6_and_traffic_filter(self):
+        self.ok("system-view", "acl number 3000", "rule 5 permit tcp source 10.1.0.0 0.0.0.255 destination-port eq 80",
+                "rule deny ip", "quit",
+                "acl ipv6 number 3000", "description v6-in", "rule 5 deny icmpv6 source 2001:db8:1::/64",
+                "rule 10 permit tcp source 2001:db8:1:: 64 destination-port range 1000 2000", "quit",
+                "interface GE0/0/1", "traffic-filter inbound acl 3000", "traffic-filter inbound acl ipv6 3000", "quit")
+        c = self.cfg()
+        self.assertIn("acl number 3000", c)
+        self.assertIn(" rule 5 permit tcp source 10.1.0.0 0.0.0.255 destination-port eq 80", c)
+        self.assertIn(" rule 10 deny ip", c)  # 自动编号按步长 5
+        self.assertIn("acl ipv6 number 3000", c)
+        self.assertIn(" rule 5 deny icmpv6 source 2001:db8:1::/64", c)
+        self.assertIn(" traffic-filter inbound acl 3000", c)
+        self.assertIn(" traffic-filter inbound acl ipv6 3000", c)
+        v = self.vpp()
+        acl_cmds = [x for x in v if x.startswith("set acl-plugin acl ")]
+        self.assertTrue(acl_cmds)
+        last = acl_cmds[-1]
+        self.assertIn("permit src 10.1.0.0/24 dst 0.0.0.0/0 proto 6 sport 0-65535 dport 80-80", last)
+        self.assertIn("deny src 0.0.0.0/0 dst 0.0.0.0/0", last)
+        self.assertIn("deny src 2001:db8:1::/64 dst ::/0 proto 58", last)
+        self.assertIn("permit src ::/0 dst ::/0", last)  # IPv6 未命中放行
+        self.assertTrue(any(x.startswith("set acl-plugin interface host-ge001 input acl") for x in v), v)
+        out = self.sh.execute("display acl ipv6 3000")
+        self.assertIn("Advanced IPv6 ACL 3000", out)
+        self.assertIn("GE0/0/1 inbound", out)
+        out = self.sh.execute("display traffic-filter applied-record")
+        self.assertIn("acl ipv6 3000", out)
+        self.ok("interface GE0/0/1", "undo traffic-filter inbound acl ipv6 3000",
+                "undo traffic-filter inbound", "quit")
+        self.assertNotIn("traffic-filter", self.cfg())
+
+    def test_acl_errors(self):
+        out = self.run_("system-view", "acl 2000", "rule permit tcp destination-port eq 80")
+        self.assertIn("基本 ACL", out)
+        out = self.run_("rule permit source 2001:db8::1")
+        self.assertIn("IPv6", out)
+        out = self.run_("quit", "acl ipv6 3001", "rule permit icmp")
+        self.assertIn("icmpv6", out)
+        out = self.run_("rule permit tcp source 10.0.0.0 0.255.0.255")
+        self.assertIn("Error", out)
+        out = self.run_("undo rule 99")
+        self.assertIn("不存在", out)
+
+
+class Vrrp6Test(_Base):
+    def test_vrrp6(self):
+        out = self.run_("system-view", "interface GE0/0/1", "vrrp6 vrid 1 virtual-ip 2001:db8:1::100")
+        self.assertIn("Error", out)  # 接口没有 IPv6
+        self.ok("ipv6 enable", "ipv6 address 2001:db8:1::2 64")
+        out = self.run_("vrrp6 vrid 1 virtual-ip 2001:db8:1::100")
+        self.assertIn("链路本地", out)
+        self.ok("vrrp6 vrid 1 virtual-ip FE80::1 link-local", "vrrp6 vrid 1 virtual-ip 2001:db8:1::100",
+                "vrrp6 vrid 1 priority 120", "vrrp6 vrid 1 timer advertise 50", "quit")
+        v = self.vpp()
+        self.assertTrue(any("vrrp vr add host-ge001 vr_id 1 ipv6 priority 120 interval 50 accept_mode fe80::1 2001:db8:1::100"
+                            in x for x in v), v)
+        self.assertTrue(any(x == "vrrp proto start host-ge001 vr_id 1 ipv6" for x in v))
+        c = self.cfg()
+        self.assertIn(" vrrp6 vrid 1 virtual-ip FE80::1 link-local", c)
+        self.assertIn(" vrrp6 vrid 1 virtual-ip 2001:DB8:1::100", c)
+        self.assertIn(" vrrp6 vrid 1 timer advertise 50", c)
+        out = self.run_("interface GE0/0/1", "vrrp6 vrid 1 virtual-ip 2001:db8:9::1")
+        self.assertIn("不在接口网段", out)
+        out = self.run_("undo vrrp6 vrid 1 virtual-ip FE80::1")
+        self.assertIn("先删除全局虚地址", out)
+        self.ok("undo vrrp6 vrid 1")
+        self.assertNotIn("vrrp6", self.cfg())
+
+
+class Ipv6VpnTest(_Base):
+    def test_vpn_ipv6_family_and_bgp(self):
+        self.ok("system-view", "segment-routing ipv6", "encapsulation source-address 2001:db8:ff::1",
+                "locator MAIN ipv6-prefix 2001:db8:a:: 64 static 16", "quit", "quit",
+                "ip vpn-instance vpn1", "ipv4-family", "route-distinguisher 1.1.1.1:1", "vpn-target 100:1 both evpn",
+                "quit", "ipv6-family", "vpn-target 100:6 both evpn", "quit", "quit",
+                "bgp 100", "router-id 1.1.1.1", "ipv6-family vpn-instance vpn1")
+        self.assertEqual(self.sh.prompt(), "[CPE-RT-bgp-6-vpn1]")
+        self.ok("import-route direct", "advertise l2vpn evpn", "segment-routing ipv6 locator MAIN evpn",
+                "segment-routing ipv6 best-effort evpn", "quit", "quit")
+        f = "\n".join(self.frr())
+        self.assertIn("address-family ipv6 unicast", f)
+        self.assertIn("advertise ipv6 unicast", f)
+        self.assertIn("route-target import 100:6", f)   # 两个地址族的 RT 合并到 VRF
+        self.assertIn("route-target import 100:1", f)
+        c = self.cfg()
+        self.assertIn(" ipv6-family\n  vpn-target 100:6 both evpn", c)
+        self.assertIn(" ipv6-family vpn-instance vpn1\n  import-route direct\n  advertise l2vpn evpn", c)
+
+    def test_ipv6_family_required(self):
+        out = self.run_("system-view", "ip vpn-instance v2", "ipv4-family", "quit", "quit", "bgp 100",
+                        "ipv6-family vpn-instance v2")
+        self.assertIn("ipv6-family", out)
+        self.assertIn("Error", out)
+
+
 class CliMiscTest(_Base):
     def test_exit_sentinel_not_leaked(self):
         out = self.sh.run_lines(["system-view", "quit", "quit"])

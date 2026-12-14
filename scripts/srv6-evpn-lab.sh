@@ -19,6 +19,8 @@ cleanup() {
   for n in pe1 p1 pe2; do "$ROOT/scripts/stop-ne.sh" "$n" >/dev/null 2>&1; rm -rf "/var/lib/whitebox/$n" "/var/log/whitebox/$n"; done
   ip netns del ce1 2>/dev/null; ip netns del ce2 2>/dev/null
   ip link del lbr1 2>/dev/null; ip link del lbr2 2>/dev/null
+  # 上一轮异常结束或热重启留下的宿主机侧端口：同名口在就会让新网元的端口移不出来
+  for x in ge000a ge001a ge000p ge001p ge000b ge001b; do ip link del "$x" 2>/dev/null; done
 }
 cleanup
 [[ "${1:-}" == "--clean" ]] && exit 0

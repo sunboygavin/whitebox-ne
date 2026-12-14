@@ -50,7 +50,9 @@ BGP 是 TCP，不能靠逐包转发让 FRR 自己当 TCP 栈。bgpd 的 TCP 会�
 | `src/ge_ne/frrmap.py`、`src/ge_ne/data/frr_cli.json`、`tools/gen_frr_cli.py` | FRR 全量命令的华为化（见《华为命令参考》第二章） |
 | `scripts/srv6-evpn-lab.sh`、`scripts/srv6-evpn-2vm.sh`、`scripts/lib-srv6-evpn.sh` | L3EVPN over SRv6 组网测试（单机三网元 / 两台虚机） |
 | `scripts/cross-build-arm64.sh`、`scripts/pack-offline.sh`、`scripts/install-offline.sh` | arm64 交叉编译、按架构打离线包、离线安装（host / docker） |
-| `src/cpbridge/shim/cpb_shim.c` | 协议进程 socket 接管；另含 bgpd 用的 `ppoll→poll`、`__read_chk`、TCP 软选项兼容 |
+| `src/cpbridge/shim/cpb_shim.c` | 协议进程 socket 接管；另含 bgpd 用的 `ppoll→poll`（带退避睡眠，避免 VCL 忙轮询空转，`CPB_SHIM_POLL_MAX_US` 调上限）、`__read_chk`、TCP 软选项兼容 |
+| `src/cpbridge/vpp_plugin/icmpvrf.c` | 解封装进入 VPN 的报文跳数超时 / 需要分片时，ICMP 差错改在 VPN 表里转发（VPN 内 tracert 中间 PE 可见） |
+| `src/ge_ne/inband.py` | 带内管理：VCL 中继进程（`ssh server-source` 的业务面监听、`stelnet -i/-vpn-instance` 的业务面建连），VPN 用绑定 VPN 表的 VPP 应用命名空间 |
 | `scripts/build-cpbridge.sh` | 编译安装全部组件（FRR 源码 + 补丁、模块、shim、插件） |
 | `scripts/cpbridge-lab.sh` | 双网元联调与验收 |
 | `src/ge_ne/startup.py` | 合一模式启动编排：VPP 配置、控制面 netns、各进程的模块与预加载 |

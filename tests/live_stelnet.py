@@ -109,6 +109,7 @@ def main():
     ap.add_argument("--data-ip", default="", help="--src-intf 方向上 B 的业务地址")
     ap.add_argument("--vpn", default="")
     ap.add_argument("--vpn-ip", default="", help="B 在 --vpn 里的地址")
+    ap.add_argument("--data-ip6", default="", help="--src-intf 方向上 B 的业务 IPv6 地址（stelnet ipv6 -i）")
     ap.add_argument("--cleanup", action="store_true")
     args = ap.parse_args()
     args.pw = os.environ.get("NE_PW", "")
@@ -181,7 +182,7 @@ def main():
 
     if args.src_intf and args.data_ip:
         print("== 6a. -i 业务接口作源")
-        t.send(f"stelnet -i {args.src_intf} {args.data_ip}\r")
+        t.send(f"stelnet -i {args.src_intf} {args.data_ip}{args.port_suffix}\r")
         t.until(r"username:")
         t.send(args.user + "\r")
         out = t.until(r"Enter password:|Continue to access|Error:[^\r\n]*", 30)
@@ -198,6 +199,25 @@ def main():
             t.until(r"was closed[\s\S]*<[^>\r\n]+>", 30)
         else:
             bad("经业务接口登录 B", out)
+    if args.src_intf and args.data_ip6:
+        print("== 6c. stelnet ipv6 -i 业务接口作源")
+        t.send(f"stelnet ipv6 -i {args.src_intf} {args.data_ip6}{args.port_suffix}\r")
+        t.until(r"username:")
+        t.send(args.user + "\r")
+        out = t.until(r"Enter password:|Continue to access|Error:[^\r\n]*", 30)
+        if "Continue" in out:
+            t.send("y\r")
+            t.until(r"\[Y/N\]:")
+            t.send("n\r")
+            out = t.until(r"Enter password:|Error:[^\r\n]*", 30)
+        if "Enter password" in out:
+            t.send(args.pw + "\r")
+            out = t.until(r"<[^>\r\n]+>\s*$", 30)
+            check(out.strip().splitlines()[-1] != a_name, "经业务接口 IPv6 登录 B", out)
+            t.send("quit\r")
+            t.until(r"was closed[\s\S]*<[^>\r\n]+>", 30)
+        else:
+            bad("经业务接口 IPv6 登录 B", out)
     if args.vpn and args.vpn_ip:
         print("== 6b. -vpn-instance")
         t.send(f"stelnet {args.vpn_ip}{args.port_suffix} -vpn-instance {args.vpn}\r")
