@@ -28,7 +28,7 @@ REBOOT_REQUEST = {"pending": False, "why": ""}
 
 BOOTING = ("starting", "restoring", "rebooting", "restarting")
 TEXT = {
-    "starting": "正在启动（拉起转发面与路由协议进程）",
+    "starting": "正在启动",
     "restoring": "正在恢复配置",
     "ready": "运行中",
     "rebooting": "正在重启",

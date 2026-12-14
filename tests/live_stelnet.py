@@ -86,7 +86,7 @@ class Term:
 def jump(t, args, extra="", first=False, password=None):
     """在 A 上 stelnet 到 B，返回到 B 的提示符为止的屏幕输出"""
     host = args.ne2
-    t.send(f"stelnet {extra}{host}\r")
+    t.send(f"stelnet {extra}{host}{args.port_suffix}\r")
     out = t.until(r"username:")
     t.send(args.user + "\r")
     if first:
@@ -112,6 +112,7 @@ def main():
     ap.add_argument("--cleanup", action="store_true")
     args = ap.parse_args()
     args.pw = os.environ.get("NE_PW", "")
+    args.port_suffix = f" {args.port}" if args.port != 22 else ""  # 两台网元 SSH 端口相同（--port）
     if not args.pw:
         sys.exit("请用环境变量 NE_PW 给出 SSH 口令")
 
@@ -126,7 +127,8 @@ def main():
             errs += 1
         except (paramiko.SSHException, EOFError, OSError):
             break
-    check(not tr.is_active() or errs <= 3, "口令错 3 次后连接被断开", f"错误次数 {errs}，连接仍在={tr.is_active()}")
+    time.sleep(1.0)  # 错满 3 次后网元不再验口令、0.3 秒内断开：客户端连发的第 4 次会先收到失败，稍等再看连接
+    check(not tr.is_active(), "口令错 3 次后连接被断开", f"错误次数 {errs}，连接仍在={tr.is_active()}")
     tr.close()
 
     print("== 2. 首次 stelnet 到 B")
@@ -155,7 +157,7 @@ def main():
     check(out.strip().splitlines()[-1] == a_name, "quit 后回到 A 的提示符", out)
 
     print("== 4. 第二次连接不再问公钥")
-    t.send(f"stelnet {args.ne2}\r")
+    t.send(f"stelnet {args.ne2}{args.port_suffix}\r")
     t.until(r"username:")
     t.send(args.user + "\r")
     out = t.until(r"Enter password:|Continue to access", 30)
@@ -168,7 +170,7 @@ def main():
     check(args.ne2 in out, "display ssh server-info 里有 B", out)
 
     print("== 5. 对 B 口令错 3 次")
-    t.send(f"stelnet {args.ne2}\r")
+    t.send(f"stelnet {args.ne2}{args.port_suffix}\r")
     t.until(r"username:")
     t.send(args.user + "\r")
     for _ in range(3):
@@ -198,7 +200,7 @@ def main():
             bad("经业务接口登录 B", out)
     if args.vpn and args.vpn_ip:
         print("== 6b. -vpn-instance")
-        t.send(f"stelnet {args.vpn_ip} -vpn-instance {args.vpn}\r")
+        t.send(f"stelnet {args.vpn_ip}{args.port_suffix} -vpn-instance {args.vpn}\r")
         t.until(r"username:")
         t.send(args.user + "\r")
         out = t.until(r"Enter password:|Continue to access|Error:[^\r\n]*", 30)

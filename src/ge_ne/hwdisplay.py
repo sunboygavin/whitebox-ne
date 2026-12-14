@@ -855,25 +855,56 @@ def ip_interface(node, name: str) -> str:
 
 
 def ipv6_interface(node, name: str) -> str:
+    """display ipv6 interface：链路本地地址、加入的组播组取自转发面，ND/RA 参数取自配置"""
+    from . import ipv6nd
+
     st = node.ifs[name]
     o = vpp_ifs(node).get(name, {})
-    mac = o.get("mac", "")
-    ll = ""
-    if mac:
-        h = mac.split(":")
+    raw = ""
+    vif = st.get("vpp") or ""
+    if not vif:
+        try:
+            from .ports import parse_interface
+
+            vif = node.spec_for(name)["vpp"] if hasattr(node, "spec_for") else parse_interface(name).get("vpp", "")
+        except Exception:  # noqa: BLE001
+            vif = ""
+    if vif:
+        raw = node.backend.vpp(f"show ip6 interface {vif}") or ""
+    lls, groups, sect = [], [], ""
+    for line in raw.splitlines():
+        t = line.strip()
+        if t.startswith("Link-local"):
+            sect = "ll"
+        elif t.startswith("Joined group"):
+            sect = "grp"
+        elif t.startswith("Global unicast"):
+            sect = "glb"
+        elif t and ":" in t and " " not in t:
+            if sect == "ll":
+                lls.append(t.split("/")[0])
+            elif sect == "grp":
+                groups.append(t.upper())
+        elif t:
+            sect = ""
+    enabled = bool(st.get("ipv6") or st.get("ipv6_enable") or lls)
+    if not lls and o.get("mac") and enabled:
+        h = o["mac"].split(":")
         b0 = int(h[0], 16) ^ 2
-        ll = str(ipaddress.IPv6Address(f"fe80::{b0:02x}{h[1]}:{h[2]}ff:fe{h[3]}:{h[4]}{h[5]}"))
-    lines = [f"{name} current state : {'UP' if o.get('oper') == 'up' or st.get('kind') == 'loopback' else 'DOWN'}",
-             f"IPv6 protocol current state : {'UP' if st.get('ipv6') else 'DOWN'}",
-             f"IPv6 is {'enabled' if st.get('ipv6') else 'disabled'}, link-local address is {ll or '-'}",
+        lls = [str(ipaddress.IPv6Address(f"fe80::{b0:02x}{h[1]}:{h[2]}ff:fe{h[3]}:{h[4]}{h[5]}"))]
+    up = o.get("oper") == "up" or st.get("kind") == "loopback"
+    lines = [f"{name} current state : {'UP' if up else 'DOWN'}",
+             f"IPv6 protocol current state : {'UP' if enabled and up else 'DOWN'}",
+             f"IPv6 is {'enabled' if enabled else 'disabled'}, link-local address is {(lls[0].upper() if lls else '-')}",
              "  Global unicast address(es):"]
     if st.get("ipv6"):
         net = ipaddress.ip_interface(st["ipv6"]).network
-        lines.append(f"    {st['ipv6'].split('/')[0]}, subnet is {net}")
-    lines += ["  Joined group address(es):", "    FF02::1:FF00:1", "    FF02::2", "    FF02::1",
-              f"  MTU is {st.get('mtu') or o.get('l3mtu') or 1500} bytes",
-              "  ND DAD is enabled, number of DAD attempts: 1", "  ND reachable time is 30000 milliseconds",
-              "  ND retransmit interval is 1000 milliseconds", "  Hosts use stateless autoconfig for addresses"]
+        lines.append(f"    {st['ipv6'].split('/')[0].upper()}, subnet is {str(net).upper()}")
+    lines.append("  Joined group address(es):")
+    lines += [f"    {g}" for g in groups] or ["    -"]
+    lines.append(f"  MTU is {st.get('mtu') or o.get('l3mtu') or 1500} bytes")
+    if st.get("kind") != "loopback":
+        lines += ipv6nd.display_lines(node, name)
     return "\n".join(lines)
 
 
@@ -1126,6 +1157,12 @@ def handle(shell, what: str) -> str | None:
             return ospf_routing(n)
         if w in (["ospf"], ["ospf", "brief"]):
             return ospf_brief(n)
+        if w[:1] == ["ospfv3"]:
+            from .ospfv3 import display as _o3_display
+
+            r = _o3_display(n, w)
+            if r is not None:
+                return r
         if w[:2] == ["bfd", "session"] or w == ["bfd"]:
             return bfd_session(n, "verbose" in w)
         if w in (["ip", "vpn-instance"], ["ip", "vpn-instance", "verbose"]):

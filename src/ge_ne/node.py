@@ -59,6 +59,7 @@ class Node(Srv6EvpnMixin):
         self.ifs: dict[str, dict] = {}
         self.routes: list[dict] = []
         self.ospf: dict | None = None
+        self.ospfv3: dict | None = None
         self.bgp: dict | None = None
         self.isis: dict | None = None
         self.rip: dict | None = None
@@ -106,6 +107,7 @@ class Node(Srv6EvpnMixin):
             "ifs": self.ifs,
             "routes": self.routes,
             "ospf": self.ospf,
+            "ospfv3": self.ospfv3,
             "bgp": self.bgp,
             "isis": self.isis,
             "rip": self.rip,
@@ -423,8 +425,12 @@ class Node(Srv6EvpnMixin):
             self.undo_ipv6(spec)
         self.ifs[spec["huawei"]]["ipv6"] = cidr
         if self.cpbridge:
-            # VPP 侧的 IPv6 启用与链路本地地址由 zebra_vpp 在接口上报时完成
+            from . import ipv6nd
+
+            # 先在转发面打开接口 IPv6 并按配置设 RA（缺省不发），再由 zebra 加地址；否则转发面缺省会周期发不带前缀的 RA
+            ipv6nd.apply(self, spec)
             self.backend.frr_set(self.if_frr_ctx(spec), f"ipv6 address {cidr}", "exit")
+            ipv6nd.apply(self, spec)
             self.note(f"set {spec['huawei']} ipv6 {cidr}")
             return
         self.backend.ip("-6", "addr", "replace", cidr, "dev", spec["linux"])
@@ -630,15 +636,16 @@ class Node(Srv6EvpnMixin):
         self.bgp["peers"] = [p for p in self.bgp["peers"] if p["ip"] != ip]
         self.backend.frr_set(f"router bgp {self.bgp['asn']}", f"no neighbor {ip}", "exit")
 
-    def bgp_peer_attr(self, ip: str, line: str) -> None:
-        """peer 的附属属性，直接映射到 FRR neighbor 子命令"""
+    def bgp_peer_attr(self, ip: str, line: str, store: str | None = None) -> None:
+        """peer 的附属属性，直接映射到 FRR neighbor 子命令。store：存进配置的写法（口令存密文）"""
         if self.bgp is None:
             raise ValueError("先配置 bgp <as>")
+        keep = store or line
+        head = keep.split()[0]
         for p in self.bgp["peers"]:
             if p["ip"] == ip:
-                p.setdefault("attrs", [])
-                if line not in p["attrs"]:
-                    p["attrs"].append(line)
+                # 同一属性再次下发是改值：description、口令、计时器等只留一份
+                p["attrs"] = [a for a in p.get("attrs") or [] if a.split()[0] != head] + [keep]
         self.backend.frr_set(f"router bgp {self.bgp['asn']}", f"neighbor {ip} {line}", "exit")
 
     def ospf_import(self, proto: str, undo: bool = False) -> None:
@@ -807,10 +814,26 @@ class Node(Srv6EvpnMixin):
         if spec["huawei"] not in self.isis["interfaces"]:
             self.isis["interfaces"].append(spec["huawei"])
         lines = [self.if_frr_ctx(spec), f"ip router isis {pid}"]
-        if self.profile.on("isisv6"):
+        if self.profile.on("isisv6") and not self.ifs.get(spec["huawei"], {}).get("isis_v6_off"):
             lines.append(f"ipv6 router isis {pid}")
         lines.append("exit")
         self.backend.frr_set(*lines)
+
+    def spec_of(self, name: str) -> dict:
+        spec = parse_interface(name)
+        st = self.ifs.get(spec["huawei"]) or {}
+        return {**spec, "vpp": st.get("vpp", spec["vpp"])}
+
+    def isis_disable_if(self, spec: dict) -> None:
+        """undo isis enable：接口退出 IS-IS（IPv4、IPv6 都停），配置里不再显示"""
+        self.require("isis")
+        if self.isis is None:
+            return
+        pid = self.isis["id"]
+        for key in ("interfaces", "ipv6_interfaces"):
+            if spec["huawei"] in (self.isis.get(key) or []):
+                self.isis[key].remove(spec["huawei"])
+        self.backend.frr_set(self.if_frr_ctx(spec), f"no ip router isis {pid}", f"no ipv6 router isis {pid}", "exit")
 
     def set_rip(self, pid: str, network: str) -> None:
         self.require("rip")
@@ -1183,7 +1206,7 @@ class Node(Srv6EvpnMixin):
                 lines.append(f" dot1q termination vid {st['dot1q']}")
             if st.get("vrf"):
                 lines.append(f" ip binding vpn-instance {st['vrf']}")
-            if st.get("ipv6"):
+            if st.get("ipv6") or st.get("ipv6_enable"):
                 lines.append(" ipv6 enable")
             if st.get("ipv4"):
                 addr, plen = st["ipv4"].split("/")
@@ -1194,6 +1217,11 @@ class Node(Srv6EvpnMixin):
             if st.get("ipv6"):
                 a6, l6 = st["ipv6"].split("/")
                 lines.append(f" ipv6 address {a6} {l6}")
+            from .ipv6nd import config_lines as _nd_lines
+            from .ospfv3 import interface_lines as _o3_if
+
+            lines.extend(_nd_lines(st))
+            lines.extend(_o3_if(self, st))
             if st.get("kind") == "tunnel":
                 from .ipsec import interface_lines
 
@@ -1222,12 +1250,28 @@ class Node(Srv6EvpnMixin):
             for peer in self.bgp["peers"]:
                 if peer.get("connect_interface"):
                     lines.append(f" peer {peer['ip']} connect-interface {peer['connect_interface']}")
-            if self.bgp.get("networks") or self.bgp.get("imports"):
-                lines.append(" ipv4-family unicast")
-                for cidr in self.bgp.get("networks") or []:
-                    lines.append(f"  network {cidr}")
-                for imp in self.bgp.get("imports") or []:
-                    lines.append(f"  import-route {imp.split(':', 1)[1]}")
+                for a in peer.get("attrs") or []:
+                    hw = _bgp_attr_hw(self, a)
+                    if hw:
+                        lines.append(f" peer {peer['ip']} {hw}")
+            af_peers = self.bgp.get("af_peers") or {}
+            for fam in ("ipv4", "ipv6"):
+                nets = [c for c in self.bgp.get("networks") or [] if (":" in c) == (fam == "ipv6")]
+                imps = [i.split(":", 1)[1] for i in self.bgp.get("imports") or [] if i.split(":", 1)[0] == fam]
+                peers_on = af_peers.get(fam) or []
+                if not (nets or imps or peers_on):
+                    continue
+                lines.append(f" {fam}-family unicast")
+                for imp in imps:
+                    lines.append(f"  import-route {imp}")
+                for cidr in nets:
+                    net = ipaddress.ip_network(cidr, strict=False)
+                    if fam == "ipv6":
+                        lines.append(f"  network {net.network_address} {net.prefixlen}")
+                    else:
+                        lines.append(f"  network {net.network_address} {net.netmask}")
+                for pe in peers_on:
+                    lines.append(f"  peer {pe} enable")
             if self.bgp.get("evpn_peers"):
                 lines.append(" l2vpn-family evpn")
                 for peer in self.bgp["evpn_peers"]:
@@ -1259,6 +1303,9 @@ class Node(Srv6EvpnMixin):
                     net = ipaddress.ip_network(c, strict=False)
                     lines.append(f"  network {net.network_address} {net.hostmask}")
             lines.append("#")
+        from .ospfv3 import config_lines as _o3_lines
+
+        lines.extend(_o3_lines(self))
         from .static import config_line as _route_line
 
         for r in self.routes:
@@ -1458,3 +1505,21 @@ def is_error(text: str | None) -> bool:
     """命令回显是否为错误。华为式报错先打一行 ^ 定位再打 Error:，所以不能只看开头。"""
     t = (text or "").lstrip(" \t\r\n^")
     return t.startswith("Error") or "\nError:" in (text or "")
+
+
+def _bgp_attr_hw(node, a: str) -> str:
+    """BGP peer 属性（存的是 FRR 写法）→ 华为写法；口令只显示密文"""
+    w = a.split()
+    if w[0] == "description":
+        return "description " + " ".join(w[1:])
+    if w[0] == "ebgp-multihop":
+        return "ebgp-max-hop" + (f" {w[1]}" if len(w) > 1 else "")
+    if w[0] == "timers" and len(w) >= 3:
+        return f"timer keepalive {w[1]} hold {w[2]}"
+    if w[0] == "password" and len(w) >= 2:
+        from .oam import encrypt, is_cipher
+
+        return f"password cipher {w[1] if is_cipher(w[1]) else encrypt(node.root, w[1])}"
+    if w[0] == "update-source":
+        return ""  # 由 connect-interface 显示
+    return ""

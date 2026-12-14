@@ -79,7 +79,7 @@ BGP 是 TCP，不能靠逐包转发让 FRR 自己当 TCP 栈。bgpd 的 TCP 会�
 3. FRR 全部进程放进 `<名称>-cp` netns，以前台方式由 supervisor 托管：
    - `zebra -M vpp`，环境变量 `CPB_SOCKET`、`VPP_API_SOCKET`
    - `ospfd/isisd/bfdd/ripd`：`LD_PRELOAD=/usr/lib/frr/libcpb_shim.so`
-   - `bgpd -P 0 -l 0.0.0.0`：`LD_PRELOAD="libcpb_shim.so libvcl_ldpreload.so"`、`VCL_CONFIG`（只开 `app-scope-global`，本地作用域会把连对端 179 的连接匹配到本机监听上）、`LDP_SID_BIT=12`、`CPB_SHIM_PPOLL_TO_POLL=1`、`CPB_SHIM_TCP_SOFTOPTS=1`
+   - `bgpd -P 0 -l 0.0.0.0 -l ::`（IPv4、IPv6 都监听，BGP4+ 邻居才能被动建立）：`LD_PRELOAD="libcpb_shim.so libvcl_ldpreload.so"`、`VCL_CONFIG`（只开 `app-scope-global`，本地作用域会把连对端 179 的连接匹配到本机监听上）、`LDP_SID_BIT=12`、`CPB_SHIM_PPOLL_TO_POLL=1`、`CPB_SHIM_TCP_SOFTOPTS=1`
 4. 等 zebra 收到 VPP 上报的全部 GE 口后再回放华为命令配置。
 
 排障命令：

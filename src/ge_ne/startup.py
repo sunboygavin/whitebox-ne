@@ -32,7 +32,15 @@ FRR_DAEMONS_MINIMAL = ["zebra", "staticd", "bgpd"]
 def _frr_daemons() -> list[str]:
     if os.environ.get("NE_FRR_MINIMAL") == "1":
         return list(FRR_DAEMONS_MINIMAL)
-    return list(FRR_DAEMONS)
+    out = list(FRR_DAEMONS)
+    try:
+        from .profile import load_profile
+
+        if load_profile(os.environ.get("NE_PROFILE", "routing")).on("ospfv3"):
+            out.insert(out.index("ospfd") + 1, "ospf6d")  # OSPFv3 打开时才拉起 ospf6d
+    except Exception:  # noqa: BLE001
+        pass
+    return out
 
 
 def _run(argv: list[str], check: bool = False) -> subprocess.CompletedProcess:
@@ -276,7 +284,8 @@ def _start_frr_cpbridge(name: str, log_dir: Path) -> list:
             # FRR 默认按 ulimit -n 估算可用 FD，VCL 下 bgpd 打开的 FD 会超出该估算并触发
             # lib/thread.c 断言（SIGABRT）。显式放宽到 32768，不依赖宿主机 ulimit。
             # -P 0：不开 bgpd 的 TCP vty 端口（管理走 vtysh unix socket）
-            argv += ["-P", "0", "--limit-fds", "32768", "-l", "0.0.0.0"]
+            # -l：监听地址，IPv4 与 IPv6 各一个（只给 0.0.0.0 时 IPv6 对等体连不进来，BGP4+ 建不起来）
+            argv += ["-P", "0", "--limit-fds", "32768", "-l", "0.0.0.0", "-l", "::"]
             env.update({
                 "LD_PRELOAD": f"{SHIM_LIB} {VCL_LIB}",
                 "VCL_CONFIG": str(vcl),
@@ -569,7 +578,7 @@ def start(profile_name: str, name: str, foreground: bool) -> None:
     from . import lifecycle
 
     # 从这一刻起 necli / SSH / Web 看到的是“正在启动”，配置恢复完成前不放人登录（与真实设备一致）
-    lifecycle.mark(root, "starting", "拉起转发面")
+    lifecycle.mark(root, "starting", "拉起转发面与路由协议进程")
     if foreground:
         _install_reboot_handler()
     subprocess.run(["sysctl", "-w", "net.ipv4.ip_forward=1"], capture_output=True)

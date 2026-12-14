@@ -309,8 +309,17 @@ class Srv6EvpnMixin:
             "exit",
         )
 
-    def isis_ipv6_if(self, spec: dict, pid: str) -> None:
+    def isis_ipv6_if(self, spec: dict, pid: str, undo: bool = False) -> None:
         self.require("isis")
+        st = self.ifs.get(spec["huawei"], {})
+        if undo:
+            # undo isis ipv6 enable：只停 IPv6（IPv4 IS-IS 照常），以后 isis enable 也不再自动带 IPv6
+            self.backend.frr_set(self.if_frr_ctx(spec), f"no ipv6 router isis {pid}", "exit")
+            st["isis_v6_off"] = True
+            if self.isis is not None and spec["huawei"] in (self.isis.get("ipv6_interfaces") or []):
+                self.isis["ipv6_interfaces"].remove(spec["huawei"])
+            return
+        st.pop("isis_v6_off", None)
         self.backend.frr_set(self.if_frr_ctx(spec), f"ipv6 router isis {pid}", "exit")
         if self.isis is not None:
             v6 = self.isis.setdefault("ipv6_interfaces", [])

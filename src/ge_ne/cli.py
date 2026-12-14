@@ -72,6 +72,10 @@ class Shell:
             return f"[{name}-ospf-{self.ctx.get('ospf', '1')}]"
         if v == "ospf-area":
             return f"[{name}-ospf-{self.ctx.get('ospf', '1')}-area-{self.ctx.get('area')}]"
+        if v == "ospfv3":
+            return f"[{name}-ospfv3-{self.ctx.get('ospfv3', '1')}]"
+        if v == "ospfv3-area":
+            return f"[{name}-ospfv3-{self.ctx.get('ospfv3', '1')}-area-{self.ctx.get('ospfv3_area')}]"
         if v == "bgp":
             return f"[{name}-bgp]"
         if v == "bgp-af":
@@ -143,10 +147,10 @@ class Shell:
                 except Exception:  # noqa: BLE001
                     pass
             text = self.execute(line, source=source)
+            if text == "__EXIT__":
+                break  # 用户视图下 quit：结束，不把内部标记带给调用方
             if text:
                 out.append(text)
-            if text == "__EXIT__":
-                break
         return "\n".join(out)
 
     def execute(self, line: str, source: str = "cli") -> str:
@@ -682,6 +686,8 @@ class Shell:
             self.ctx["bgp_af"] = "vpn-" + parts[2]
             self.stack.append("bgp-af")
             return ""
+        if self.view == "bgp" and parts[:2] == ["undo", "peer"] and len(parts) > 3:
+            return self._bgp_peer_attr_undo(parts[2], parts[3])
         if self.view == "bgp" and parts[:2] == ["undo", "peer"]:
             self.node.undo_bgp_peer(parts[2])
             self.node.save()
@@ -707,9 +713,12 @@ class Shell:
             self.stack.append("ospf")
             self.node.save()
             return ""
-        if parts[0] == "ospfv3":
-            self.node.require("ospfv3")
-            return "OSPFv3 已启用"
+        if parts[0] == "ospfv3" or parts[:2] == ["undo", "ospfv3"] or self.view in ("ospfv3", "ospfv3-area"):
+            from . import ospfv3 as _o3
+
+            r = _o3.system(self, parts) if self.view == "system" else _o3.view(self, parts)
+            if r is not None:
+                return r
         if self.view == "ospf" and parts[0] == "area":
             self.ctx["area"] = parts[1]
             self.stack.append("ospf-area")
@@ -999,6 +1008,18 @@ class Shell:
 
     def _if_cmd(self, parts: list[str]) -> str:
         spec = self.ctx["spec"]
+        from . import ipv6nd
+
+        from . import ospfv3 as _o3
+
+        o3 = _o3.interface(self, spec, parts)
+        if o3 is not None:
+            return o3
+        nd_out = ipv6nd.command(self.node, spec, parts)
+        if nd_out is not None:
+            if not nd_out:
+                self.node.save()
+            return nd_out
         if parts[0] == "description":
             self.node.set_description(spec, " ".join(parts[1:]).strip('"'))
         elif parts[:2] == ["ip", "address"] and parts[2] != "dhcp-alloc":
@@ -1032,9 +1053,6 @@ class Shell:
             self.node.undo_ipv6(spec, cidr)
         elif parts == ["undo", "mtu"]:
             self.node.undo_mtu(spec)
-        elif parts == ["ipv6", "enable"]:
-            self.node.require("ipv6")
-            self.node.backend.vpp_ok(f"enable ip6 interface {spec['vpp']}")
         elif parts[0] == "ospf" and len(parts) >= 3:
             _remember_if_extra(self.node, spec, parts)
             sub = parts[1:]
@@ -1076,6 +1094,8 @@ class Shell:
             self.node.ifs[spec["huawei"]]["bandwidth"] = kbps
         elif parts[:2] == ["isis", "enable"]:
             self.node.isis_enable_if(spec, parts[2])
+        elif parts[:3] == ["undo", "isis", "enable"]:
+            self.node.isis_disable_if(spec)
         elif parts[:2] == ["dhcp", "select"]:
             self.node.require("dhcp")
             self.node.ifs[spec["huawei"]]["dhcp"] = "server"
@@ -1098,6 +1118,28 @@ class Shell:
         n.save()
         return ""
 
+    def _bgp_peer_attr_undo(self, ip: str, what: str) -> str:
+        n = self.node
+        if n.bgp is None:
+            return "Error: 先配置 bgp <as>"
+        peer = next((p for p in n.bgp.get("peers") or [] if p["ip"] == ip), None)
+        if peer is None:
+            return f"Error: 对等体 {ip} 不存在"
+        head = {"description": "description", "connect-interface": "update-source", "ebgp-max-hop": "ebgp-multihop",
+                "timer": "timers", "password": "password"}.get(what)
+        if head is None:
+            return f"Error: 无法识别的 peer 属性: {what}"
+        old = [a for a in peer.get("attrs") or [] if a.split()[0] == head]
+        peer["attrs"] = [a for a in peer.get("attrs") or [] if a.split()[0] != head]
+        if not old:
+            return ""
+        lines = [f"no neighbor {ip} {head}"]
+        if head == "ebgp-multihop":
+            lines.append(f"no neighbor {ip} disable-connected-check")
+        n.backend.frr_set(f"router bgp {n.bgp['asn']}", *lines, "exit")
+        n.save()
+        return ""
+
     def _bgp_peer_attr(self, parts: list[str]) -> str:
         ip, what = parts[1], parts[2]
         n = self.node
@@ -1108,12 +1150,20 @@ class Shell:
             n.bgp_peer_attr(ip, f"update-source {spec['linux']}")
         elif what == "ebgp-max-hop":
             n.bgp_peer_attr(ip, "ebgp-multihop" + (f" {parts[3]}" if len(parts) > 3 else ""))
+            # 多跳 EBGP 的下一跳本来就不是直连。FRR 8.4 在对端重启、IGP 路由短暂消失时，偶尔会把下一跳按
+            # “必须直连”重新登记，IGP 路由回来后也一直不可达（实测卡住 10 分钟以上）。关掉直连检查后不再出现
+            n.backend.frr_set(f"router bgp {n.bgp['asn']}", f"neighbor {ip} disable-connected-check", "exit")
         elif what == "timer" and "keepalive" in parts and "hold" in parts:
             ka = parts[parts.index("keepalive") + 1]
             hold = parts[parts.index("hold") + 1]
             n.bgp_peer_attr(ip, f"timers {ka} {hold}")
         elif what == "password" and len(parts) >= 5:
-            n.bgp_peer_attr(ip, f"password {parts[4]}")
+            from .oam import decrypt, is_cipher
+
+            from .oam import encrypt
+
+            pw = decrypt(n.root, parts[4]) if is_cipher(parts[4]) else parts[4]
+            n.bgp_peer_attr(ip, f"password {pw}", store=f"password {parts[4] if is_cipher(parts[4]) else encrypt(n.root, pw)}")
         else:
             return f"Error: 无法识别的 peer 属性: {' '.join(parts)}"
         n.save()
@@ -1201,7 +1251,7 @@ class Shell:
             return "Info: 接口绑定 VPN 后原 IP 地址已删除，请重新配置"
         if v == "interface" and b[:3] == ["isis", "ipv6", "enable"]:
             pid = b[3] if len(b) > 3 else (n.isis or {}).get("id", "1")
-            n.isis_ipv6_if(self.ctx["spec"], pid)
+            n.isis_ipv6_if(self.ctx["spec"], pid, undo=undo)
             return ""
         # ---- segment-routing ipv6
         if v == "srv6" and b[:2] == ["encapsulation", "source-address"] and len(b) >= 3:
@@ -1338,6 +1388,13 @@ class Shell:
             n.bgp_import(body[1], body[2] if len(body) > 2 else "", "ipv6" if af == "ipv6" else "ipv4", undo)
         elif body[0] == "peer" and body[-1] == "enable":
             famname = "ipv6" if af == "ipv6" else "ipv4"
+            if not any(p["ip"] == body[1] for p in n.bgp.get("peers") or []):
+                return f"Error: 对等体 {body[1]} 不存在，先配置 peer {body[1]} as-number"
+            on = n.bgp.setdefault("af_peers", {}).setdefault(famname, [])
+            if undo and body[1] in on:
+                on.remove(body[1])
+            elif not undo and body[1] not in on:
+                on.append(body[1])
             n.backend.frr_set(f"router bgp {n.bgp['asn']}", f"address-family {famname} unicast",
                               ("no " if undo else "") + f"neighbor {body[1]} activate",
                               "exit-address-family", "exit")
@@ -1642,13 +1699,14 @@ class Shell:
             "bgp": lambda b: b[0].startswith("bgp "),
             "isis": lambda b: b[0].startswith("isis "),
             "ospf": lambda b: b[0].startswith("ospf "),
+            "ospfv3": lambda b: b[0].startswith("ospfv3 "),
             "vpn": lambda b: b[0] == f"ip vpn-instance {self.ctx.get('vpn')}",
             "srv6": lambda b: b[0] == "segment-routing ipv6",
         }.get(v)
         if head is None:
             # 更深的视图：取第一个顶层祖先视图的块
             for anc in reversed(self.stack[:-1]):
-                if anc in ("bgp", "isis", "ospf", "vpn", "srv6"):
+                if anc in ("bgp", "isis", "ospf", "ospfv3", "vpn", "srv6"):
                     self.stack.append(anc)
                     try:
                         return self._display_this()

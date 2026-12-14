@@ -62,7 +62,12 @@ BASE = [
 ]
 
 
-def stream(size: int, packets: int, flows: int = 1024) -> str:
+def stream(size: int, packets: int, flows: int = 1024, v6: bool = False) -> str:
+    if v6:
+        pay = max(0, size - 14 - 40 - 8)
+        return (f"packet-generator new {{ name s0 limit {packets} size {size}-{size} worker 0 node ip6-input "
+                f"interface pg0 data {{ UDP: 2001:db8:a::1 -> 2001:db8:30::1 UDP: 1000 + {flows - 1} -> 2000 "
+                f"incrementing {pay} }} }}")
     pay = max(0, size - 14 - 20 - 8)
     return (f"packet-generator new {{ name s0 limit {packets} size {size}-{size} worker 0 node ip4-input "
             f"interface pg0 data {{ UDP: 10.0.0.1 -> 48.0.0.1 UDP: 1000 + {flows - 1} -> 2000 "
@@ -73,6 +78,19 @@ CASES = {
     "ipv4-forward": {
         "desc": "IPv4 路由转发（查 FIB + 改写二层）",
         "cfg": ["ip route add 48.0.0.0/8 via 192.168.1.2 pg1"],
+    },
+    "ipv6-forward": {
+        "desc": "IPv6 路由转发（查 IPv6 FIB、跳数减一、改写二层）",
+        "v6": True,
+        "cfg": ["set interface ip address pg0 2001:db8:a::fe/64",
+                "ip route add 2001:db8:30::/48 via 2001:db8:1::2 pg1"],
+    },
+    "ipv6-forward-1k-routes": {
+        "desc": "IPv6 路由转发（FIB 里 1000 条 /64 路由，流量打到最后一条）",
+        "v6": True,
+        "cfg": ["set interface ip address pg0 2001:db8:a::fe/64"]
+        + [f"ip route add 2001:db8:{0x1000 + i:x}::/64 via 2001:db8:1::2 pg1" for i in range(999)]
+        + ["ip route add 2001:db8:30::/48 via 2001:db8:1::2 pg1"],
     },
     "srv6-encap": {
         "desc": "SRv6 BE 封装（L3VPN 入口 PE：IPv4 → H.Encaps.Red，外层 IPv6）",
@@ -136,7 +154,10 @@ def run_case(name: str, size: int, packets: int, workdir: Path) -> dict:
             if any(w in out.lower() for w in ("unknown", "parse error", "failed")):
                 return {"case": name, "size": size, "error": f"{c}: {out.strip()}"}
         # 预热：建好会话/邻接，再正式计时
-        vpp(*stream(size, 20000).split())
+        v6 = bool(CASES[name].get("v6"))
+        out = vpp(*stream(size, 20000, v6=v6).split())
+        if "failed" in out.lower() or "parse" in out.lower():
+            return {"case": name, "size": size, "error": f"流定义不被接受：{out.strip()}"}
         vpp("packet-generator", "enable-stream", "s0")
         _wait_done()
         vpp("packet-generator", "delete", "s0")
@@ -144,7 +165,7 @@ def run_case(name: str, size: int, packets: int, workdir: Path) -> dict:
         tx_ok = 0
         for _ in range(3):
             vpp("clear", "interfaces")
-            vpp(*stream(size, packets).split())
+            vpp(*stream(size, packets, v6=v6).split())
             t0 = time.perf_counter()
             vpp("packet-generator", "enable-stream", "s0")
             _wait_done()
@@ -152,6 +173,8 @@ def run_case(name: str, size: int, packets: int, workdir: Path) -> dict:
             vpp("packet-generator", "delete", "s0")
             results.append(packets / dt / 1e6)
             tx_ok = _tx_packets("ipip0" if "ipsec" in name else "pg1")
+        if tx_ok < packets * 0.99:
+            return {"case": name, "size": size, "error": f"出口只发出 {tx_ok}/{packets} 个报文，结果无效"}
         mpps = statistics.median(results)
         errs = [ln.strip() for ln in vpp("show", "errors").splitlines()
                 if ln.strip() and ln.strip()[0].isdigit() and "error" in ln.lower()][:5]

@@ -72,7 +72,7 @@ cp -a docs/. "$PKG/app/docs/"
 mkdir -p "$PKG/app/tests" "$PKG/app/tools"
 cp tests/live_mgmt.py tests/live_oam.py tests/live_supervisor.py tests/live_session.py tests/live_stelnet.py tests/perf_pg.py \
    tests/report_capture.py tests/test_unit.py tests/test_fuzz.py tests/test_behavior.py tests/test_license.py \
-   tests/test_remoteauth.py tests/test_stelnet.py tests/fakeaaa.py "$PKG/app/tests/"
+   tests/test_remoteauth.py tests/test_stelnet.py tests/test_ipv6.py tests/fakeaaa.py tests/v6host.py "$PKG/app/tests/"
 cp tools/audit_cli.py tools/audit_cli.txt tools/license_tool.py tools/ne_behavior_check.py \
    tools/ne_integration_check.py "$PKG/app/tools/"
 cp -a tools/login_e2e "$PKG/app/tools/"
