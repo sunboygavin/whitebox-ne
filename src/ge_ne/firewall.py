@@ -564,6 +564,11 @@ def apply_all(node) -> str:
 
     want = _acl.compile_interfaces(node, compile_acls(node))
     applied = d["applied"]
+    if want and not d.get("reclassify"):
+        # 规则原地替换后让已有会话按新规则重新判定（VPP 缺省不重判：新加的 deny 对已建立的流不生效）。
+        # 与原来“拆了重建”的效果一致；报文过滤（traffic-filter）是无状态的，改了就要立即生效
+        b.vpp("set acl-plugin reclassify-sessions 1")
+        d["reclassify"] = True
     # 1. 拆掉不再需要的
     for ifn in list(applied):
         if ifn not in want:
@@ -743,6 +748,7 @@ def reapply_all(node) -> str:
     """VPP 重启后：清掉已下发记录，整体重下"""
     d = ensure(node)
     d["applied"] = {}
+    d["reclassify"] = False
     d["nat_applied"] = None
     d["spoof_applied"] = []
     return apply_all(node)

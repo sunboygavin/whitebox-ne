@@ -159,7 +159,7 @@ EXP="$(echo "$ARP" | awk '$1=="10.10.1.10"{print $3}')"
 if [[ "$EXP" =~ ^[0-9]+$ ]] && (( EXP >= 1 && EXP <= 20 )); then ok "动态 ARP 剩余老化时间 ${EXP} 分钟（1-20）"; else bad "ARP 老化时间显示不对：'$EXP'"; echo "$ARP" | tee -a "$REPORT"; fi
 CON="$(python3 -m ge_ne.cli --name pe1 -c 'display configuration consistency verbose')"
 echo "$CON" >> "$REPORT"
-if echo "$CON" | grep -q "BGP 邻居 3.3.3.3" && ! echo "$CON" | grep -q "不一致"; then ok "一致性巡检含 BGP 邻居且全部一致"; else bad "一致性巡检：缺 BGP 邻居或有不一致"; echo "$CON" | tail -20; fi
+if echo "$CON" | grep -q "BGP 邻居 3.3.3.3" && echo "$CON" | grep -qE "^ *Result *: *一致"; then ok "一致性巡检含 BGP 邻居且全部一致"; else bad "一致性巡检：缺 BGP 邻居或有不一致"; echo "$CON" | tail -20; fi
 
 log "===== 结果：PASS ${PASS} FAIL ${FAIL} ====="
 evidence_pack lab
