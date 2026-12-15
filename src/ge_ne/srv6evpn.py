@@ -608,6 +608,135 @@ class Srv6EvpnMixin:
         lines += ["exit-address-family", "exit"]
         self.backend.frr_set(*lines)
 
+    # ------------------------------------------------------------------ VPN 实例地址族里的 BGP（PE-CE）
+    def _vpn_af_cfg(self, vrf: str, fam: str) -> dict:
+        af = (self.bgp or {}).get("vpn6" if fam == "ipv6" else "vpn", {}).get(vrf)
+        if af is None:
+            raise ValueError(f"BGP 下没有 {fam}-family vpn-instance {vrf}")
+        af.setdefault("peers", [])
+        af.setdefault("networks", [])
+        return af
+
+    @staticmethod
+    def _check_fam_addr(fam: str, ip: str, what: str) -> None:
+        if (":" in ip) != (fam == "ipv6"):
+            raise ValueError(f"{fam}-family vpn-instance 下的{what}必须是 {'IPv6' if fam == 'ipv6' else 'IPv4'} 地址")
+
+    def bgp_vpn_peer(self, vrf: str, fam: str, ip: str, asn: str) -> None:
+        """ipv4-family vpn-instance V 下 peer X as-number AS：VPN 实例里的 CE 邻居，建立后在本地址族使能"""
+        af = self._vpn_af_cfg(vrf, fam)
+        self._check_fam_addr(fam, ip, "对等体")
+        self._apply_bgp_vrf(vrf)
+        old = next((p for p in af["peers"] if p["ip"] == ip), None)
+        if old is not None:
+            old["asn"] = asn
+        else:
+            af["peers"].append({"ip": ip, "asn": asn, "enable": True})
+        on = (old or af["peers"][-1]).get("enable", True)
+        self.backend.frr_set(f"router bgp {self.bgp['asn']} vrf {vrf}", f"neighbor {ip} remote-as {asn}",
+                             f"address-family {fam} unicast",
+                             ("" if on else "no ") + f"neighbor {ip} activate",
+                             "exit-address-family", "exit")
+
+    def bgp_vpn_peer_undo(self, vrf: str, fam: str, ip: str) -> None:
+        af = self._vpn_af_cfg(vrf, fam)
+        if not any(p["ip"] == ip for p in af["peers"]):
+            raise ValueError(f"对等体 {ip} 不存在")
+        # 先下发再改模型：FRR 拒绝时模型不变
+        self.backend.frr_set(f"router bgp {self.bgp['asn']} vrf {vrf}", f"no neighbor {ip}", "exit")
+        af["peers"] = [p for p in af["peers"] if p["ip"] != ip]
+
+    def bgp_vpn_peer_enable(self, vrf: str, fam: str, ip: str, on: bool) -> None:
+        af = self._vpn_af_cfg(vrf, fam)
+        peer = next((p for p in af["peers"] if p["ip"] == ip), None)
+        if peer is None:
+            raise ValueError(f"对等体 {ip} 不存在，先在本地址族配置 peer {ip} as-number")
+        self.backend.frr_set(f"router bgp {self.bgp['asn']} vrf {vrf}", f"address-family {fam} unicast",
+                             ("" if on else "no ") + f"neighbor {ip} activate", "exit-address-family", "exit")
+        peer["enable"] = on
+
+    def bgp_vpn_peer_desc(self, vrf: str, fam: str, ip: str, text: str) -> None:
+        af = self._vpn_af_cfg(vrf, fam)
+        peer = next((p for p in af["peers"] if p["ip"] == ip), None)
+        if peer is None:
+            raise ValueError(f"对等体 {ip} 不存在，先在本地址族配置 peer {ip} as-number")
+        if text:
+            self.backend.frr_set(f"router bgp {self.bgp['asn']} vrf {vrf}", f"neighbor {ip} description {text}",
+                                 "exit")
+            peer["description"] = text
+        elif peer.pop("description", None):
+            self.backend.frr_set(f"router bgp {self.bgp['asn']} vrf {vrf}", f"no neighbor {ip} description",
+                                 "exit")
+
+    def bgp_vpn_network(self, vrf: str, fam: str, cidr: str, undo: bool = False) -> None:
+        af = self._vpn_af_cfg(vrf, fam)
+        self._check_fam_addr(fam, cidr, "网段")
+        if undo and cidr not in af["networks"]:
+            raise ValueError(f"网段 {cidr} 没有配置")
+        self._apply_bgp_vrf(vrf)
+        self.backend.frr_set(f"router bgp {self.bgp['asn']} vrf {vrf}", f"address-family {fam} unicast",
+                             ("no " if undo else "") + f"network {cidr}", "exit-address-family", "exit")
+        if undo:
+            af["networks"].remove(cidr)
+        elif cidr not in af["networks"]:
+            af["networks"].append(cidr)
+
+    def bgp_vpn_af_undo(self, vrf: str, fam: str) -> None:
+        """undo ipv4-family / ipv6-family vpn-instance V：撤掉该地址族的邻居、网段、引入和 SID；两个地址族都没了
+        就整个删掉 router bgp <as> vrf V"""
+        key = "vpn6" if fam == "ipv6" else "vpn"
+        vpns = (self.bgp or {}).get(key) or {}
+        af = vpns.get(vrf)
+        if af is None:
+            raise ValueError(f"BGP 下没有 {fam}-family vpn-instance {vrf}")
+        other = (self.bgp.get("vpn" if fam == "ipv6" else "vpn6") or {}).get(vrf)
+        asn = self.bgp["asn"]
+        if other is None:
+            self.backend.frr_set(f"no router bgp {asn} vrf {vrf}")
+            self.vrfs.get(vrf, {}).pop("_frr_evpn", None)
+        else:
+            redist = {"direct": "connected", "static": "static", "ospf": "ospf", "isis": "isis", "rip": "rip",
+                      "ospfv3": "ospf6"}
+            lines = [f"router bgp {asn} vrf {vrf}"]
+            lines += [f"no neighbor {p['ip']}" for p in af.get("peers", [])]
+            lines.append(f"address-family {fam} unicast")
+            lines += [f"no network {c}" for c in af.get("networks", [])]
+            lines += [f"no redistribute {redist[x]}" for x in af.get("_frr_imports", []) if x in redist]
+            if af.get("_frr_sid"):
+                lines.append("no sid vpn export auto")
+            lines.append("exit-address-family")
+            if af.get("_frr_adv"):
+                lines += ["address-family l2vpn evpn", f"no advertise {fam} unicast", "exit-address-family"]
+            lines.append("exit")
+            self.backend.frr_set(*lines)
+        vpns.pop(vrf)
+        self.gen_lines[:] = [g for g in self.gen_lines
+                             if (g.get("path") or [])[:2] != [f"bgp {asn}", f"{fam}-family vpn-instance {vrf}"]]
+        self._write_zvpp()
+        if other is not None:
+            self._apply_bgp_vrf(vrf)
+
+    def vpn_instance_undo(self, name: str) -> None:
+        """undo ip vpn-instance：被引用时拒绝（与设备一致，先解除引用再删）"""
+        self._vrf(name)
+        bound = [h for h, st in self.ifs.items() if st.get("vrf") == name]
+        if bound:
+            raise ValueError(f"VPN 实例 {name} 仍绑定在接口 {', '.join(bound)} 上，先执行 undo ip binding vpn-instance")
+        for fam, key in (("ipv4", "vpn"), ("ipv6", "vpn6")):
+            if ((self.bgp or {}).get(key) or {}).get(name) is not None:
+                raise ValueError(f"BGP 下还有 {fam}-family vpn-instance {name}，先执行 undo {fam}-family vpn-instance {name}")
+        if any(r.get("vrf") == name or r.get("nh_vrf") == name for r in self.routes):
+            raise ValueError(f"还有 VPN 实例 {name} 的静态路由，先删除")
+        for loc, lv in (self._sx().get("locators") or {}).items():
+            if any(o.get("vpn") == name for o in lv.get("opcodes", [])):
+                raise ValueError(f"locator {loc} 下还有指向 {name} 的 opcode，先删除")
+        v = self.vrfs.pop(name)
+        if self.cpbridge:
+            self._write_zvpp()  # zebra_vpp 发现配置里没有该 VRF，删 VRF 与 VPP 表
+        else:
+            self.backend.frr_set(f"no vrf {name}")
+        self.note(f"VPN 实例 {name} 已删除（表 {v.get('table')}）")
+
     # ------------------------------------------------------------------ 显示
     def display_local_sids(self) -> str:
         st = self.zvpp_status()

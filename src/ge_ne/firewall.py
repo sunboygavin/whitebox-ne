@@ -578,17 +578,38 @@ def apply_all(node) -> str:
         sig = json.dumps(dirs, sort_keys=True)
         if cur.get("sig") == sig and cur.get("vif") == vif:
             continue
-        if cur:
-            _detach(node, ifn, cur)
+        if cur and cur.get("vif") != vif:
+            _detach(node, ifn, cur)  # 数据面接口换了（重建），旧绑定已无意义
+            cur = {}
         rec = {"sig": sig, "vif": vif}
         for direction in ("in", "out"):
+            io = "input" if direction == "in" else "output"
+            old_idx = cur.get(direction)
             if not dirs[direction]:
+                if old_idx is not None:
+                    b.vpp(f"set acl-plugin interface {vif} {io} acl {old_idx} del")
+                    b.vpp(f"delete acl-plugin acl index {old_idx}")
+                continue
+            if old_idx is not None:
+                # 原地替换规则（VPP 按索引整表替换，接口绑定不动）：没有“先拆后建”的无防护窗口；
+                # 新规则被拒绝时旧规则继续生效
+                idx = _make_acl(b, dirs[direction], f"fw-{ifn}-{direction}", index=old_idx)
+                if idx is None:
+                    msgs.append(f"Error: VPP 拒绝 {ifn} {direction} 方向的新策略，继续使用原策略")
+                    rec[direction] = old_idx
+                    rec["sig"] = cur.get("sig")  # 下次再试
+                    continue
+                rec[direction] = old_idx
                 continue
             idx = _make_acl(b, dirs[direction], f"fw-{ifn}-{direction}")
             if idx is None:
                 msgs.append(f"Error: VPP 拒绝 {ifn} {direction} 方向策略")
                 continue
-            b.vpp(f"set acl-plugin interface {vif} {'input' if direction == 'in' else 'output'} acl {idx}")
+            out = b.vpp(f"set acl-plugin interface {vif} {io} acl {idx}")
+            if out.strip() and ("error" in out.lower() or "unknown" in out.lower()):
+                msgs.append(f"Error: {ifn} {direction} 方向策略绑定失败：{out.strip()}")
+                b.vpp(f"delete acl-plugin acl index {idx}")
+                continue
             rec[direction] = idx
         applied[ifn] = rec
     # 3. 会话老化
@@ -618,11 +639,15 @@ def apply_all(node) -> str:
     return "\n".join(msgs)
 
 
-def _make_acl(b, rules: list[str], tag: str) -> int | None:
-    out = b.vpp(f"set acl-plugin acl {' , '.join(rules)} tag {tag}")
+def _make_acl(b, rules: list[str], tag: str, index: int | None = None) -> int | None:
+    """建 ACL；给 index 时按索引原地替换规则（返回同一索引）"""
+    at = f"index {index} " if index is not None else ""
+    out = b.vpp(f"set acl-plugin acl {at}{' , '.join(rules)} tag {tag}")
     m = re.search(r"ACL index:\s*(\d+)", out)
     if m:
         return int(m.group(1))
+    if index is not None and not out.strip():
+        return index
     if not out.strip():
         # DryBackend：按调用次数编号
         n = getattr(b, "_acl_seq", -1) + 1
@@ -658,13 +683,26 @@ def _apply_nat(node, d: dict) -> list[str]:
             if g:
                 want["pool"].append(f"{g['start']} - {g['end']}")
         else:
-            want["pool"].append(f"if:{vif}")
+            # Easy-IP：用接口当前地址显式下发，不用 nat44 add interface address（跟随接口地址事件增删）。
+            # 控制面重下接口地址（删再加）时，跟随式地址池与同地址的 NAT Server 映射会随事件删掉再建，
+            # 实测会留下失效映射；显式地址不受接口地址事件影响，地址变化时 want 变化、整体重下。
+            ip = ((node.ifs.get(ifn) or {}).get("ipv4") or "").split("/")[0]
+            if not ip:
+                msgs.append(f"Info: 接口 {ifn} 还没有 IPv4 地址，Easy-IP 暂不生效")
+                continue
+            want["pool"].append(ip)
     for s in d["nat_server"]:
         vif = _vpp_if(node, s["if"])
         if not vif:
             continue
-        ext = f"external {vif} {s['gport']}" if s["global"] == "current-interface" else \
-            f"external {s['global']} {s['gport']}"
+        gip = s["global"]
+        if gip == "current-interface":
+            # 同上：用接口当前地址显式下发，不用 external <接口> 的跟随式映射。地址一变 want 随之变化，自动重下。
+            gip = ((node.ifs.get(s["if"]) or {}).get("ipv4") or "").split("/")[0]
+            if not gip:
+                msgs.append(f"Info: 接口 {s['if']} 还没有 IPv4 地址，NAT Server（current-interface）暂不生效")
+                continue
+        ext = f"external {gip} {s['gport']}"
         want["static"].append(f"{s['proto']} local {s['inside']} {s['iport']} {ext}")
         if vif not in want["out"]:
             want["out"][vif] = None
@@ -951,6 +989,15 @@ def handle_user(shell, parts: list[str]) -> str | None:
         return ""
     if parts[:4] == ["reset", "nat", "session", "all"]:
         shell.node.require("nat44")
-        shell.node.backend.vpp("clear nat44 ed sessions")
+        # 不用 clear nat44 ed sessions：VPP 清会话时整张流表重建，NAT Server 静态映射的查表项随之丢失
+        # （映射还列着，入方向 no translation）。改为关停插件（会话、映射一并清空）后按配置整体重下。
+        node = shell.node
+        d = ensure(node)
+        if (d.get("nat_applied") or {}).get("enabled"):
+            node.backend.vpp("nat44 plugin disable")
+            d["nat_applied"] = None
+            msgs = _apply_nat(node, d)
+            node.save()
+            return "\n".join(m for m in msgs if m.startswith("Error"))
         return ""
     return None

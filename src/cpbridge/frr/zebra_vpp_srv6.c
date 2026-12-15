@@ -145,11 +145,14 @@ struct zv_route {
 	struct zv_nh nh[ZV_MAX_NH];
 	struct zv_dpol *pol;
 	char path[16]; /* "te" / "be" / "te+be" / "none" */
+	bool failed;   /* 上次下发失败：周期对账重试 */
 };
 
 struct zv_lsid {
 	struct zv_lsid *next;
 	struct in6_addr sid;
+	uint32_t sw_if_index; /* End.X 出接口 */
+	struct in6_addr nh;   /* End.X 下一跳 */
 	int behavior;
 	uint32_t table;
 	bool is_static;
@@ -346,8 +349,11 @@ static int zv_route_sls(const struct zv_route *r, struct vppapi_sl *out,
 	return n;
 }
 
-/* 持锁调用：按当前配置重新计算并下发一条路由的引流 */
-static void zv_route_apply(struct zv_route *r, bool force)
+/* 持锁调用：按当前配置重新计算并下发一条路由的引流。返回 VPP 的结果（0 成功）。
+ * 更新时直接覆盖（VPP 对已有引流的 add 就是原地改指向，且先校验新 BSID）：不先删旧的，
+ * 新的下发失败时旧引流和 r->pol 都保持不变——周期对账发现 key 不同会再试，不会“状态已更新、
+ * 数据面却没有”而永不重试。 */
+static int zv_route_apply(struct zv_route *r, bool force)
 {
 	struct vppapi_sl sls[ZV_MAX_SL];
 	char key[2048];
@@ -359,30 +365,35 @@ static void zv_route_apply(struct zv_route *r, bool force)
 	snprintf(r->path, sizeof(r->path), "%s",
 		 te && be ? "te+be" : te ? "te" : be ? "be" : "none");
 	if (n == 0) {
+		r->failed = false;
 		if (old) {
 			vppapi_sr_steer(0, r->table, r->af, r->pfx, r->plen,
 					NULL);
 			r->pol = NULL;
 			zv_dpol_put(old);
 		}
-		return;
+		return 0;
 	}
 	sl_key(key, sizeof(key), sls, n);
 	if (old && !force && !strcmp(old->key, key))
-		return;
+		return 0;
 	d = zv_dpol_get(sls, n);
 	if (!d)
-		return;
-	if (old)
-		vppapi_sr_steer(0, r->table, r->af, r->pfx, r->plen, NULL);
+		return -1;
 	rv = vppapi_sr_steer(1, r->table, r->af, r->pfx, r->plen,
 			     d->bsid.s6_addr);
-	if (rv)
-		zlog_warn("vpp: sr steer table %u failed: %s", r->table,
-			  vppapi_strerror(rv));
+	if (rv) {
+		zlog_warn("vpp: sr steer table %u failed: %s (keeping previous path, will retry)",
+			  r->table, vppapi_strerror(rv));
+		zv_dpol_put(d); /* 与 zv_dpol_get 的引用配对；旧的仍由 r->pol 持有 */
+		r->failed = true;
+		return rv;
+	}
+	r->failed = false;
 	r->pol = d;
-	zv_dpol_put(old);
+	zv_dpol_put(old); /* d 可能就是 old（force 重下）：get 已多加一次引用，这里配对 */
 	zv_dirty_status = true;
+	return 0;
 }
 
 static struct zv_route *zv_route_find(uint32_t table, int af,
@@ -443,13 +454,22 @@ static int zv_lsid_add(const struct in6_addr *sid, int behavior,
 	int rv;
 
 	if (l) {
+		/* End.X 的出接口 / 下一跳变了（接口重建换了 sw_if_index）也要重下 */
 		if (l->behavior == behavior && l->table == table &&
-		    l->is_static == is_static)
+		    l->is_static == is_static && l->sw_if_index == sw_if_index &&
+		    (!nh || IPV6_ADDR_SAME(&l->nh, nh)))
 			return 0;
 		zv_lsid_del(sid);
 	}
 	rv = vppapi_sr_localsid(1, sid->s6_addr, behavior, table,
 				nh ? nh->s6_addr : NULL, sw_if_index, psp);
+	if (rv == -1) {
+		/* 转发面里已有同地址的 SID（zebra 重启前下的，本进程不知道）：按当前配置重建 */
+		vppapi_sr_localsid(0, sid->s6_addr, behavior, table, NULL, ~0u, 0);
+		rv = vppapi_sr_localsid(1, sid->s6_addr, behavior, table,
+					nh ? nh->s6_addr : NULL, sw_if_index,
+					psp);
+	}
 	if (rv) {
 		zlog_warn("vpp: sr localsid %s behavior %d table %u: %s",
 			  ip6s(sid, a), behavior, table, vppapi_strerror(rv));
@@ -457,6 +477,9 @@ static int zv_lsid_add(const struct in6_addr *sid, int behavior,
 	}
 	l = calloc(1, sizeof(*l));
 	l->sid = *sid;
+	l->sw_if_index = sw_if_index;
+	if (nh)
+		l->nh = *nh;
 	l->behavior = behavior;
 	l->table = table;
 	l->is_static = is_static;
@@ -596,10 +619,9 @@ bool zvpp_srv6_route(struct zebra_dplane_ctx *ctx, bool add, int *rvp)
 	}
 	r->n_nh = n_nh;
 	memcpy(r->nh, nhs, n_nh * sizeof(nhs[0]));
-	zv_route_apply(r, false);
+	*rvp = zv_route_apply(r, false); /* 下发失败如实告诉 zebra（路由标记安装失败） */
 	zv_dirty_status = true;
 	pthread_mutex_unlock(&zv_lock);
-	*rvp = 0;
 	return true;
 }
 
@@ -691,6 +713,11 @@ void zvpp_if_bind(struct interface *ifp, uint32_t sw_if_index,
 	zlog_info("vpp: interface %s vrf %s -> %s (table %u)", ifp->name,
 		  ifp->vrf->name, vrf_id_to_name(want), table);
 	if_handle_vrf_change(ifp, want);
+	/* FRR 8.4 的 if_handle_vrf_change 只撤直连路由、不在新 VRF 重装（内核路径靠
+	 * 绑定 VRF 时接口 down/up 补装）。zebra 重启时接口带着地址先从 VPP 报上来、
+	 * 后挪进 VRF，直连路由就此丢失，VPN 业务路由不再发布。这里补一次 up。 */
+	if (if_is_operative(ifp))
+		if_up(ifp, true);
 }
 
 static void zv_if_rebind_all(void)
@@ -964,11 +991,15 @@ static void zv_apply_explicit(struct zv_policy *p, struct zv_policy *old)
 		strlcpy(p->prog_key, key, sizeof(p->prog_key));
 }
 
+static bool zv_ssid_pending; /* 有静态 SID 没下成（End.X 接口还没上报、VPP 拒绝）：周期重试 */
+
 static void zv_apply_static_sids(struct zv_conf *c)
 {
 	struct zebra_ns *zns = zebra_ns_lookup(NS_DEFAULT);
 	struct zv_lsid *l, *next;
 	int i;
+
+	zv_ssid_pending = false;
 
 	/* 删掉配置里已经没有的静态 SID */
 	for (l = zv_lsids; l; l = next) {
@@ -993,13 +1024,16 @@ static void zv_apply_static_sids(struct zv_conf *c)
 			struct interface *ifp =
 				if_lookup_by_name_per_ns(zns, x->ifname);
 
-			if (!ifp || !CPB_IFINDEX_IS_VPP((uint32_t)ifp->ifindex))
+			if (!ifp || !CPB_IFINDEX_IS_VPP((uint32_t)ifp->ifindex)) {
+				zv_ssid_pending = true;
 				continue;
+			}
 			sw = CPB_IFINDEX_TO_SW(ifp->ifindex);
 		}
-		zv_lsid_add(&x->sid, x->behavior, x->table,
-			    x->behavior == VPPAPI_SR_END_X ? &x->nh : NULL, sw,
-			    x->psp, true, "static");
+		if (zv_lsid_add(&x->sid, x->behavior, x->table,
+				x->behavior == VPPAPI_SR_END_X ? &x->nh : NULL, sw,
+				x->psp, true, "static"))
+			zv_ssid_pending = true;
 	}
 }
 
@@ -1180,6 +1214,11 @@ static void zv_poll(struct thread *t)
 		/* TE 段列表有效性随底层路由变化 */
 		struct zv_conf *c = zv_cf;
 
+		if (zv_ssid_pending) {
+			pthread_mutex_lock(&zv_lock);
+			zv_apply_static_sids(c);
+			pthread_mutex_unlock(&zv_lock);
+		}
 		if (zv_eval_policies(c)) {
 			pthread_mutex_lock(&zv_lock);
 			for (i = 0; i < c->n_pol; i++)
@@ -1190,13 +1229,13 @@ static void zv_poll(struct thread *t)
 		}
 	}
 
-	if (resteer) {
-		pthread_mutex_lock(&zv_lock);
-		for (r = zv_routes; r; r = r->next)
-			zv_route_apply(r, false);
+	pthread_mutex_lock(&zv_lock);
+	for (r = zv_routes; r; r = r->next)
+		if (resteer || r->failed)
+			zv_route_apply(r, r->failed);
+	if (resteer)
 		zv_dirty_status = true;
-		pthread_mutex_unlock(&zv_lock);
-	}
+	pthread_mutex_unlock(&zv_lock);
 	if (zv_dirty_status) {
 		pthread_mutex_lock(&zv_lock);
 		zv_write_status();

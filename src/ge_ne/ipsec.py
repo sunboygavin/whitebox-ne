@@ -39,6 +39,8 @@ import threading
 import time
 from pathlib import Path
 
+from . import alarms
+
 # ----------------------------------------------------------------------
 # 算法映射（华为名 → VPP ikev2 名）
 
@@ -1320,6 +1322,8 @@ class IpsecService:
         return attach(self.name).node
 
     def run(self) -> None:
+        events = alarms.subscribe(64)
+        root = str(self.root)
         while True:
             try:
                 self.tick()
@@ -1329,7 +1333,7 @@ class IpsecService:
                         fh.write(f"{time.strftime('%F %T')} tick error {exc!r}\n")
                 except OSError:
                     pass
-            time.sleep(3)
+            alarms.wait_saved(events, root, 3)  # 配置保存即刻对账，否则 3 秒一轮
 
     def tick(self) -> None:
         st = json.loads((self.root / "state.json").read_text(encoding="utf-8"))

@@ -9,6 +9,7 @@ import os
 from datetime import datetime, timezone
 from pathlib import Path
 
+from . import alarms
 from .backend import CommandError, DryBackend
 from .ports import parse_interface
 from .srv6evpn import Srv6EvpnMixin
@@ -20,24 +21,108 @@ from .profile import (
 )
 
 
-def prefix_len(mask: str) -> int:
+def prefix_len(mask: str, maxlen: int = 32) -> int:
+    """IPv4 掩码（点分或长度）-> 前缀长度。点分掩码必须连续（255.255.0.255 报错）。"""
     if str(mask).isdigit():
         n = int(mask)
-        if not 0 <= n <= 128:
-            raise ValueError(f"非法前缀长度 {mask}")
+        if not 0 <= n <= maxlen:
+            raise ValueError(f"非法前缀长度 {mask}（0-{maxlen}）")
         return n
-    parts = [int(x) for x in mask.split(".")]
-    if len(parts) != 4 or any(p < 0 or p > 255 for p in parts):
-        raise ValueError(f"非法掩码 {mask}")
-    return sum(bin(p).count("1") for p in parts)
+    try:
+        return ipaddress.IPv4Network(f"0.0.0.0/{mask}").prefixlen
+    except ValueError:
+        raise ValueError(f"非法掩码 {mask}（必须是连续掩码）") from None
 
 
 def wildcard_to_cidr(network: str, wild: str) -> str:
+    """OSPF network 的反掩码 -> CIDR。反掩码必须连续（0.0.255.0 报错，VRP 同样拒绝）。"""
     if wild.isdigit() or "." not in wild:
         return f"{network}/{prefix_len(wild)}"
-    w = [int(x) for x in wild.split(".")]
-    mask = ".".join(str(255 - x) for x in w)
-    return f"{network}/{prefix_len(mask)}"
+    try:
+        w = int(ipaddress.IPv4Address(wild))
+    except ValueError:
+        raise ValueError(f"非法反掩码 {wild}") from None
+    inv = ~w & 0xFFFFFFFF
+    plen = bin(inv).count("1")
+    if inv != (0xFFFFFFFF << (32 - plen)) & 0xFFFFFFFF:
+        raise ValueError(f"反掩码 {wild} 不连续")
+    return f"{network}/{plen}"
+
+
+def _place_gen(lines: list[str], gens: list[dict]) -> list[str]:
+    """把生成命令（FRR 命令表映射来的华为命令）按所属视图插进配置块，成为正式配置行（可回放、可审计）。
+    path 是各级视图头；顶层块不存在就新建（如 key chain）。"""
+    if not gens:
+        return lines
+    out = list(lines)
+
+    def block_end(start: int, depth: int) -> int:
+        j = start + 1
+        while j < len(out) and out[j].startswith(" " * (depth + 1)) and out[j].strip():
+            j += 1
+        return j
+
+    def find(head: str, lo: int, hi: int, depth: int) -> int:
+        pad = " " * depth
+        for k in range(lo, hi):
+            ln = out[k]
+            if ln.startswith(pad) and not ln.startswith(pad + " ") and \
+                    (ln[depth:] == head or ln[depth:].startswith(head + " ")):
+                return k
+        return -1
+
+    for g in gens:
+        path = g["path"]
+        lo, hi, depth = 0, len(out), 0
+        anchor = -1
+        for d, head in enumerate(path):
+            k = find(head, lo, hi, d)
+            if k < 0:
+                # 这一级块不存在：建在上一级块末尾（顶层建在 return 前，带 # 分隔）
+                at = hi if d else len(out)
+                new = [(" " * d) + head]
+                if d == 0:
+                    new.append("#")
+                out[at:at] = new
+                k = at
+            anchor = k
+            lo, hi, depth = k + 1, block_end(k, d), d + 1
+        pos = hi if anchor >= 0 else len(out)
+        if anchor >= 0:
+            # 放在本块第一个子块（如 bgp 下的 ipv4-family）之前，与设备配置的顺序一致
+            pad = " " * depth
+            for k in range(lo, hi - 1):
+                if out[k].startswith(pad) and not out[k].startswith(pad + " ") and out[k + 1].startswith(pad + " "):
+                    pos = k
+                    break
+        line = (" " * depth) + g["hw"]
+        out.insert(pos, line)
+        if depth == 0:
+            out.insert(pos + 1, "#")
+    return out
+
+
+def sid_join(locator: str, opcode: str) -> str:
+    """locator 前缀 + opcode -> SID。opcode 写成 IPv6 形式（::100）按数值加到前缀上；
+    opcode 不能超出 locator 的主机位（字符串拼接会拼出非法地址或落到别的前缀）"""
+    net = ipaddress.IPv6Network(locator if "/" in locator else f"{locator}/64", strict=False)
+    try:
+        op = int(ipaddress.IPv6Address(opcode if ":" in opcode else f"::{opcode}"))
+    except ValueError:
+        raise ValueError(f"opcode {opcode} 格式错误（如 ::100）") from None
+    if op >> (128 - net.prefixlen):
+        raise ValueError(f"opcode {opcode} 超出 locator {net} 的范围")
+    return str(ipaddress.IPv6Address(int(net.network_address) | op))
+
+
+def check_host_addr(addr: str, plen: int) -> None:
+    """接口地址不能是网段号或广播地址（/31、/32 点到点与环回除外）。VRP：
+    The specified IP address is network address or broadcast address."""
+    if plen >= 31:
+        return
+    net = ipaddress.IPv4Network(f"{addr}/{plen}", strict=False)
+    if ipaddress.IPv4Address(addr) in (net.network_address, net.broadcast_address):
+        raise CommandError(f"{addr}/{plen} 是网段地址或广播地址，不能配置为接口地址")
 
 
 class Node(Srv6EvpnMixin):
@@ -154,6 +239,8 @@ class Node(Srv6EvpnMixin):
         tmp.write_text(json.dumps(payload, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
         os.chmod(tmp, 0o640)
         os.replace(tmp, path)
+        # 常驻服务（SSH 监听、IPsec/OAM 对账）收到即刻对账，不必等下一轮轮询
+        alarms.publish("state-saved", {"root": str(self.root)})
 
     def write_startup(self) -> None:
         """把当前运行配置写入启动配置。重启只恢复这一份。"""
@@ -192,8 +279,6 @@ class Node(Srv6EvpnMixin):
             self.raise_alarm("config-fail", f"{source} 失败: {command}")
         if not is_query and ok and not source.startswith("startup"):
             try:
-                from . import alarms
-
                 alarms.publish("config", {"source": source, "command": command})
             except Exception:  # noqa: BLE001
                 pass
@@ -209,13 +294,9 @@ class Node(Srv6EvpnMixin):
                 pass
 
     def raise_alarm(self, key: str, text: str) -> None:
-        from . import alarms
-
         alarms.raise_(self.root, key, text, "warning" if key == "config-fail" else "major")
 
     def clear_alarm(self, key: str) -> None:
-        from . import alarms
-
         alarms.clear(self.root, key)
 
     def load(self) -> None:
@@ -351,22 +432,30 @@ class Node(Srv6EvpnMixin):
             st["duplex"] = duplex
 
     def set_ipv4(self, spec: dict, addr: str, mask: str) -> None:
-        plen = prefix_len(mask)
+        try:
+            plen = prefix_len(mask)
+        except ValueError as exc:
+            raise CommandError(str(exc)) from None
+        check_host_addr(addr, plen)
         cidr = f"{addr}/{plen}"
         st = self.ifs[spec["huawei"]]
         if cidr in (st.get("ipv4_sub") or []):
             raise CommandError(f"{cidr} 已是本接口从地址，先 undo ip address {addr} {mask} sub")
         old = st.get("ipv4")
+        if self.cpbridge:
+            # 先加新地址、成功后再删旧地址、最后改模型：新地址被拒绝时旧地址和模型都保持不变，
+            # 不会出现“旧地址删了、新地址没上、配置里却是新地址”的三面不一致
+            self.backend.frr_set(self.if_frr_ctx(spec), f"ip address {cidr}", "exit")
+            if old and old != cidr:
+                self.backend.frr_set(self.if_frr_ctx(spec), f"no ip address {old}", "exit")
+            st["ipv4"] = cidr
+            self.note(f"set {spec['huawei']} ipv4 {cidr}")
+            return
         if old and old != cidr:
             # 华为：主地址只有一个，新地址覆盖旧地址（FRR 里旧地址要显式删掉，否则成了两个地址）
             self.backend.frr_set(self.if_frr_ctx(spec), f"no ip address {old}", "exit")
-            if not self.cpbridge:
-                self.backend.ip("addr", "del", old, "dev", spec["linux"])
+            self.backend.ip("addr", "del", old, "dev", spec["linux"])
         st["ipv4"] = cidr
-        if self.cpbridge:
-            self.backend.frr_set(self.if_frr_ctx(spec), f"ip address {cidr}", "exit")
-            self.note(f"set {spec['huawei']} ipv4 {cidr}")
-            return
         self.backend.ip("addr", "replace", cidr, "dev", spec["linux"])
         self.backend.vpp_ok(f"set interface state {spec['vpp']} up")
         self.backend.vpp_ok(f"set interface ip address {spec['vpp']} {cidr}")
@@ -530,8 +619,19 @@ class Node(Srv6EvpnMixin):
     def undo_bgp_peer(self, ip: str) -> None:
         if self.bgp is None:
             return
-        self.bgp["peers"] = [p for p in self.bgp["peers"] if p["ip"] != ip]
+        if not any(p["ip"] == ip for p in self.bgp["peers"]):
+            raise ValueError(f"对等体 {ip} 不存在")
+        # 先下发再改模型：FRR 拒绝时模型不变（不出现“设备里还有、配置里没了”）
         self.backend.frr_set(f"router bgp {self.bgp['asn']}", f"no neighbor {ip}", "exit")
+        self.bgp["peers"] = [p for p in self.bgp["peers"] if p["ip"] != ip]
+        # 邻居删了，它在各地址族里的使能一并清掉
+        for key in ("af_peers", "af_peers_off"):
+            for lst in (self.bgp.get(key) or {}).values():
+                if ip in lst:
+                    lst.remove(ip)
+        if ip in (self.bgp.get("evpn_peers") or []):
+            self.bgp["evpn_peers"].remove(ip)
+        self.drop_gen(f"bgp {self.bgp['asn']}", f"peer {ip} ")
 
     def bgp_peer_attr(self, ip: str, line: str, store: str | None = None) -> None:
         """peer 的附属属性，直接映射到 FRR neighbor 子命令。store：存进配置的写法（口令存密文）"""
@@ -631,7 +731,23 @@ class Node(Srv6EvpnMixin):
         else:
             self.backend.ip("link", "del", spec["linux"])
         self.ifs.pop(key)
+        self.drop_gen(f"interface {key}")
         self.note(f"interface {key} deleted")
+
+    def drop_gen(self, head, hw_prefix: str = "") -> None:
+        """对象删掉时，把挂在它下面的生成命令一起去掉（否则配置里留下无主的行）。
+        head：路径第一级的判断函数或字符串（精确匹配）；hw_prefix：只删以它开头的命令及其子视图"""
+        match = head if callable(head) else (lambda h: h == head)
+        keep = []
+        dead: list[list[str]] = []
+        for g in self.gen_lines:
+            path = g.get("path")
+            if path and match(path[0]) and (not hw_prefix or g["hw"].startswith(hw_prefix)
+                                             or any(path[:len(d)] == d for d in dead)):
+                dead.append(path + [g["hw"]])
+                continue
+            keep.append(g)
+        self.gen_lines[:] = keep
 
     def undo_ipv4(self, spec: dict, addr: str = "", mask: str = "") -> None:
         st = self.ifs[spec["huawei"]]
@@ -659,7 +775,12 @@ class Node(Srv6EvpnMixin):
         st = self.ifs[spec["huawei"]]
         if not st.get("ipv4"):
             raise CommandError("请先配置主地址")
-        cidr = f"{addr}/{prefix_len(mask)}"
+        try:
+            plen = prefix_len(mask)
+        except ValueError as exc:
+            raise CommandError(str(exc)) from None
+        check_host_addr(addr, plen)
+        cidr = f"{addr}/{plen}"
         if cidr == st["ipv4"]:
             raise CommandError(f"{cidr} 已是本接口主地址")
         subs = st.setdefault("ipv4_sub", [])
@@ -852,11 +973,7 @@ class Node(Srv6EvpnMixin):
         if behavior in ("end-dt4", "end.dt4", "end-dt6", "end.dt6"):
             if self.sids_used >= SID_CAPACITY and opcode not in [o["opcode"] for o in self.srv6["opcodes"]]:
                 raise ValueError(f"End.DT4/DT6 SID 已达数联CPE 上限 {SID_CAPACITY}")
-        prefix = (self.srv6.get("prefix") or "2001:db8:a::/64").split("/")[0]
-        if prefix.endswith("::"):
-            sid = prefix + opcode.lstrip(":")
-        else:
-            sid = prefix + opcode
+        sid = sid_join(self.srv6.get("prefix") or "2001:db8:a::/64", opcode)
         table = 0
         if "dt4" in behavior:
             cmd = f"sr localsid address {sid} behavior end.dt4 {table}"
@@ -920,11 +1037,9 @@ class Node(Srv6EvpnMixin):
 
     def _rehome_sids(self, old_cidr: str, new_cidr: str) -> None:
         """Locator 前缀改了之后，把 VPP localsid 从旧前缀迁到新前缀。"""
-        new_base = new_cidr.split("/")[0]
         for op in list(self.srv6.get("opcodes") or []):
             old_sid = op.get("sid") or ""
-            opcode = op.get("opcode") or ""
-            new_sid = new_base + opcode.lstrip(":") if new_base.endswith("::") else new_base + opcode
+            new_sid = sid_join(new_cidr, op.get("opcode") or "")
             if old_sid and old_sid != new_sid:
                 self.backend.vpp(f"sr localsid del address {old_sid}")
             behavior = op.get("behavior") or "end"
@@ -1244,7 +1359,8 @@ class Node(Srv6EvpnMixin):
                 nets = [c for c in self.bgp.get("networks") or [] if (":" in c) == (fam == "ipv6")]
                 imps = [i.split(":", 1)[1] for i in self.bgp.get("imports") or [] if i.split(":", 1)[0] == fam]
                 peers_on = af_peers.get(fam) or []
-                if not (nets or imps or peers_on):
+                peers_off = (self.bgp.get("af_peers_off") or {}).get(fam) or []
+                if not (nets or imps or peers_on or peers_off):
                     continue
                 lines.append(f" {fam}-family unicast")
                 for imp in imps:
@@ -1257,6 +1373,8 @@ class Node(Srv6EvpnMixin):
                         lines.append(f"  network {net.network_address} {net.netmask}")
                 for pe in peers_on:
                     lines.append(f"  peer {pe} enable")
+                for pe in peers_off:
+                    lines.append(f"  undo peer {pe} enable")
             if self.bgp.get("evpn_peers"):
                 lines.append(" l2vpn-family evpn")
                 for peer in self.bgp["evpn_peers"]:
@@ -1264,8 +1382,18 @@ class Node(Srv6EvpnMixin):
             for vrf, af, famkw in [(x, y, "ipv4") for x, y in (self.bgp.get("vpn") or {}).items()] + \
                     [(x, y, "ipv6") for x, y in (self.bgp.get("vpn6") or {}).items()]:
                 lines.append(f" {famkw}-family vpn-instance {vrf}")
+                for p in af.get("peers", []):
+                    lines.append(f"  peer {p['ip']} as-number {p['asn']}")
+                    if p.get("description"):
+                        lines.append(f"  peer {p['ip']} description {p['description']}")
                 for imp in af.get("imports", []):
                     lines.append(f"  import-route {imp}")
+                for cidr in af.get("networks", []):
+                    net = ipaddress.ip_network(cidr, strict=False)
+                    mask = net.prefixlen if famkw == "ipv6" else net.netmask
+                    lines.append(f"  network {net.network_address} {mask}")
+                for p in af.get("peers", []):
+                    lines.append(f"  peer {p['ip']} enable" if p.get("enable", True) else f"  undo peer {p['ip']} enable")
                 if af.get("advertise_evpn"):
                     lines.append("  advertise l2vpn evpn")
                 if af.get("locator"):
@@ -1305,9 +1433,11 @@ class Node(Srv6EvpnMixin):
                     if a.startswith("color "):
                         lines.append(f" apply extcommunity color 0:{a.split()[1]}")
             lines.append("#")
-        if self.gen_lines:
+        legacy = [g for g in self.gen_lines if "path" not in g]
+        if legacy:
+            # 早期版本记录的生成命令没有所属视图信息，只能按注释列出
             lines.append("# 以下经华为形式的 FRR 命令下发（视图 -> 命令）")
-            for g in self.gen_lines:
+            for g in legacy:
                 where = " / ".join(g.get("ctx") or []) or "system"
                 lines.append(f"#  [{where}] {g['hw']}")
         if self.bfd:
@@ -1328,6 +1458,7 @@ class Node(Srv6EvpnMixin):
 
         lines.extend(_oam_rc(self))
         lines.extend(_mgmt_rc(self))
+        lines = _place_gen(lines, [g for g in self.gen_lines if "path" in g])
         lines.append("return")
         return "\n".join(self._merge_extras(lines)) + "\n"
 
@@ -1372,12 +1503,12 @@ class Node(Srv6EvpnMixin):
         from .license import device_esn
 
         try:
-            model = next((ln.split(":", 1)[1].strip() for ln in open("/proc/cpuinfo", encoding="utf-8")
+            model = next((ln.split(":", 1)[1].strip() for ln in Path("/proc/cpuinfo").read_text(encoding="utf-8").splitlines()
                           if ln.lower().startswith(("model name", "hardware", "cpu model"))), os.uname().machine)
         except OSError:
             model = os.uname().machine
         try:
-            mem_kb = int(next(ln.split()[1] for ln in open("/proc/meminfo", encoding="utf-8") if ln.startswith("MemTotal")))
+            mem_kb = int(next(ln.split()[1] for ln in Path("/proc/meminfo").read_text(encoding="utf-8").splitlines() if ln.startswith("MemTotal")))
         except (OSError, StopIteration, ValueError):
             mem_kb = 0
         ports = [st["huawei"] for st in self.ifs.values() if st["huawei"].startswith("GE") and "." not in st["huawei"]]

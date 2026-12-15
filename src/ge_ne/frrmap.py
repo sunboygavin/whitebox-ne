@@ -19,6 +19,7 @@ DATA = Path(__file__).resolve().parent / "data" / "frr_cli.json"
 # 华为 Shell 视图 -> 生成表里的视图名
 VIEW_ALIAS = {
     "bgp-af": None,  # 由地址族决定，见 gen_view()
+    "bgp-vpn-af": None,
     "vpn-af": "vpn",
     "sr-sl": None,
     "te-policy": None,
@@ -61,9 +62,11 @@ def table() -> dict:
 
 
 def gen_view(view: str, ctx: dict) -> str | None:
-    if view == "bgp-af":
+    if view in ("bgp-af", "bgp-vpn-af"):
+        # 公网与 VPN 实例地址族在 FRR 里是同一种节点（address-family ipv4/ipv6 unicast），
+        # 区别只在 router bgp <as> [vrf <名>]（见 frr_context）
         af = ctx.get("bgp_af", "ipv4")
-        return "bgp-af6" if af == "ipv6" else "bgp-af"
+        return "bgp-af6" if af in ("ipv6",) or af.startswith("vpn6-") else "bgp-af"
     if view in VIEW_ALIAS:
         return VIEW_ALIAS[view]
     return view
@@ -104,8 +107,10 @@ def frr_context(node, view: str, ctx: dict) -> list[str]:
         return [node.if_frr_ctx(ctx["spec"])]
     if view == "bgp":
         return [f"router bgp {asn}"]
-    if view == "bgp-af":
+    if view in ("bgp-af", "bgp-vpn-af"):
         af = ctx.get("bgp_af", "ipv4")
+        if af.startswith("vpn6-"):
+            return [f"router bgp {asn} vrf {af[5:]}", "address-family ipv6 unicast"]
         if af.startswith("vpn-"):
             return [f"router bgp {asn} vrf {af[4:]}", "address-family ipv4 unicast"]
         return [f"router bgp {asn}", f"address-family {af} unicast"]

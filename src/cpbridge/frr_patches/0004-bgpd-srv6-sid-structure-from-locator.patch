@@ -1,0 +1,107 @@
+bgpd: SRv6 SID Structure 按 locator chunk 填写（RFC 9252）
+
+原实现（含 0002 的 EVPN Type-5 与 FRR 8.4 自带 L3VPN）把 SID 结构写死为 40/24/16/0、
+转置偏移 64，只对 /64 locator 正确；alloc_new_sid() 实际按 chunk 的 block+node 放功能字段。
+非 /64 locator 时对端按错误偏移还原 SID，转发失败。改为按分配 SID 的 chunk 填写。
+
+diff --git a/bgpd/bgp_evpn.c b/bgpd/bgp_evpn.c
+index 98fe85b..f27bd08 100644
+--- a/bgpd/bgp_evpn.c
++++ b/bgpd/bgp_evpn.c
+@@ -1403,14 +1403,7 @@ static int update_evpn_type5_route(struct bgp *bgp_vrf, struct prefix_evpn *evp,
+ 			     sizeof(struct bgp_attr_srv6_l3vpn));
+ 		l3->sid_flags = 0x00;
+ 		l3->endpoint_behavior = 0xffff;
+-		l3->loc_block_len = BGP_PREFIX_SID_SRV6_LOCATOR_BLOCK_LENGTH;
+-		l3->loc_node_len = BGP_PREFIX_SID_SRV6_LOCATOR_NODE_LENGTH;
+-		l3->func_len = BGP_PREFIX_SID_SRV6_FUNCTION_LENGTH;
+-		l3->arg_len = BGP_PREFIX_SID_SRV6_ARGUMENT_LENGTH;
+-		l3->transposition_len =
+-			BGP_PREFIX_SID_SRV6_TRANSPOSITION_LENGTH;
+-		l3->transposition_offset =
+-			BGP_PREFIX_SID_SRV6_TRANSPOSITION_OFFSET;
++		bgp_srv6_fill_sid_structure(l3);
+ 		memcpy(&l3->sid, bgp_vrf->vpn_policy[ip_afi].tovpn_sid_locator,
+ 		       sizeof(struct in6_addr));
+ 		attr.srv6_l3vpn = l3;
+diff --git a/bgpd/bgp_mplsvpn.c b/bgpd/bgp_mplsvpn.c
+index 5d7aefa..eb5c9c4 100644
+--- a/bgpd/bgp_mplsvpn.c
++++ b/bgpd/bgp_mplsvpn.c
+@@ -359,6 +359,43 @@ void vpn_leak_zebra_vrf_label_withdraw(struct bgp *bgp, afi_t afi)
+  * leaked to VPN. Zebra should install this srv6-function in the kernel with
+  * an action of "End.DT4/6's IP FIB to route the PDU."
+  */
++/*
++ * SRv6 SID 结构（RFC 9252 SRv6 SID Structure Sub-Sub-TLV）按分配 SID 的 locator chunk 填写，
++ * 与 alloc_new_sid() 放功能字段的位置（block + node 之后、function_bits_length 位）一致。
++ * 原实现写死 40/24/16/0、转置偏移 64：只对 /64 locator 成立，其它长度时对端按错误的偏移
++ * 还原 SID，转发失败。功能字段经 20 位标签传递，超过 16 位时按原值（不转置）发布。
++ */
++void bgp_srv6_fill_sid_structure(struct bgp_attr_srv6_l3vpn *l3)
++{
++	struct bgp *bgp = bgp_get_default();
++	struct srv6_locator_chunk *chunk = NULL;
++	uint8_t func;
++
++	l3->loc_block_len = BGP_PREFIX_SID_SRV6_LOCATOR_BLOCK_LENGTH;
++	l3->loc_node_len = BGP_PREFIX_SID_SRV6_LOCATOR_NODE_LENGTH;
++	l3->func_len = BGP_PREFIX_SID_SRV6_FUNCTION_LENGTH;
++	l3->arg_len = BGP_PREFIX_SID_SRV6_ARGUMENT_LENGTH;
++	l3->transposition_len = BGP_PREFIX_SID_SRV6_TRANSPOSITION_LENGTH;
++	l3->transposition_offset = BGP_PREFIX_SID_SRV6_TRANSPOSITION_OFFSET;
++	if (bgp && bgp->srv6_locator_chunks)
++		chunk = listnode_head(bgp->srv6_locator_chunks);
++	if (!chunk || chunk->block_bits_length + chunk->node_bits_length == 0)
++		return;
++	func = chunk->function_bits_length ? chunk->function_bits_length : 16;
++	l3->loc_block_len = chunk->block_bits_length;
++	l3->loc_node_len = chunk->node_bits_length;
++	l3->func_len = func;
++	l3->arg_len = chunk->argument_bits_length;
++	if (func <= 16) {
++		l3->transposition_len = func;
++		l3->transposition_offset =
++			chunk->block_bits_length + chunk->node_bits_length;
++	} else {
++		l3->transposition_len = 0;
++		l3->transposition_offset = 0;
++	}
++}
++
+ void vpn_leak_zebra_vrf_sid_update(struct bgp *bgp, afi_t afi)
+ {
+ 	int debug = BGP_DEBUG(vpn, VPN_LEAK_LABEL);
+@@ -1252,18 +1289,7 @@ void vpn_leak_from_vrf_update(struct bgp *to_bgp,	     /* to */
+ 				sizeof(struct bgp_attr_srv6_l3vpn));
+ 		static_attr.srv6_l3vpn->sid_flags = 0x00;
+ 		static_attr.srv6_l3vpn->endpoint_behavior = 0xffff;
+-		static_attr.srv6_l3vpn->loc_block_len =
+-			BGP_PREFIX_SID_SRV6_LOCATOR_BLOCK_LENGTH;
+-		static_attr.srv6_l3vpn->loc_node_len =
+-			BGP_PREFIX_SID_SRV6_LOCATOR_NODE_LENGTH;
+-		static_attr.srv6_l3vpn->func_len =
+-			BGP_PREFIX_SID_SRV6_FUNCTION_LENGTH;
+-		static_attr.srv6_l3vpn->arg_len =
+-			BGP_PREFIX_SID_SRV6_ARGUMENT_LENGTH;
+-		static_attr.srv6_l3vpn->transposition_len =
+-			BGP_PREFIX_SID_SRV6_TRANSPOSITION_LENGTH;
+-		static_attr.srv6_l3vpn->transposition_offset =
+-			BGP_PREFIX_SID_SRV6_TRANSPOSITION_OFFSET;
++		bgp_srv6_fill_sid_structure(static_attr.srv6_l3vpn);
+ 		memcpy(&static_attr.srv6_l3vpn->sid,
+ 		       from_bgp->vpn_policy[afi].tovpn_sid_locator,
+ 		       sizeof(struct in6_addr));
+diff --git a/bgpd/bgp_mplsvpn.h b/bgpd/bgp_mplsvpn.h
+index 9ed350b..39ae5c0 100644
+--- a/bgpd/bgp_mplsvpn.h
++++ b/bgpd/bgp_mplsvpn.h
+@@ -78,6 +78,8 @@ extern void vpn_leak_to_vrf_withdraw(struct bgp *from_bgp,
+ extern void vpn_leak_zebra_vrf_label_update(struct bgp *bgp, afi_t afi);
+ extern void vpn_leak_zebra_vrf_label_withdraw(struct bgp *bgp, afi_t afi);
+ extern void vpn_leak_zebra_vrf_sid_update(struct bgp *bgp, afi_t afi);
++struct bgp_attr_srv6_l3vpn;
++extern void bgp_srv6_fill_sid_structure(struct bgp_attr_srv6_l3vpn *l3);
+ extern void vpn_leak_zebra_vrf_sid_withdraw(struct bgp *bgp, afi_t afi);
+ extern int vpn_leak_label_callback(mpls_label_t label, void *lblid, bool alloc);
+ extern void ensure_vrf_tovpn_sid(struct bgp *vpn, struct bgp *vrf, afi_t afi);

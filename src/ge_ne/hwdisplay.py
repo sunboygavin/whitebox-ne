@@ -10,6 +10,7 @@ import ipaddress
 import json
 import os
 import re
+from pathlib import Path
 import time
 
 PROTO = {"connected": "Direct", "local": "Direct", "kernel": "Direct", "static": "Static", "ospf": "OSPF",
@@ -102,7 +103,7 @@ def hwmac(mac: str) -> str:
 
 def _uptime() -> float:
     try:
-        return float(open("/proc/uptime").read().split()[0])
+        return float(Path("/proc/uptime").read_text().split()[0])
     except Exception:
         return 0.0
 
@@ -169,6 +170,8 @@ def _route_rows(node, data: dict, vrf: str, steering: dict) -> list[tuple]:
                 if nh.get("directlyConnected"):
                     gw = _local_addr(node, nh.get("interfaceName", ""), prefix) or ("127.0.0.1" if ":" not in prefix else "::1")
                 itf = ifname(node, nh.get("interfaceName", ""))
+                if itf.startswith("unspec"):  # zebra 对 SRv6 封装路由给的占位出接口
+                    itf = ""
                 if not itf and e.get("protocol") == "bgp" and vrf:
                     st = steering.get((vrf, prefix))
                     itf = "SRv6-TE" if st and st.get("path") == "te" else "SRv6-BE"
@@ -176,7 +179,7 @@ def _route_rows(node, data: dict, vrf: str, steering: dict) -> list[tuple]:
                     itf = _resolve_if(node, nhs[i + 1:] if i + 1 < len(nhs) else [])
                 if nh.get("blackhole") or nh.get("unreachable"):
                     itf = "NULL0"
-                if nh.get("seg6local"):
+                if (nh.get("seg6local") or {}).get("action") not in (None, "", "unspec"):
                     # 本地 SID（End/End.DT4 等）：显示行为与所属 VPN
                     proto = "SRv6"
                     act = nh["seg6local"].get("action", "")
@@ -325,30 +328,89 @@ def _route_stats(node, vrf: str, v6: bool) -> str:
 # BGP
 
 
+def _bgp_summary(node, afi: str, vrf: str = "") -> dict:
+    data = _vtysh_json(node.backend, f"show bgp {'vrf ' + vrf + ' ' if vrf else ''}{afi} summary")
+    if "ipv4Unicast" in data or "ipv6Unicast" in data or "l2VpnEvpn" in data or "ipv4Vpn" in data \
+            or "ipv6Vpn" in data:
+        data = next(iter(v for k, v in data.items() if isinstance(v, dict) and "peers" in v), {})
+    return data
+
+
+def _bgp_peer_rows(peers: dict) -> list[str]:
+    rows = []
+    for ip, p in sorted(peers.items()):
+        st = p.get("state", "")
+        if st in ("Idle (Admin)",):
+            st = "Idle(Admin)"
+        rows.append(f"  {ip:<15} {p.get('version', 4):<3} {p.get('remoteAs', ''):>9} {p.get('msgRcvd', 0):>8} "
+                    f"{p.get('msgSent', 0):>8} {p.get('outq', 0):>5} {p.get('peerUptime', '00:00:00'):>8} "
+                    f"{st:>11} {p.get('pfxRcd', 0):>8}")
+    return rows
+
+
+_PEER_HEAD = "  Peer            V          AS  MsgRcvd  MsgSent  OutQ  Up/Down       State  PrefRcv"
+
+
 def bgp_peer(node, afi: str, label: str) -> str:
     if not node.bgp:
         return "Info: BGP 未配置"
-    data = _vtysh_json(node.backend, f"show bgp {afi} summary")
-    if "ipv4Unicast" in data or "ipv6Unicast" in data or "l2VpnEvpn" in data:
-        data = next(iter(v for k, v in data.items() if isinstance(v, dict) and "peers" in v), {})
+    data = _bgp_summary(node, afi)
     peers = data.get("peers") or {}
     est = sum(1 for p in peers.values() if p.get("state") == "Established")
     out = ["", f" BGP local router ID : {data.get('routerId', node.bgp.get('router_id', ''))}",
            f" Local AS number : {data.get('as', node.bgp.get('asn', ''))}"]
     if label:
         out.append(f" {label}")
-    out += [f" Total number of peers : {len(peers):<17} Peers in established state : {est}", "",
-            "  Peer            V          AS  MsgRcvd  MsgSent  OutQ  Up/Down       State  PrefRcv"]
-    for ip, p in sorted(peers.items()):
-        st = p.get("state", "")
-        if st == "Established":
-            st = "Established"
-        elif st in ("Idle (Admin)",):
-            st = "Idle(Admin)"
-        out.append(f"  {ip:<15} {p.get('version', 4):<3} {p.get('remoteAs', ''):>9} {p.get('msgRcvd', 0):>8} "
-                   f"{p.get('msgSent', 0):>8} {p.get('outq', 0):>5} {p.get('peerUptime', '00:00:00'):>8} "
-                   f"{st:>11} {p.get('pfxRcd', 0):>8}")
+    out += [f" Total number of peers : {len(peers):<17} Peers in established state : {est}", "", _PEER_HEAD]
+    out += _bgp_peer_rows(peers)
     return "\n".join(out)
+
+
+def bgp_vpn_peer(node, fam: str, vrf: str = "") -> str:
+    """display bgp vpnv4|vpnv6 all peer / vpn-instance <名> peer（VRP 格式：公网 VPN 邻居 + 各 VPN 实例的 CE 邻居）"""
+    if not node.bgp:
+        return "Info: BGP 未配置"
+    key = "vpn6" if fam == "ipv6" else "vpn"
+    vrfs = [vrf] if vrf else sorted((node.bgp.get(key) or {}))
+    if vrf and vrf not in (node.bgp.get(key) or {}):
+        return f"Error: BGP 下没有 {fam}-family vpn-instance {vrf}"
+    blocks = []
+    total = est = 0
+    if not vrf:
+        # 公网侧承载 VPN 路由的邻居：VPNv4/VPNv6 邻居与 EVPN 邻居（本设备 VPN 路由经 EVPN 发布）
+        pub = dict(_bgp_summary(node, f"{fam} vpn").get("peers") or {})
+        pub.update(_bgp_summary(node, "l2vpn evpn").get("peers") or {})
+        total += len(pub)
+        est += sum(1 for p in pub.values() if p.get("state") == "Established")
+        blocks += _bgp_peer_rows(pub)
+    for v in vrfs:
+        d = _bgp_summary(node, f"{fam} unicast", v)
+        peers = d.get("peers") or {}
+        total += len(peers)
+        est += sum(1 for p in peers.values() if p.get("state") == "Established")
+        blocks += ["", f"  Peer of {'IPv6' if fam == 'ipv6' else 'IPv4'}-family for vpn instance :", "",
+                   f" VPN-Instance {v}, Router ID {d.get('routerId', node.bgp.get('router_id', ''))}:"]
+        blocks += _bgp_peer_rows(peers)
+    out = ["", f" BGP local router ID : {node.bgp.get('router_id', '')}",
+           f" Local AS number : {node.bgp.get('asn', '')}",
+           f" Total number of peers : {total:<17} Peers in established state : {est}", "", _PEER_HEAD]
+    return "\n".join(out + blocks)
+
+
+def bgp_vpn_routes(node, fam: str, vrf: str = "") -> str:
+    """display bgp vpnv4|vpnv6 all routing-table / vpn-instance <名> routing-table"""
+    if not node.bgp:
+        return "Info: BGP 未配置"
+    key = "vpn6" if fam == "ipv6" else "vpn"
+    have = node.bgp.get(key) or {}
+    if vrf and vrf not in have:
+        return f"Error: BGP 下没有 {fam}-family vpn-instance {vrf}"
+    out = []
+    for v in ([vrf] if vrf else sorted(have)):
+        body = bgp_routes(node, f"vrf {v} {fam} unicast").splitlines()
+        rd = node.vpn_af_eff(v, fam).get("rd") or "-"
+        out += ["", f" VPN-Instance {v}, Router ID {node.bgp.get('router_id', '')}, RD {rd}:"] + body[1:]
+    return "\n".join(out) if out else "Info: 没有 VPN 实例地址族"
 
 
 def bgp_routes(node, afi: str, v6: bool = False) -> str:
@@ -915,9 +977,12 @@ def ipv6_interface(node, name: str) -> str:
 
 
 def _neighbors(node, v6: bool) -> list[dict]:
+    """转发面邻居表。Time 列是该表项最后一次更新的转发面时刻（不是年龄），年龄 = 当前时刻 - Time"""
     text = node.backend.vpp("show ip6 neighbors" if v6 else "show ip4 neighbors")
     if not text or "unknown" in text.lower():
         text = node.backend.vpp("show ip neighbors")
+    m = re.search(r"Time now ([\d.]+)", node.backend.vpp("show clock") or "")
+    now = float(m.group(1)) if m else None
     out = []
     for line in text.splitlines():
         m = re.match(r"^\s*([\d.]+)\s+(\S+)\s+([A-Z]*)\s+([0-9a-f:]{17})\s+(\S+)", line)
@@ -926,8 +991,9 @@ def _neighbors(node, v6: bool) -> list[dict]:
         ip = m.group(2)
         if (":" in ip) != v6:
             continue
-        out.append({"age": float(m.group(1)), "ip": ip, "flags": m.group(3), "mac": m.group(4),
-                    "if": ifname(node, m.group(5))})
+        t = float(m.group(1))
+        out.append({"age": max(0.0, now - t) if now is not None else t, "ip": ip, "flags": m.group(3),
+                    "mac": m.group(4), "if": ifname(node, m.group(5))})
     return out
 
 
@@ -964,7 +1030,9 @@ def arp(node, w: list[str]) -> str:
             static = "S" in n["flags"]
             n_st += static
             n_dyn += not static
-            exp = "" if static else str(max(0, 20 - int(n["age"] // 60)))
+            from .startup import ARP_AGE
+
+            exp = "" if static else str(max(0, -(-(ARP_AGE - int(n["age"])) // 60)))  # 剩余分钟，向上取整
             rows.append(f"{n['ip']:<15} {hwmac(n['mac']):<15} {exp:<9} {('S--' if static else 'D-0'):<11} "
                         f"{n['if']:<14} {st.get('vrf') or ''}")
     out = ["IP ADDRESS      MAC ADDRESS     EXPIRE(M) TYPE        INTERFACE      VPN-INSTANCE",
@@ -1036,7 +1104,7 @@ def clock(node=None) -> str:
 
 def _cpu_pct() -> float:
     def snap():
-        v = [int(x) for x in open("/proc/stat").readline().split()[1:]]
+        v = [int(x) for x in Path("/proc/stat").read_text().splitlines()[0].split()[1:]]
         return sum(v), v[3] + (v[4] if len(v) > 4 else 0)
     t1, i1 = snap()
     time.sleep(0.2)
@@ -1065,7 +1133,7 @@ def cpu_usage(node) -> str:
 
 def memory_usage(node) -> str:
     mi = {}
-    for line in open("/proc/meminfo"):
+    for line in Path("/proc/meminfo").read_text().splitlines():
         k, v = line.split(":", 1)
         mi[k] = int(v.split()[0])
     total = mi.get("MemTotal", 0)
@@ -1135,8 +1203,13 @@ def handle(shell, what: str) -> str | None:
             return bgp_peer(n, "ipv6 unicast", "Address Family:IPv6 Unicast")
         if w[:3] == ["bgp", "evpn", "peer"]:
             return bgp_peer(n, "l2vpn evpn", "Address Family:L2VPN EVPN")
-        if w[:3] == ["bgp", "vpnv4", "all"] and "peer" in w:
-            return bgp_peer(n, "ipv4 vpn", "Address Family:VPNv4")
+        if w[:2] in (["bgp", "vpnv4"], ["bgp", "vpnv6"]) and len(w) >= 4:
+            fam = "ipv6" if w[1] == "vpnv6" else "ipv4"
+            vrf = w[3] if w[2] == "vpn-instance" and len(w) >= 5 else ""
+            if w[-1] == "peer":
+                return bgp_vpn_peer(n, fam, vrf)
+            if w[-1] == "routing-table":
+                return bgp_vpn_routes(n, fam, vrf)
         if w[:2] == ["bgp", "routing-table"]:
             return bgp_routes(n, "ipv4 unicast")
         if w[:3] == ["bgp", "ipv6", "routing-table"]:

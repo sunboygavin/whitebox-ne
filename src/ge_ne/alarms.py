@@ -113,3 +113,18 @@ def publish(kind: str, payload: dict) -> None:
             q.put_nowait(ev)
         except queue.Full:
             pass
+
+
+def wait_saved(q: queue.Queue, root: str, timeout: float) -> bool:
+    """常驻服务的对账节拍：本网元配置一保存就返回 True，否则最多等 timeout 秒返回 False。
+
+    取代固定 sleep 轮询，配置改动即时生效；其他事件直接丢弃。"""
+    end = time.monotonic() + timeout
+    while (left := end - time.monotonic()) > 0:
+        try:
+            ev = q.get(timeout=left)
+        except queue.Empty:
+            return False
+        if ev.get("kind") == "state-saved" and ev.get("root") == root:
+            return True
+    return False

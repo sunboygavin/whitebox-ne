@@ -80,7 +80,11 @@ ip netns exec inet sh -c 'ip link set lo up; ip link set ge000f up; ip addr add 
 mkdir -p "$EVID/www"; echo lan-web > "$EVID/www/index.html"
 ip netns exec lan sh -c "cd '$EVID/www' && exec python3 -m http.server 80 --bind 10.1.0.10" >/dev/null 2>&1 &
 ip netns exec inet sh -c "cd '$EVID/www' && exec python3 -m http.server 80" >"$EVID/inet-http.log" 2>&1 &
-sleep 1
+# 等两边的测试服务真正开始监听（本机负载高时 python http.server 起来要十几秒，没起来就测会误判 NAT Server 不通）
+for _ in $(seq 60); do
+  ip netns exec lan ss -ltn | grep -q '10.1.0.10:80 ' && ip netns exec inet ss -ltn | grep -q ':80 ' && break
+  sleep 0.5
+done
 
 log "===== 2. 华为命令配置 ====="
 cli fw1 "system-view" "sysname FW1" \
@@ -168,6 +172,10 @@ log "===== 7. 统计与重置 ====="
 show fw1 "display firewall statistics" | tee -a "$REPORT"
 cli fw1 "reset firewall session table" && ok "reset firewall session table"
 cli fw1 "reset nat session all" && ok "reset nat session all"
+# 清会话后 NAT Server 与 Easy-IP 必须照常工作（VPP 清会话会丢静态映射查表项，实现上改为重建）
+http_retry() { for _ in 1 2 3; do http_ok "$1" "$2" && return 0; sleep 1; done; return 1; }
+if http_retry inet http://198.51.100.1:8080/ && http_retry lan http://198.51.100.20/; then ok "清 NAT 会话后 NAT Server / Easy-IP 照常"
+else bad "清 NAT 会话后 NAT 失效"; fi
 
 log "===== 8. IPv6：安全策略（有状态）与接口报文过滤 traffic-filter（ACL6）====="
 V6H="python3 ${ROOT}/tests/v6host.py"

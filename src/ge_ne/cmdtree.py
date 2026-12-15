@@ -293,6 +293,32 @@ PARAM_HELP = {
 RANGE_RE = re.compile(r"^<(\d+)-(\d+)>$")
 
 
+def _contiguous(tok: str, wildcard: bool) -> bool:
+    v = int(ipaddress.IPv4Address(tok))
+    if wildcard:
+        v = ~v & 0xFFFFFFFF
+    plen = bin(v).count("1")
+    return v == (0xFFFFFFFF << (32 - plen)) & 0xFFFFFFFF
+
+
+def is_rd(tok: str) -> bool:
+    """RD / VPN Target（RFC 4364 三种格式，与 GoBGP ParseRouteDistinguisher 一致）：
+    2 字节 AS:4 字节编号、IPv4:2 字节编号、4 字节 AS（或 x.y 点分）:2 字节编号"""
+    m = re.fullmatch(r"(.+):(\d+)", tok)
+    if not m:
+        return False
+    a, nn = m.group(1), int(m.group(2))
+    if a.isdigit():
+        asn = int(a)
+        if asn <= 0xFFFF:
+            return nn <= 0xFFFFFFFF
+        return asn <= 0xFFFFFFFF and nn <= 0xFFFF
+    if re.fullmatch(r"\d+\.\d+", a):  # 4 字节 AS 点分写法
+        hi, lo = (int(x) for x in a.split("."))
+        return hi <= 0xFFFF and lo <= 0xFFFF and nn <= 0xFFFF
+    return _is_ipv4(a) and nn <= 0xFFFF
+
+
 def _is_ipv4(tok: str) -> bool:
     try:
         ipaddress.IPv4Address(tok)
@@ -325,8 +351,14 @@ def param_ok(param: str, tok: str) -> bool:
             return "/" in tok or ":" in tok
         except ValueError:
             return False
-    if param in ("<MASK>", "<WILDCARD>"):
-        return _is_ipv4(tok) or (tok.isdigit() and 0 <= int(tok) <= 128)
+    if param == "<MASK>":
+        # IPv4 掩码：点分必须连续（255.255.0.255 不行），长度 0-32
+        return (tok.isdigit() and 0 <= int(tok) <= 32) or (_is_ipv4(tok) and _contiguous(tok, False))
+    if param == "<WILDCARD>":
+        # 反掩码：0.0.0.255 这类连续通配符，或长度 0-32
+        return (tok.isdigit() and 0 <= int(tok) <= 32) or (_is_ipv4(tok) and _contiguous(tok, True))
+    if param == "<RD>":
+        return is_rd(tok)
     if param in ("<PREFIX4>", "<PREFIX6>"):
         try:
             net = ipaddress.ip_network(tok, strict=False)
@@ -546,6 +578,14 @@ COMMON = [
     "display srv6-te policy [ <STRING> ]",
     "display srv6-te steering",
     "display bgp evpn peer",
+    "display bgp vpnv4 all peer",
+    "display bgp vpnv4 vpn-instance <STRING> peer",
+    "display bgp vpnv4 all routing-table",
+    "display bgp vpnv4 vpn-instance <STRING> routing-table",
+    "display bgp vpnv6 all peer",
+    "display bgp vpnv6 vpn-instance <STRING> peer",
+    "display bgp vpnv6 all routing-table",
+    "display bgp vpnv6 vpn-instance <STRING> routing-table",
     "display bgp evpn all routing-table [ prefix-route ]",
     "display ip routing-table vpn-instance <STRING> [ <A.B.C.D> [ <MASK> ] ] [ verbose ]",
     "display ipv6 routing-table vpn-instance <STRING> [ <X:X::X:X> [ <0-128> ] ] [ verbose ]",
@@ -598,6 +638,7 @@ SYSTEM = [
     "rip [ <1-65535> ]",
     "vlan <1-4094>",
     "ip vpn-instance <STRING>",
+    "undo ip vpn-instance <STRING>",
     "route-policy <STRING> { permit | deny } node <0-65535>",
     "undo route-policy <STRING>",
     "evpn vni <1-16777215> rd <RD> rt <RD> mac <STRING> interface <IFNAME>",
@@ -614,7 +655,7 @@ INTERFACE = [
     "ip address <A.B.C.D> <MASK> [ sub ]",
     "undo ip address [ <A.B.C.D> <MASK> [ sub ] ]",
     "undo ipv6 address [ <X:X::X:X> [ <0-128> ] ]",
-    "undo ipv6 address <PREFIX>",
+    "undo ipv6 address <PREFIX6>",
     "undo mtu",
     "ipv6 enable",
     "undo ipv6 enable",
@@ -686,16 +727,39 @@ BGP = [
     "ipv6-family unicast",
     "ipv4-family vpn-instance <STRING>",
     "ipv6-family vpn-instance <STRING>",
+    "undo ipv4-family vpn-instance <STRING>",
+    "undo ipv6-family vpn-instance <STRING>",
     "l2vpn-family evpn",
+    # BGP 视图下的 network 作用于 IPv4 单播地址族（VRP 行为）
+    "network <A.B.C.D> [ <MASK> ]",
+    "undo network <A.B.C.D> [ <MASK> ]",
 ]
 
 BGP_AF = [
     "network <A.B.C.D> [ <MASK> ]",
     "network <X:X::X:X> <0-128>",
     "undo network <A.B.C.D> [ <MASK> ]",
+    "undo network <X:X::X:X> <0-128>",
     "import-route { direct | static | ospf | ospfv3 | isis | rip } [ <1-65535> ]",
     "undo import-route { direct | static | ospf | ospfv3 | isis | rip } [ <1-65535> ]",
     "peer <IPADDR> enable",
+    "undo peer <IPADDR> enable",
+]
+
+# BGP 视图下 ipv4-family / ipv6-family vpn-instance <名>：VPN 实例地址族（PE-CE 邻居、发布 VPN 路由）
+BGP_VPN_AF = [
+    "peer <IPADDR> as-number <AS>",
+    "undo peer <IPADDR>",
+    "peer <IPADDR> enable",
+    "undo peer <IPADDR> enable",
+    "peer <IPADDR> description <TEXT>",
+    "undo peer <IPADDR> description",
+    "network <A.B.C.D> [ <MASK> ]",
+    "network <X:X::X:X> <0-128>",
+    "undo network <A.B.C.D> [ <MASK> ]",
+    "undo network <X:X::X:X> <0-128>",
+    "import-route { direct | static | ospf | ospfv3 | isis | rip } [ <1-65535> ]",
+    "undo import-route { direct | static | ospf | ospfv3 | isis | rip } [ <1-65535> ]",
     "advertise l2vpn evpn",
     "undo advertise l2vpn evpn",
     "segment-routing ipv6 locator <STRING> evpn",
@@ -844,6 +908,7 @@ VIEWS: dict[str, list[str]] = {
     "ospfv3-area": _o3.OSPFV3_AREA_PATTERNS,
     "bgp": BGP,
     "bgp-af": BGP_AF,
+    "bgp-vpn-af": BGP_VPN_AF,
     "isis": ISIS,
     "vlan": ["description <TEXT>"],
     # 实例视图下的 RD / VPN Target 两个地址族共用；地址族视图下的只给本地址族

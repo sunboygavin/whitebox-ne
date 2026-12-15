@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import ipaddress
 import re
 import shlex
 import time
@@ -13,9 +14,36 @@ from pathlib import Path
 
 from . import cmdtree, frrmap
 from .backend import CommandError, LiveBackend
-from .node import Node, prefix_len
+from .node import Node
 from .profile import FeatureDisabled, load_profile
 
+
+
+def _net_cidr(net: str, mask: str) -> tuple[str, str]:
+    """network <地址> [<掩码>] -> (cidr, 错误)。掩码可写点分或长度；点分掩码必须连续；
+    主机位必须为 0（VRP：The specified network address is invalid）。省略掩码按主机路由。"""
+    import ipaddress as _ip
+
+    try:
+        if ":" in net:
+            plen = int(mask) if mask else 128
+            if not 0 <= plen <= 128:
+                return "", "Error: Wrong parameter found at '^' position.（IPv6 前缀长度 0-128）"
+        else:
+            if not mask:
+                plen = 32
+            elif "." in mask:
+                plen = _ip.IPv4Network(f"0.0.0.0/{mask}").prefixlen  # 不连续的掩码在这里报错
+            else:
+                plen = int(mask)
+                if not 0 <= plen <= 32:
+                    return "", "Error: Wrong parameter found at '^' position.（IPv4 掩码长度 0-32）"
+        nw = _ip.ip_network(f"{net}/{plen}", strict=True)
+    except ValueError as exc:
+        if "host bits" in str(exc):
+            return "", f"Error: 网段地址 {net} 与掩码不匹配（主机位不为 0）"
+        return "", f"Error: 掩码 {mask} 不合法（必须是连续的掩码）"
+    return str(nw), ""
 
 class Shell:
     def __init__(self, node: Node):
@@ -78,7 +106,7 @@ class Shell:
             return f"[{name}-ospfv3-{self.ctx.get('ospfv3', '1')}-area-{self.ctx.get('ospfv3_area')}]"
         if v == "bgp":
             return f"[{name}-bgp]"
-        if v == "bgp-af":
+        if v in ("bgp-af", "bgp-vpn-af"):
             baf = self.ctx.get("bgp_af", "ipv4")
             if baf.startswith("vpn6-"):
                 return f"[{name}-bgp-6-{baf[5:]}]"
@@ -91,7 +119,10 @@ class Shell:
             num = self.ctx.get("acl") or ""
             kind = "basic" if num.isdigit() and int(num) < 3000 else "adv"
             six = "6" if self.ctx.get("acl_fam") == "ipv6" else ""
-            return f"[{name}-acl{six}-{kind}-{num}]" if num.isdigit() else f"[{name}-acl-{num}]"
+            from . import acl as _acl
+
+            nm = (_acl.get(self.node, self.ctx.get("acl_fam") or "ipv4", num) or {}).get("name") or num
+            return f"[{name}-acl{six}-{kind}-{nm}]"
         if v == "srv6":
             return f"[{name}-segment-routing-ipv6]"
         if v == "locator":
@@ -717,18 +748,44 @@ class Shell:
             except ValueError as exc:
                 return f"Error: {exc}"
             self.ctx["bgp_af"] = ("vpn6-" if fam == "ipv6" else "vpn-") + parts[2]
-            self.stack.append("bgp-af")
+            self.stack.append("bgp-vpn-af")
             return ""
+        if self.view == "bgp" and parts[:1] == ["undo"] and parts[2:3] == ["vpn-instance"] and \
+                parts[1] in ("ipv4-family", "ipv6-family") and len(parts) >= 4:
+            try:
+                self.node.bgp_vpn_af_undo(parts[3], "ipv6" if parts[1] == "ipv6-family" else "ipv4")
+            except ValueError as exc:
+                return f"Error: {exc}"
+            self.node.save()
+            return ""
+        if self.view == "bgp" and (parts[0] == "network" or parts[:2] == ["undo", "network"]):
+            # BGP 视图下的 network 就是 IPv4 单播地址族的 network（VRP 行为）
+            saved = self.ctx.get("bgp_af")
+            self.ctx["bgp_af"] = "ipv4"
+            try:
+                return self._bgp_af(parts)
+            finally:
+                if saved is None:
+                    self.ctx.pop("bgp_af", None)
+                else:
+                    self.ctx["bgp_af"] = saved
         if self.view == "bgp" and parts[:2] == ["undo", "peer"] and len(parts) > 3:
             return self._bgp_peer_attr_undo(parts[2], parts[3])
         if self.view == "bgp" and parts[:2] == ["undo", "peer"]:
-            self.node.undo_bgp_peer(parts[2])
+            try:
+                self.node.undo_bgp_peer(parts[2])
+            except ValueError as exc:
+                return f"Error: {exc}"
             self.node.save()
             return ""
         if self.view == "bgp" and parts[0] == "peer" and len(parts) >= 3 and parts[2] != "as-number":
             return self._bgp_peer_attr(parts)
         if self.view == "bgp-af":
             return self._bgp_af(parts)
+        if self.view == "bgp-vpn-af":
+            r = self._bgp_vpn_af(parts)
+            if r is not None:
+                return r
         if self.view == "isis" and parts[:2] == ["cost-style", "wide"]:
             self.node.backend.frr_set(f"router isis {self.ctx['isis']}", "metric-style wide", "exit")
             return ""
@@ -1025,13 +1082,25 @@ class Shell:
         if proto == "ospf":
             n.ospf = None
             n.backend.frr_set("no router ospf")
+            n.drop_gen(lambda h: h.startswith("ospf "))
             n.drop_extra(lambda key, x: key == "ospf" or (key.startswith("interface ") and x.startswith("ospf ")))
         elif proto == "bgp":
-            n.bgp = None
+            if n.bgp and n.bgp.get("asn") != ident:
+                return f"Error: 本设备 BGP 进程的 AS 号是 {n.bgp['asn']}"
+            # VPN 实例的 BGP 先删（FRR 有 VRF 实例时不让删公网实例）
+            vrfs = sorted(set((n.bgp or {}).get("vpn") or {}) | set((n.bgp or {}).get("vpn6") or {}))
+            if vrfs:
+                n.backend.frr_set(*[f"no router bgp {ident} vrf {v}" for v in vrfs])
+                for v in vrfs:
+                    n.vrfs.get(v, {}).pop("_frr_evpn", None)
             n.backend.frr_set(f"no router bgp {ident}")
+            n.bgp = None
+            n.drop_gen(lambda h: h.startswith("bgp "))
+            n._write_zvpp()
         elif proto == "isis":
             n.isis = None
             n.backend.frr_set(f"no router isis {ident}")
+            n.drop_gen(f"isis {ident}")
             n.drop_extra(lambda key, x: key == "isis" or (key.startswith("interface ") and x.startswith("isis ")))
         n.save()
         return ""
@@ -1074,6 +1143,9 @@ class Shell:
         elif what == "timer" and "keepalive" in parts and "hold" in parts:
             ka = parts[parts.index("keepalive") + 1]
             hold = parts[parts.index("hold") + 1]
+            # VRP：保持时间为 0（不检测）或 3-65535，且不小于 3 倍存活时间
+            if int(hold) != 0 and (int(hold) < 3 or int(hold) < 3 * int(ka)):
+                return "Error: 保持时间必须为 0，或不小于 3 且不小于 3 倍存活时间（hold >= 3 × keepalive）"
             n.bgp_peer_attr(ip, f"timers {ka} {hold}")
         elif what == "password" and len(parts) >= 5:
             from .oam import decrypt, is_cipher
@@ -1111,6 +1183,13 @@ class Shell:
 
             self._log_component_error(line, str(exc))
             return facade.error_text(self.node, str(exc))
+        if out.strip().startswith("%"):
+            # FRR 拒绝：不进配置、不进视图
+            from . import facade
+
+            self._log_component_error(line, out)
+            return facade.error_text(self.node, out)
+        path = self._hw_path()
         new_view = frrmap.entering(self.view, line)
         if new_view:
             if new_view == "keychain":
@@ -1122,14 +1201,75 @@ class Shell:
             elif new_view == "bfd-profile":
                 self.ctx["bfd_profile"] = tokens[-1]
             self.stack.append(new_view)
-        self.node.gen_lines.append({"ctx": ctx_lines, "frr": frr_cmd, "hw": line})
+            if path is not None:
+                self.ctx.setdefault("_genpath", {})[new_view] = path + [line]
+        self._record_gen(path, ctx_lines, frr_cmd, line, hw, m.expanded)
         self.node.save()
-        if out.strip().startswith("%"):
-            from . import facade
-
-            self._log_component_error(line, out)
-            return facade.error_text(self.node, out)
         return ""
+
+    def _hw_path(self) -> list[str] | None:
+        """当前视图在华为配置里的位置：各级视图的头一行（如 ["bgp 100", "ipv4-family unicast"]）。
+        生成命令据此渲染进所属配置块；认不出的视图返回 None（退回注释形式）。"""
+        c = self.ctx
+        n = self.node
+        out: list[str] = []
+        for v in self.stack:
+            if v in ("user", "system"):
+                continue
+            gp = (c.get("_genpath") or {}).get(v)
+            if gp is not None:
+                out = list(gp)
+            elif v == "interface":
+                out.append(f"interface {c.get('if')}")
+            elif v == "bgp":
+                out.append(f"bgp {(n.bgp or {}).get('asn', c.get('bgp', ''))}")
+            elif v == "bgp-af":
+                out.append(f"{c.get('bgp_af', 'ipv4')}-family unicast")
+            elif v == "bgp-vpn-af":
+                baf = c.get("bgp_af", "")
+                fam, vrf = ("ipv6", baf[5:]) if baf.startswith("vpn6-") else ("ipv4", baf[4:])
+                out.append(f"{fam}-family vpn-instance {vrf}")
+            elif v == "bgp-evpn":
+                out.append("l2vpn-family evpn")
+            elif v == "isis":
+                out.append(f"isis {c.get('isis')}")
+            elif v == "ospf":
+                out.append(f"ospf {c.get('ospf', '1')}")
+            elif v == "ospf-area":
+                a = str(c.get("area", "0"))
+                out.append("area " + (str(ipaddress.IPv4Address(int(a))) if a.isdigit() else a))
+            else:
+                return None
+        return out
+
+    def _record_gen(self, path, ctx_lines, frr_cmd: str, line: str, tpl: str, expanded: list[str]) -> None:
+        """记一条生成命令。undo 抵消之前的正向命令（连同它进入的子视图里的命令）；同一参数重配覆盖旧值。"""
+        gl = self.node.gen_lines
+        if path is None:
+            gl.append({"ctx": ctx_lines, "frr": frr_cmd, "hw": line})
+            return
+
+        def drop(pred) -> bool:
+            hit = [g for g in gl if g.get("path") == path and pred(g["hw"])]
+            for g in hit:
+                sub = path + [g["hw"]]
+                gl[:] = [x for x in gl if x is not g and (x.get("path") or [])[:len(sub)] != sub]
+            return bool(hit)
+
+        if line.startswith("undo "):
+            body = line[5:]
+            if drop(lambda h: h == body or h.startswith(body + " ")):
+                return  # 撤掉了之前配的，配置里不再出现
+        else:
+            # 重新打开某个缺省开着、之前被 undo 掉的功能：去掉那条 undo
+            drop(lambda h: h.startswith("undo ") and (line == h[5:] or line.startswith(h[5:] + " ")))
+            params = [i for i, t in enumerate(tpl.split()) if t.startswith("<")]
+            if len(params) >= 2 and params[-1] == len(tpl.split()) - 1 and len(expanded) == len(tpl.split()):
+                # 形如 peer <A> weight <N>：同一对象的同一参数只留最新值
+                head = " ".join(expanded[:-1]) + " "
+                drop(lambda h: h.startswith(head) and len(h.split()) == len(expanded))
+            drop(lambda h: h == line)
+        gl.append({"ctx": ctx_lines, "frr": frr_cmd, "hw": line, "path": path})
 
     def _srv6_evpn(self, parts: list[str]) -> str | None:
         """L3EVPN/L3VPN over SRv6（BE/TE）相关华为命令。不是这些命令返回 None。"""
@@ -1144,6 +1284,12 @@ class Shell:
             return b[b.index(key) + 1] if key in b and b.index(key) + 1 < len(b) else default
 
         # ---- VPN 实例
+        if v == "system" and b[:2] == ["ip", "vpn-instance"] and len(b) >= 3 and undo:
+            try:
+                n.vpn_instance_undo(b[2])
+            except ValueError as exc:
+                return f"Error: {exc}"
+            return ""
         if v == "system" and b[:2] == ["ip", "vpn-instance"] and len(b) >= 3 and not undo:
             n.vpn_instance(b[2])
             self.ctx["vrf"] = b[2]
@@ -1258,7 +1404,7 @@ class Shell:
         baf = self.ctx.get("bgp_af") or ""
         fam = "ipv6" if baf.startswith("vpn6-") else "ipv4"
         vrf = baf.split("-", 1)[1] if baf.startswith(("vpn-", "vpn6-")) else ""
-        if v == "bgp-af" and vrf:
+        if v == "bgp-vpn-af" and vrf:
             if b[0] == "import-route" and len(b) >= 2:
                 if undo:
                     n.bgp_vpn_set(vrf, fam, undo_import=b[1])
@@ -1277,8 +1423,6 @@ class Shell:
             if b[:3] == ["segment-routing", "ipv6", "traffic-engineer"]:
                 n.bgp_vpn_set(vrf, fam, te=not undo)
                 return ""
-            if b[0] == "network" and len(b) >= 2:
-                return "Error: VPN 实例地址族里请用 import-route 引入路由"
         # ---- route-policy（颜色）
         if v == "system" and b[0] == "route-policy" and len(b) >= 4 and not undo:
             rp = n.route_policies.setdefault(b[1], {"nodes": {}, "color": 0})
@@ -1305,25 +1449,57 @@ class Shell:
             return ""
         return None
 
+    def _bgp_vpn_af(self, parts: list[str]) -> str | None:
+        """ipv4-family / ipv6-family vpn-instance 视图：PE-CE 邻居与 VPN 路由发布（存进本 VPN 实例地址族，
+        下发到 router bgp <as> vrf <名>）。import-route、advertise、segment-routing 由 _srv6_evpn 处理。"""
+        n = self.node
+        baf = self.ctx.get("bgp_af", "")
+        fam, vrf = ("ipv6", baf[5:]) if baf.startswith("vpn6-") else ("ipv4", baf[4:])
+        undo = parts[0] == "undo"
+        body = parts[1:] if undo else parts
+        try:
+            if body[0] == "peer" and len(body) >= 2:
+                ip = body[1]
+                if not undo and body[2:3] == ["as-number"]:
+                    n.bgp_vpn_peer(vrf, fam, ip, body[3])
+                elif body[2:3] == ["enable"]:
+                    n.bgp_vpn_peer_enable(vrf, fam, ip, not undo)
+                elif body[2:3] == ["description"]:
+                    n.bgp_vpn_peer_desc(vrf, fam, ip, "" if undo else " ".join(body[3:]))
+                elif undo and len(body) == 2:
+                    n.bgp_vpn_peer_undo(vrf, fam, ip)
+                else:
+                    return None
+            elif body[0] == "network" and len(body) >= 2:
+                cidr, err = _net_cidr(body[1], body[2] if len(body) > 2 else "")
+                if err:
+                    return err
+                n.bgp_vpn_network(vrf, fam, cidr, undo)
+            else:
+                return None
+        except ValueError as exc:
+            return f"Error: {exc}"
+        n.save()
+        return ""
+
     def _bgp_af(self, parts: list[str]) -> str:
         n = self.node
         af = self.ctx.get("bgp_af", "ipv4")
         undo = parts[0] == "undo"
         body = parts[1:] if undo else parts
         if body[0] == "network":
-            net = body[1]
-            if ":" in net:
-                cidr = f"{net}/{body[2]}" if len(body) > 2 else net
-            elif len(body) > 2:
-                cidr = f"{net}/{prefix_len(body[2])}"
-            else:
-                cidr = f"{net}/32" if net.count(".") == 3 else net
+            cidr, err = _net_cidr(body[1], body[2] if len(body) > 2 else "")
+            if err:
+                return err
+            if (":" in cidr) != (af == "ipv6"):
+                return f"Error: {af}-family unicast 下只能发布 {'IPv6' if af == 'ipv6' else 'IPv4'} 网段"
             if undo:
-                if n.bgp:
-                    n.bgp["networks"] = [c for c in n.bgp.get("networks", []) if c != cidr]
+                if cidr not in (n.bgp or {}).get("networks", []):
+                    return f"Error: 网段 {cidr} 没有配置"
                 famname = "ipv6" if ":" in cidr else "ipv4"
                 n.backend.frr_set(f"router bgp {n.bgp['asn']}", f"address-family {famname} unicast",
                                   f"no network {cidr}", "exit-address-family", "exit")
+                n.bgp["networks"] = [c for c in n.bgp.get("networks", []) if c != cidr]
             else:
                 n.bgp_network(cidr)
         elif body[0] == "import-route":
@@ -1332,14 +1508,22 @@ class Shell:
             famname = "ipv6" if af == "ipv6" else "ipv4"
             if not any(p["ip"] == body[1] for p in n.bgp.get("peers") or []):
                 return f"Error: 对等体 {body[1]} 不存在，先配置 peer {body[1]} as-number"
-            on = n.bgp.setdefault("af_peers", {}).setdefault(famname, [])
-            if undo and body[1] in on:
-                on.remove(body[1])
-            elif not undo and body[1] not in on:
-                on.append(body[1])
             n.backend.frr_set(f"router bgp {n.bgp['asn']}", f"address-family {famname} unicast",
                               ("no " if undo else "") + f"neighbor {body[1]} activate",
                               "exit-address-family", "exit")
+            on = n.bgp.setdefault("af_peers", {}).setdefault(famname, [])
+            off = n.bgp.setdefault("af_peers_off", {}).setdefault(famname, [])
+            # 同族邻居建立时缺省已在单播地址族使能（VRP 与 FRR 一致）；去使能要显示成 undo peer X enable
+            if undo:
+                if body[1] in on:
+                    on.remove(body[1])
+                if body[1] not in off:
+                    off.append(body[1])
+            else:
+                if body[1] in off:
+                    off.remove(body[1])
+                if body[1] not in on:
+                    on.append(body[1])
         else:
             return f"Error: 地址族视图无法识别: {' '.join(parts)}"
         n.save()
@@ -1580,10 +1764,29 @@ class Shell:
             "isis": lambda b: b[0].startswith("isis "),
             "ospf": lambda b: b[0].startswith("ospf "),
             "ospfv3": lambda b: b[0].startswith("ospfv3 "),
-            "vpn": lambda b: b[0] == f"ip vpn-instance {self.ctx.get('vpn')}",
+            "vpn": lambda b: b[0] == f"ip vpn-instance {self.ctx.get('vrf')}",
+            "vpn-af": lambda b: b[0] == f"ip vpn-instance {self.ctx.get('vrf')}",
             "srv6": lambda b: b[0] == "segment-routing ipv6",
             "telemetry": lambda b: b[0] == "telemetry",
         }.get(v)
+        if v in ("bgp-af", "bgp-vpn-af", "bgp-evpn"):
+            # 地址族视图：只显示本地址族的子块（与 VRP 一致）
+            baf = self.ctx.get("bgp_af", "ipv4")
+            if v == "bgp-evpn":
+                want = " l2vpn-family evpn"
+            elif baf.startswith(("vpn-", "vpn6-")):
+                fam, vrf = ("ipv6", baf[5:]) if baf.startswith("vpn6-") else ("ipv4", baf[4:])
+                want = f" {fam}-family vpn-instance {vrf}"
+            else:
+                want = f" {baf}-family unicast"
+            for b in blocks:
+                if b[0].startswith("bgp "):
+                    i = next((k for k, l in enumerate(b) if l == want), None)
+                    if i is None:
+                        return "#"
+                    j = next((k for k in range(i + 1, len(b)) if not b[k].startswith("  ")), len(b))
+                    return "\n".join(["#", *b[i:j]]) + "\n#"
+            return "#"
         if head is None:
             # 更深的视图：取第一个顶层祖先视图的块
             for anc in reversed(self.stack[:-1]):

@@ -154,7 +154,9 @@ int vppapi_route(int is_add, uint32_t table_id, int af, const uint8_t *prefix,
 		const struct vppapi_path *s = &paths[i];
 		memset(p, 0, sizeof(*p));
 		p->sw_if_index = s->sw_if_index;
-		p->table_id = table_id;
+		/* 没有出接口时 VPP 在 path.table_id 指的表里递归解析下一跳（fib_api_path_decode）：
+		 * 跨 VRF 路由要填下一跳所在 VRF 的表，不是路由自己的表 */
+		p->table_id = s->has_nh_table ? s->nh_table : table_id;
 		p->rpf_id = ~0;
 		p->weight = s->weight ? s->weight : 1;
 		p->preference = 0;

@@ -478,10 +478,13 @@ SHIM_EXPORT int bind(int fd, const struct sockaddr *sa, socklen_t len)
 	s = get(fd);
 	if (!s)
 		return real_bind(fd, sa, len);
+	/* 收包线程按这些字段匹配套接字（sock_matches），改字段与它互斥，避免读到改了一半的地址 */
+	pthread_mutex_lock(&lock);
 	if (s->kind == SK_PKT) {
 		const struct sockaddr_ll *ll = (const void *)sa;
 		s->bind_sw = ifindex_to_sw(ll->sll_ifindex);
 		s->bound = 1;
+		pthread_mutex_unlock(&lock);
 		return 0;
 	}
 	if (sa->sa_family == AF_INET) {
@@ -495,6 +498,7 @@ SHIM_EXPORT int bind(int fd, const struct sockaddr *sa, socklen_t len)
 		s->lport = ntohs(in6->sin6_port);
 	}
 	s->bound = 1;
+	pthread_mutex_unlock(&lock);
 	/* 只为监听端口登记截获；BFD 等发送用的临时源端口不需要 */
 	if (s->kind == SK_UDP && s->lport && s->lport < 49152) {
 		struct cpb_register r = {.kind = CPB_K_UDP_PORT,
@@ -552,6 +556,7 @@ SHIM_EXPORT int connect(int fd, const struct sockaddr *sa, socklen_t len)
 			note_connect(fd);
 		return rv;
 	}
+	pthread_mutex_lock(&lock);
 	if (sa->sa_family == AF_INET) {
 		const struct sockaddr_in *in = (const void *)sa;
 		memset(s->raddr, 0, 16);
@@ -563,6 +568,7 @@ SHIM_EXPORT int connect(int fd, const struct sockaddr *sa, socklen_t len)
 		s->rport = ntohs(in6->sin6_port);
 	}
 	s->connected = 1;
+	pthread_mutex_unlock(&lock);
 	return 0;
 }
 
@@ -607,13 +613,19 @@ SHIM_EXPORT int setsockopt(int fd, int level, int name, const void *val,
 		case SO_RCVBUF:
 		case SO_RCVBUFFORCE:
 			return real_setsockopt(fd, level, SO_RCVBUF, val, len);
-		case SO_BINDTODEVICE:
-			memset(s->bind_dev, 0, sizeof(s->bind_dev));
+		case SO_BINDTODEVICE: {
+			char dev[IFNAMSIZ] = {};
+			uint32_t sw;
+
 			if (val && len)
-				memcpy(s->bind_dev, val,
-				       len < IFNAMSIZ ? len : IFNAMSIZ - 1);
-			s->bind_sw = name_to_sw(s->bind_dev);
+				memcpy(dev, val, len < IFNAMSIZ ? len : IFNAMSIZ - 1);
+			sw = name_to_sw(dev);
+			pthread_mutex_lock(&lock);
+			memcpy(s->bind_dev, dev, sizeof(s->bind_dev));
+			s->bind_sw = sw;
+			pthread_mutex_unlock(&lock);
 			return 0;
+		}
 		default:
 			return 0;
 		}
@@ -692,6 +704,10 @@ SHIM_EXPORT int getsockopt(int fd, int level, int name, void *val,
 					break;
 				usleep(10000);
 			}
+			/* 3 秒还没建立：如实报超时，让 bgpd 按连接失败重试，
+			 * 而不是拿一个没有本端地址的连接继续（随后会被复位） */
+			if (i == 300)
+				*(int *)val = ETIMEDOUT;
 		}
 		return rv;
 	}

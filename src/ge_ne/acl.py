@@ -37,6 +37,13 @@ SYSTEM_PATTERNS = [
     "undo acl [ number ] <2000-3999>",
     "undo acl ipv6 [ number ] <2000-3999>",
     "undo acl { all | ipv6 all }",
+    # 命名 ACL：acl name <名> [ basic | advance | <编号> ]（不写类型为高级 ACL，编号自动分配）
+    "acl name <STRING> [ { basic | advance } ]",
+    "acl name <STRING> <2000-3999>",
+    "acl ipv6 name <STRING> [ { basic | advance } ]",
+    "acl ipv6 name <STRING> <2000-3999>",
+    "undo acl name <STRING>",
+    "undo acl ipv6 name <STRING>",
 ]
 ACL_VIEW_PATTERNS = [
     # 规则体由 parse_rule 逐项校验并给出具体报错（协议、地址、通配符、端口、icmp-type）
@@ -49,12 +56,16 @@ ACL_VIEW_PATTERNS = [
 ]
 INTERFACE_PATTERNS = [
     "traffic-filter { inbound | outbound } acl [ ipv6 ] <2000-3999>",
+    "traffic-filter { inbound | outbound } acl [ ipv6 ] name <STRING>",
     "undo traffic-filter { inbound | outbound } [ ipv6 ]",
     "undo traffic-filter { inbound | outbound } acl [ ipv6 ] <2000-3999>",
+    "undo traffic-filter { inbound | outbound } acl [ ipv6 ] name <STRING>",
 ]
 DISPLAY_PATTERNS = [
     "display acl { all | <2000-3999> }",
     "display acl ipv6 { all | <2000-3999> }",
+    "display acl name <STRING>",
+    "display acl ipv6 name <STRING>",
     "display traffic-filter applied-record [ interface <IFNAME> ]",
 ]
 KW_HELP = {
@@ -77,6 +88,20 @@ def _db(node) -> dict:
     d.setdefault("ipv4", {})
     d.setdefault("ipv6", {})
     return d
+
+
+def by_name(node, fam: str, name: str) -> str | None:
+    """命名 ACL 的内部编号（命名 ACL 与编号 ACL 同一张表，名字记在条目上）"""
+    for num, a in _db(node)[fam].items():
+        if a.get("name") == name:
+            return num
+    return None
+
+
+def label(node, fam: str, num: str) -> str:
+    """配置与显示里引用 ACL 的写法：命名的写 name <名>，编号的写编号"""
+    a = get(node, fam, num) or {}
+    return f"name {a['name']}" if a.get("name") else str(num)
 
 
 def _fam(v6: bool) -> str:
@@ -272,8 +297,10 @@ def handle_config(shell, parts: list[str]) -> str | None:
         if undo and rest == ["all"]:
             _db(node)[_fam(v6)] = {}
             return _done(node)
+        if rest[:1] == ["name"] and len(rest) >= 2:
+            return _named(shell, node, _fam(v6), rest[1], rest[2] if len(rest) > 2 else "", undo)
         if len(rest) != 1 or not rest[0].isdigit():
-            return None  # acl name 等交给原处理
+            return None
         num = int(rest[0])
         if not 2000 <= num <= 3999:
             return "Error: ACL 编号范围 2000-3999（基本 2000-2999，高级 3000-3999）"
@@ -343,6 +370,12 @@ def handle_config(shell, parts: list[str]) -> str | None:
         v6 = "ipv6" in rest
         nums = [x for x in rest if x.isdigit()]
         fam = _fam(v6)
+        if "name" in rest:
+            nm = rest[rest.index("name") + 1] if rest.index("name") + 1 < len(rest) else ""
+            num = by_name(node, fam, nm)
+            if num is None:
+                return f"Error: ACL {nm} 不存在，先执行 acl {'ipv6 ' if v6 else ''}name {nm}"
+            nums = [num]
         if undo:
             cur = (tf.get(dirn) or {}).get(fam)
             if nums and cur and cur != nums[0]:
@@ -362,6 +395,47 @@ def handle_config(shell, parts: list[str]) -> str | None:
             msg = (msg + "\n" if msg else "") + f"Info: ACL {'ipv6 ' if v6 else ''}{nums[0]} 还没有配置，暂按不过滤处理"
         return msg
     return None
+
+
+def _named(shell, node, fam: str, name: str, kind: str, undo: bool) -> str:
+    """acl [ipv6] name <名> [basic | advance | <编号>]：已存在就进入；新建时不写类型为高级 ACL，
+    编号从 2999（基本）/ 3999（高级）往下取第一个空闲的"""
+    if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_.-]{0,63}", name):
+        return "Error: ACL 名称以字母开头，只能含字母、数字和 _ . -，最长 64 个字符"
+    db = _db(node)[fam]
+    num = by_name(node, fam, name)
+    if undo:
+        if num is None:
+            return f"Error: ACL {name} 不存在"
+        used = [ifn for ifn, st in node.ifs.items()
+                for fams in (st.get("traffic_filter") or {}).values() if fams.get(fam) == num]
+        if used:
+            return f"Error: ACL {name} 正被接口 {', '.join(sorted(set(used)))} 的 traffic-filter 引用，先撤销"
+        db.pop(num)
+        return _done(node)
+    if num is not None:
+        want_basic = kind == "basic" or (kind.isdigit() and int(kind) < 3000)
+        if kind and (int(num) < 3000) != want_basic and kind != num:
+            return f"Error: ACL {name} 已存在且类型为{'基本' if int(num) < 3000 else '高级'}，不能改类型"
+        if kind.isdigit() and kind != num:
+            return f"Error: ACL {name} 已存在，编号为 {num}"
+    else:
+        if kind.isdigit():
+            if kind in db:
+                return f"Error: ACL 编号 {kind} 已被使用"
+            num = kind
+        else:
+            hi = 2999 if kind == "basic" else 3999
+            num = next((str(x) for x in range(hi, hi - 1000, -1) if str(x) not in db), None)
+            if num is None:
+                return "Error: ACL 编号已用完"
+        node.require("acl")
+        db[num] = {"desc": "", "step": 5, "rules": [], "name": name}
+    shell.ctx["acl"] = num
+    shell.ctx["acl_fam"] = fam
+    shell.stack.append("acl")
+    node.save()
+    return ""
 
 
 def _done(node) -> str:
@@ -502,7 +576,12 @@ def config_lines(node) -> list[str]:
     for fam in ("ipv4", "ipv6"):
         for num in sorted(d.get(fam, {}), key=int):
             a = d[fam][num]
-            lines.append(f"acl {'ipv6 ' if fam == 'ipv6' else ''}number {num}")
+            six = "ipv6 " if fam == "ipv6" else ""
+            if a.get("name"):
+                kind = "basic" if int(num) < 3000 else "advance"
+                lines.append(f"acl {six}name {a['name']} {kind}")
+            else:
+                lines.append(f"acl {six}number {num}")
             if a.get("desc"):
                 lines.append(f" description {a['desc']}")
             if a.get("step", 5) != 5:
@@ -520,7 +599,7 @@ def interface_lines(node, ifn: str) -> list[str]:
         for fam in ("ipv4", "ipv6"):
             num = (tf.get(dirn) or {}).get(fam)
             if num:
-                out.append(f" traffic-filter {dirn} acl {'ipv6 ' if fam == 'ipv6' else ''}{num}")
+                out.append(f" traffic-filter {dirn} acl {'ipv6 ' if fam == 'ipv6' else ''}{label(node, fam, num)}")
     return out
 
 
@@ -532,6 +611,11 @@ def display(node, w: list[str]) -> str | None:
         if rest[:1] == ["ipv6"]:
             fam, rest = "ipv6", rest[1:]
         d = _db(node)[fam]
+        if rest[:1] == ["name"] and len(rest) >= 2:
+            num = by_name(node, fam, rest[1])
+            if num is None:
+                return f"Info: ACL {rest[1]} 不存在"
+            rest = [num]
         nums = sorted(d, key=int) if rest[:1] == ["all"] or not rest else [rest[0]]
         out = []
         for num in nums:
@@ -539,7 +623,8 @@ def display(node, w: list[str]) -> str | None:
             if a is None:
                 return f"Info: ACL {'ipv6 ' if fam == 'ipv6' else ''}{num} 不存在"
             kind = "Basic" if int(num) < 3000 else "Advanced"
-            out.append(f"{kind} {'IPv6 ' if fam == 'ipv6' else ''}ACL {num}, {len(a['rules'])} rule"
+            nm = f"{a['name']} {num}" if a.get("name") else num
+            out.append(f"{kind} {'IPv6 ' if fam == 'ipv6' else ''}ACL {nm}, {len(a['rules'])} rule"
                        f"{'s' if len(a['rules']) != 1 else ''}")
             if a.get("desc"):
                 out.append(f"Description: {a['desc']}")
@@ -567,7 +652,7 @@ def display(node, w: list[str]) -> str | None:
             for dirn, fams in (st.get("traffic_filter") or {}).items():
                 for fam, num in fams.items():
                     ok = applied.get(ifn, {}).get("in" if dirn == "inbound" else "out") is not None
-                    rows.append(f"{ifn:<14}{dirn:<11}{('acl ipv6 ' if fam == 'ipv6' else 'acl ') + num:<22}"
+                    rows.append(f"{ifn:<14}{dirn:<11}{('acl ipv6 ' if fam == 'ipv6' else 'acl ') + label(node, fam, num):<22}"
                                 f"{'Success' if ok else 'Pending'}")
         return "\n".join(rows)
     return None

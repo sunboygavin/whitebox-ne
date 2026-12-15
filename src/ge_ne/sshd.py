@@ -27,7 +27,7 @@ try:
 except ImportError:  # 离线包装 python3-paramiko；缺失时服务不启动，display 里说明
     paramiko = None
 
-from . import aaa
+from . import aaa, alarms
 
 CLONE_NEWNET = 0x40000000
 _STATUS: dict = {}
@@ -403,13 +403,16 @@ class Manager:
             self.status["error"] = f"主机密钥生成失败: {exc}"
             self._dump()
             return
+        events = alarms.subscribe(64)
+        root = str(self.root)
         while True:
             try:
                 self.reconcile()
             except Exception as exc:  # noqa: BLE001
                 self.status["error"] = str(exc)
                 self._dump()
-            time.sleep(2)
+            # 配置保存后立即对账（开 SSH、改端口即时生效）；没有事件时每 2 秒兜底对账一次
+            alarms.wait_saved(events, root, 2)
 
     def reconcile(self) -> None:
         want = _desired(self.root)

@@ -919,8 +919,25 @@ class FirewallTest(unittest.TestCase):
         self.assertTrue(any(v.startswith("set acl-plugin interface host-ge001 output acl") for v in vpp))
         self.assertIn("nat44 plugin enable sessions 64000", vpp)
         self.assertIn("set interface nat44 out host-ge000 output-feature", vpp)
-        self.assertIn("nat44 add interface address host-ge000", vpp)
-        self.assertIn("nat44 add static mapping tcp local 10.1.0.10 80 external host-ge000 8080", vpp)
+        # Easy-IP 与 current-interface 的 NAT Server 都按接口当前地址显式下发（不跟随接口地址事件）
+        self.assertIn("nat44 add address 192.0.2.11", vpp)
+        self.assertNotIn("nat44 add interface address host-ge000", vpp)
+        self.assertIn("nat44 add static mapping tcp local 10.1.0.10 80 external 192.0.2.11 8080", vpp)
+        # 清 NAT 会话：关插件后整体重下，静态映射重新进查找表（不用 clear nat44 ed sessions）
+        n = len(be.calls)
+        sh.execute("return")
+        self.assertEqual(sh.execute("reset nat session all"), "")
+        after = [c[1] for c in be.calls[n:] if c[0] == "vpp"]
+        self.assertNotIn("clear nat44 ed sessions", after)
+        self.assertEqual(after[0], "nat44 plugin disable")
+        self.assertIn("nat44 add static mapping tcp local 10.1.0.10 80 external 192.0.2.11 8080", after)
+        # 接口换地址：NAT 随之按新地址重下
+        sh.execute("system-view")
+        sh.execute("interface GE0/0/0")
+        sh.execute("ip address 192.0.2.12 255.255.255.0")
+        vpp = [c[1] for c in be.calls if c[0] == "vpp"]
+        self.assertIn("nat44 add static mapping tcp local 10.1.0.10 80 external 192.0.2.12 8080", vpp)
+        self.assertIn("nat44 add address 192.0.2.12", vpp)
 
     def test_idempotent_and_running_config(self):
         sh, be = self._shell()

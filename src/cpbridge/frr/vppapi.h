@@ -21,6 +21,8 @@ struct vppapi_path {
 	uint8_t drop;	      /* 黑洞路由 */
 	uint8_t n_labels;
 	uint32_t labels[8];
+	uint8_t has_nh_table; /* 下一跳在另一个 VRF 里解析（nexthop-vrf / 跨 VRF 路由） */
+	uint32_t nh_table;
 };
 
 int vppapi_connect(const char *sock_path, const char *client_name);

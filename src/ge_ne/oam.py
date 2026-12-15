@@ -24,6 +24,8 @@ import threading
 import time
 from pathlib import Path
 
+from . import alarms
+
 SEVERITY = {"emergencies": 0, "alert": 1, "critical": 2, "error": 3, "warning": 4,
             "notification": 5, "informational": 6, "debugging": 7}
 FACILITY = {f"local{i}": 16 + i for i in range(8)}
@@ -489,6 +491,8 @@ class OamService:
         self.ntp_next = 0.0
 
     def run(self) -> None:
+        events = alarms.subscribe(64)
+        root = str(self.root)
         while True:
             try:
                 self.tick()
@@ -497,7 +501,7 @@ class OamService:
                     (self.root / "oam.err").write_text(str(exc), encoding="utf-8")
                 except Exception:
                     pass
-            time.sleep(3)
+            alarms.wait_saved(events, root, 3)  # 配置保存即刻对账，否则 3 秒一轮
 
     def _state(self) -> dict:
         return json.loads((self.root / "state.json").read_text(encoding="utf-8"))

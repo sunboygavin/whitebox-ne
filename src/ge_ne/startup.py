@@ -267,7 +267,9 @@ def _start_frr_cpbridge(name: str, log_dir: Path) -> list:
     vcl = _write_vcl_conf(log_dir, name)
     base_env = dict(os.environ)
     base_env.update({"CPB_SOCKET": paths["cpb"], "VPP_API_SOCKET": paths["api"],
-                     "ZVPP_CONF": paths["zvpp_conf"], "ZVPP_STATUS": paths["zvpp_status"]})
+                     "ZVPP_CONF": paths["zvpp_conf"], "ZVPP_STATUS": paths["zvpp_status"],
+                     # 有守护进程托管：zebra 与转发面断开后自行退出，由守护进程整组重启并全量重放
+                     "NE_SUPERVISED": "1"})
     if not Path(paths["zvpp_conf"]).exists():
         Path(paths["zvpp_conf"]).write_text("# zebra_vpp: VRF / SRv6（由管理面生成）\n", encoding="utf-8")
     from .supervisor import Child
@@ -331,6 +333,18 @@ def _wait_vtysh(name: str, timeout: float = 20) -> None:
         last = (proc.stdout or "") + (proc.stderr or "")
         time.sleep(0.4)
     raise SystemExit(f"FRR 实例 {name} 没有起来: {last}")
+
+
+ARP_AGE = 1200  # 动态 ARP / ND 老化时间（秒），与 VRP 缺省 20 分钟一致
+
+
+def _neighbor_aging(backend) -> None:
+    """转发面邻居表缺省不老化；设成与 VRP 一致的 20 分钟，display arp 的剩余时间才有意义"""
+    for fam in ("ip4", "ip6"):
+        try:
+            backend.vpp(f"set ip neighbor-config {fam} age {ARP_AGE}")
+        except Exception:  # noqa: BLE001
+            pass
 
 
 def _default_unreach(backend, table: int) -> None:
@@ -689,6 +703,7 @@ def start(profile_name: str, name: str, foreground: bool) -> None:
     port_mode = _create_ports(backend)
     if datapath == DATAPATH_CPBRIDGE:
         _default_unreach(backend, 0)
+    _neighbor_aging(backend)
     _prepare_frr(name)
     if datapath == DATAPATH_CPBRIDGE:
         frr_pids = _start_frr_cpbridge(name, log_dir)

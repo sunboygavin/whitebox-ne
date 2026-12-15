@@ -30,6 +30,7 @@
 #include "zebra/zebra_router.h"
 #include "zebra/zebra_dplane.h"
 #include "zebra/zebra_ns.h"
+#include "zebra/zebra_vrf.h"
 #include "zebra/interface.h"
 #include "zebra/ioctl.h"
 #include "zebra/rib.h"
@@ -145,9 +146,13 @@ static void zvpp_link_local(struct interface *ifp, const struct cpb_if *ci)
 		    IPV6_ADDR_SAME(&c->address->u.prefix6, &ll))
 			return;
 	rv = vppapi_ip6_link_local(ci->sw_if_index, ll.s6_addr);
-	if (rv)
+	if (rv) {
+		/* 转发面没装上就不报给协议进程（否则 IGP 用一个收不到包的地址当下一跳）；
+		 * 接口下次上报时再试 */
 		zlog_warn("vpp: %s link-local: %s", ifp->name,
 			  vppapi_strerror(rv));
+		return;
+	}
 	connected_add_ipv6(ifp, 0, &ll, NULL, 64, NULL, 0);
 }
 
@@ -260,6 +265,13 @@ static void zvpp_lost(const char *why)
 	zlog_warn("vpp: cpbridge connection lost (%s), retry in %ds", why,
 		  ZVPP_RECONNECT_SEC);
 	zvpp_close();
+	if (getenv("NE_SUPERVISED")) {
+		/* 数据面连接断了（VPP 重启 / 插件异常）：VPP 里的 VRF 表、接口地址、路由、SID 全没了，
+		 * 而 zebra 的 RIB 没有变化，不会重新下发。与其在这里逐项补（容易漏），不如退出，由守护进程
+		 * 整组重启路由协议进程：zebra 重新从 VPP 学接口、按配置重建 VRF，协议进程重新下发全部路由。 */
+		zlog_err("vpp: forwarding-plane state lost, exiting for a full resync by the supervisor");
+		exit(1);
+	}
 	/* 数据面没了：把 VPP 接口全部置 down，路由随之撤销 */
 	RB_FOREACH (vrf, vrf_id_head, &vrfs_by_id) {
 		FOR_ALL_INTERFACES (vrf, ifp) {
@@ -285,6 +297,8 @@ static void zvpp_read(struct thread *t)
 
 		if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
 			break;
+		if (n < 0 && errno == EINTR)
+			continue;
 		if (n <= 0) {
 			zvpp_lost(n == 0 ? "closed" : safe_strerror(errno));
 			return;
@@ -356,6 +370,26 @@ static void zvpp_connect(struct thread *t)
 	thread_add_read(zrouter.master, zvpp_read, NULL, zvpp_fd, &t_read);
 }
 
+/* 管理状态下发失败时的重试：按 zebra 配置（shutdown / no shutdown）再下一次，直到成功或接口没了 */
+static void zvpp_admin_retry(struct thread *t)
+{
+	ifindex_t ifindex = (ifindex_t)(intptr_t)THREAD_ARG(t);
+	struct zebra_ns *zns = zebra_ns_lookup(NS_DEFAULT);
+	struct interface *ifp = if_lookup_by_index_per_ns(zns, ifindex);
+	struct zebra_if *zif;
+	int rv;
+
+	if (!ifp || !(zif = ifp->info) || !zvpp_ifindex_is_vpp(ifindex))
+		return;
+	rv = vppapi_if_admin(CPB_IFINDEX_TO_SW(ifindex),
+			     zif->shutdown == IF_ZEBRA_DATA_ON ? 0 : 1);
+	if (rv)
+		thread_add_timer(zrouter.master, zvpp_admin_retry,
+				 (void *)(intptr_t)ifindex, 2, NULL);
+	else
+		zlog_info("vpp: %s admin state applied after retry", ifp->name);
+}
+
 /* shutdown / no shutdown：改 VPP 的管理状态，结果由 cpbridge 回报 */
 static int zvpp_admin_flags(struct interface *ifp, uint64_t flags, bool set)
 {
@@ -372,9 +406,14 @@ static int zvpp_admin_flags(struct interface *ifp, uint64_t flags, bool set)
 		return 1;
 	}
 	rv = vppapi_if_admin(CPB_IFINDEX_TO_SW(ifp->ifindex), set ? 1 : 0);
-	if (rv)
-		zlog_warn("vpp: set %s admin %s failed: %s", ifp->name,
+	if (rv) {
+		/* 钩子只能表示“已接管”，不能回错误（否则落到内核 ioctl）：转发面没改成就定时重试，
+		 * 保证 VPP 的管理状态最终与配置一致 */
+		zlog_warn("vpp: set %s admin %s failed: %s, will retry", ifp->name,
 			  set ? "up" : "down", vppapi_strerror(rv));
+		thread_add_timer(zrouter.master, zvpp_admin_retry,
+				 (void *)(intptr_t)ifp->ifindex, 1, NULL);
+	}
 	return 1;
 }
 
@@ -431,6 +470,15 @@ static int zvpp_route(struct zebra_dplane_ctx *ctx, bool add)
 			vp = &paths[n];
 			memset(vp, 0, sizeof(*vp));
 			vp->sw_if_index = 0xffffffff;
+			if (nh->vrf_id != dplane_ctx_get_vrf(ctx)) {
+				struct zebra_vrf *nzv =
+					zebra_vrf_lookup_by_id(nh->vrf_id);
+
+				if (nzv) {
+					vp->has_nh_table = 1;
+					vp->nh_table = zvpp_table(nzv->table_id);
+				}
+			}
 			vp->weight = nh->weight ? nh->weight : 1;
 			if (nh->ifindex && zvpp_ifindex_is_vpp(nh->ifindex))
 				vp->sw_if_index = CPB_IFINDEX_TO_SW(nh->ifindex);

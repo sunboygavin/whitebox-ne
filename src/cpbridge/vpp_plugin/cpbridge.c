@@ -626,7 +626,7 @@ cpb_tx_one (vlib_main_t *vm, u8 *msg)
   vlib_buffer_t *b;
   vlib_frame_t *f;
   u32 *to;
-  int l2 = 0, is_ip6 = 0;
+  int l2 = 0, is_ip6 = 0, src6_filled = 0;
   u8 dmac[6];
 
   if (dlen == 0 || dlen > 9216)
@@ -655,7 +655,10 @@ cpb_tx_one (vlib_main_t *vm, u8 *msg)
 	      ip6_address_t *a =
 		o == ~0 ? 0 : ip6_interface_first_address (&ip6_main, o);
 	      if (a)
-		ip6->src_address = *a;
+		{
+		  ip6->src_address = *a;
+		  src6_filled = 1;
+		}
 	    }
 	  if (ip6_address_is_multicast (&ip6->dst_address) &&
 	      sw != CPB_ANY_SW_IF_INDEX)
@@ -722,6 +725,21 @@ cpb_tx_one (vlib_main_t *vm, u8 *msg)
 	  u->checksum = ip6_tcp_udp_icmp_compute_checksum (vm, b, ip6, &bogus);
 	  if (u->checksum == 0)
 	    u->checksum = 0xffff;
+	}
+      else if (src6_filled)
+	{
+	  /* 其它带伪首部校验和的协议：源地址是本插件刚补的，应用层按 :: 算的校验和不对，重算。
+	   * 校验和字段位置：ICMPv6 在第 2 字节，OSPFv3 在第 12 字节 */
+	  u32 off = ip6->protocol == IP_PROTOCOL_ICMP6 ? 2 :
+		    ip6->protocol == IP_PROTOCOL_OSPF	   ? 12 :
+							     ~0u;
+	  if (off != ~0u && b->current_length >= sizeof (*ip6) + off + 2)
+	    {
+	      u16 *ck = (u16 *) ((u8 *) (ip6 + 1) + off);
+	      int bogus = 0;
+	      *ck = 0;
+	      *ck = ip6_tcp_udp_icmp_compute_checksum (vm, b, ip6, &bogus);
+	    }
 	}
     }
   vnet_buffer (b)->sw_if_index[VLIB_RX] =

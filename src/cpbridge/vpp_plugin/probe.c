@@ -63,13 +63,37 @@ typedef struct
   /* 截获登记 */
   u8 hooked4;
   u8 hooked6;
-  u32 echo4_next; /* 本节点 -> ip4-icmp-echo-reply 的 next 下标，~0 表示 ping 插件没装 */
-  u32 echo6_next;
-  u16 ident_ctr;
+  /* 截获前各 ICMP 类型原来的处理节点在本节点上的 next 下标：不是本次探测的报文原样交回，
+   * 不改变主机协议栈的行为（PMTUD 的 Fragmentation Needed、会话层的端口不可达等）。 */
+  u32 orig4_next[256];
+  u32 orig6_next[256];
   u64 foreign;
+  u64 malformed;
+  u16 ident_ctr;
 } cpb_probe_main_t;
 
 static cpb_probe_main_t cpb_probe_main;
+
+/* VPP 26.10 的 ICMP 分发表（icmp4.c / icmp6.c 里的私有结构，全局符号由 libvnet 导出）。
+ * 只读 next 下标，用来记住截获前的处理节点；布局在 probe_hook 里自检，不符时不读。 */
+typedef struct
+{
+  uword *type_and_code_by_name;
+  uword *type_by_name;
+  u8 ip4_input_next_index_by_type[256];
+} cpb_icmp4_main_t;
+
+typedef struct
+{
+  uword *type_and_code_by_name;
+  uword *type_by_name;
+  u8 input_next_index_by_type[256];
+} cpb_icmp6_main_t;
+
+extern cpb_icmp4_main_t icmp4_main;
+extern cpb_icmp6_main_t icmp6_main;
+extern vlib_node_registration_t ip4_icmp_input_node;
+extern vlib_node_registration_t ip6_icmp_input_node;
 
 /* ------------------------------------------------------------------ */
 /* 收包节点 */
@@ -78,6 +102,10 @@ static_always_inline int
 probe_match_inner4 (cpb_probe_main_t *pm, ip4_header_t *in, u32 avail)
 {
   if (avail < sizeof (ip4_header_t) + 8)
+    return 0;
+  /* 内层头长度先校验再用（截断、畸形的差错报文不越界读） */
+  if (ip4_header_bytes (in) < sizeof (ip4_header_t) ||
+      avail < ip4_header_bytes (in) + 8)
     return 0;
   u8 *l4 = (u8 *) in + ip4_header_bytes (in);
   if (pm->udp && in->protocol == IP_PROTOCOL_UDP)
@@ -140,12 +168,21 @@ cpb_probe4_fn (vlib_main_t *vm, vlib_node_runtime_t *node, vlib_frame_t *frame)
     {
       vlib_buffer_t *b = vlib_get_buffer (vm, from[i]);
       ip4_header_t *ip = vlib_buffer_get_current (b);
-      icmp46_header_t *ic = ip4_next_header (ip);
-      u32 hl = ip4_header_bytes (ip);
       u32 len = b->current_length;
+      u32 hl;
       int mine = 0;
 
-      if (len >= hl + 8 && pm->active && !pm->is_ip6)
+      /* 先校验长度再读 ICMP 字段 */
+      if (len < sizeof (ip4_header_t) ||
+	  (hl = ip4_header_bytes (ip)) < sizeof (ip4_header_t) || len < hl + 8)
+	{
+	  pm->malformed++;
+	  vlib_set_next_frame_buffer (vm, node, 0, from[i]);
+	  continue;
+	}
+      icmp46_header_t *ic = (icmp46_header_t *) ((u8 *) ip + hl);
+
+      if (pm->active && !pm->is_ip6)
 	{
 	  ip46_address_t src = { 0 };
 	  src.ip4 = ip->src_address;
@@ -172,13 +209,12 @@ cpb_probe4_fn (vlib_main_t *vm, vlib_node_runtime_t *node, vlib_frame_t *frame)
 	    }
 	}
 
-      if (!mine && ic->type == ICMP4_echo_reply && pm->echo4_next != ~0)
-	vlib_set_next_frame_buffer (vm, node, pm->echo4_next, from[i]);
+      if (mine)
+	vlib_set_next_frame_buffer (vm, node, 0, from[i]); /* 已收下，回收缓冲 */
       else
 	{
-	  if (!mine)
-	    pm->foreign++;
-	  vlib_set_next_frame_buffer (vm, node, 0, from[i]);
+	  pm->foreign++;
+	  vlib_set_next_frame_buffer (vm, node, pm->orig4_next[ic->type], from[i]);
 	}
     }
   return n;
@@ -195,11 +231,20 @@ cpb_probe6_fn (vlib_main_t *vm, vlib_node_runtime_t *node, vlib_frame_t *frame)
     {
       vlib_buffer_t *b = vlib_get_buffer (vm, from[i]);
       ip6_header_t *ip = vlib_buffer_get_current (b);
-      icmp46_header_t *ic = (icmp46_header_t *) (ip + 1);
       u32 len = b->current_length;
       int mine = 0;
 
-      if (len >= sizeof (*ip) + 8 && pm->active && pm->is_ip6)
+      if (len < sizeof (*ip) + 8)
+	{
+	  pm->malformed++;
+	  vlib_set_next_frame_buffer (vm, node, 0, from[i]);
+	  continue;
+	}
+      /* 带扩展头（HBH、SRH 等）的 ICMPv6：ICMP 头不在固定头后面，不是本模块发的探测，原样交回 */
+      icmp46_header_t *ic = (icmp46_header_t *) (ip + 1);
+      int plain = ip->protocol == IP_PROTOCOL_ICMP6;
+
+      if (plain && pm->active && pm->is_ip6)
 	{
 	  ip46_address_t src = { 0 };
 	  src.ip6 = ip->src_address;
@@ -226,13 +271,15 @@ cpb_probe6_fn (vlib_main_t *vm, vlib_node_runtime_t *node, vlib_frame_t *frame)
 	    }
 	}
 
-      if (!mine && ic->type == ICMP6_echo_reply && pm->echo6_next != ~0)
-	vlib_set_next_frame_buffer (vm, node, pm->echo6_next, from[i]);
+      if (mine)
+	vlib_set_next_frame_buffer (vm, node, 0, from[i]);
       else
 	{
-	  if (!mine)
-	    pm->foreign++;
-	  vlib_set_next_frame_buffer (vm, node, 0, from[i]);
+	  pm->foreign++;
+	  /* 有扩展头时 ICMP 类型读不准，交回 ip6-icmp-input 的出错出口（punt，与未截获时一致） */
+	  vlib_set_next_frame_buffer (vm, node,
+				      plain ? pm->orig6_next[ic->type] : 1,
+				      from[i]);
 	}
     }
   return n;
@@ -243,8 +290,8 @@ VLIB_REGISTER_NODE (cpb_probe4_node, static) = {
   .name = "cpbridge-probe4",
   .vector_size = sizeof (u32),
   .type = VLIB_NODE_TYPE_INTERNAL,
-  .n_next_nodes = 1,
-  .next_nodes = { [0] = "error-drop" },
+  .n_next_nodes = 2,
+  .next_nodes = { [0] = "error-drop", [1] = "ip4-punt" },
 };
 
 VLIB_REGISTER_NODE (cpb_probe6_node, static) = {
@@ -252,42 +299,65 @@ VLIB_REGISTER_NODE (cpb_probe6_node, static) = {
   .name = "cpbridge-probe6",
   .vector_size = sizeof (u32),
   .type = VLIB_NODE_TYPE_INTERNAL,
-  .n_next_nodes = 1,
-  .next_nodes = { [0] = "error-drop" },
+  .n_next_nodes = 2,
+  .next_nodes = { [0] = "error-drop", [1] = "ip6-punt" },
 };
 
-/* 第一次用时才挂到 ICMP 分发表上：那时 ping 插件已初始化，能拿到它的 echo-reply 节点 */
+/* ip4/ip6-icmp-input 上某个 next 下标对应的节点，在本节点上的 next 下标 */
+static u32
+probe_relay_next (vlib_main_t *vm, u32 icmp_input, u32 my_node, u32 icmp_next,
+		  u32 fallback)
+{
+  vlib_node_t *in = vlib_get_node (vm, icmp_input);
+  if (icmp_next >= vec_len (in->next_nodes) || in->next_nodes[icmp_next] == ~0)
+    return fallback;
+  return vlib_node_add_next (vm, my_node, in->next_nodes[icmp_next]);
+}
+
+/* 把三种 ICMP 类型挂到本节点，先记下它们原来的处理节点。每次探测前调用：
+ * 别的模块（会话层的端口不可达处理等）后来又登记了同一类型时，重新记下并挂回。 */
 static void
 probe_hook (vlib_main_t *vm, int is_ip6)
 {
   cpb_probe_main_t *pm = &cpb_probe_main;
-  vlib_node_t *echo;
+  static const u8 t4[] = { ICMP4_echo_reply, ICMP4_time_exceeded,
+			   ICMP4_destination_unreachable };
+  static const u8 t6[] = { ICMP6_echo_reply, ICMP6_time_exceeded,
+			   ICMP6_destination_unreachable };
+  u32 in_idx = is_ip6 ? ip6_icmp_input_node.index : ip4_icmp_input_node.index;
+  u32 my = is_ip6 ? cpb_probe6_node.index : cpb_probe4_node.index;
+  u8 *tbl = is_ip6 ? icmp6_main.input_next_index_by_type :
+		     icmp4_main.ip4_input_next_index_by_type;
+  u32 *orig = is_ip6 ? pm->orig6_next : pm->orig4_next;
+  const u8 *types = is_ip6 ? t6 : t4;
+  u32 punt = 1; /* 本节点 next[1] = ip4-punt / ip6-punt */
 
   vlib_worker_thread_barrier_sync (vm);
-  if (!is_ip6 && !pm->hooked4)
+  u32 my_in_icmp = vlib_node_add_next (vm, in_idx, my);
+  /* 布局自检：echo request 的分发项必须指向 ip4/ip6-icmp-echo-request */
+  vlib_node_t *req = vlib_get_node_by_name (
+    vm, (u8 *) (is_ip6 ? "ip6-icmp-echo-request" : "ip4-icmp-echo-request"));
+  u8 req_type = is_ip6 ? ICMP6_echo_request : ICMP4_echo_request;
+  int layout_ok = req && tbl[req_type] == vlib_node_add_next (vm, in_idx, req->index);
+
+  for (u32 i = 0; i < 256; i++)
+    if (orig[i] == 0)
+      orig[i] = punt;
+  for (u32 k = 0; k < 3; k++)
     {
-      echo = vlib_get_node_by_name (vm, (u8 *) "ip4-icmp-echo-reply");
-      pm->echo4_next =
-	echo ? vlib_node_add_next (vm, cpb_probe4_node.index, echo->index) :
-	       ~0;
-      ip4_icmp_register_type (vm, ICMP4_echo_reply, cpb_probe4_node.index);
-      ip4_icmp_register_type (vm, ICMP4_time_exceeded, cpb_probe4_node.index);
-      ip4_icmp_register_type (vm, ICMP4_destination_unreachable,
-			      cpb_probe4_node.index);
-      pm->hooked4 = 1;
+      u8 t = types[k];
+      if (layout_ok && tbl[t] == my_in_icmp)
+	continue; /* 已经是本节点 */
+      orig[t] = layout_ok ? probe_relay_next (vm, in_idx, my, tbl[t], punt) : punt;
+      if (is_ip6)
+	icmp6_register_type (vm, t, my);
+      else
+	ip4_icmp_register_type (vm, t, my);
     }
-  if (is_ip6 && !pm->hooked6)
-    {
-      echo = vlib_get_node_by_name (vm, (u8 *) "ip6-icmp-echo-reply");
-      pm->echo6_next =
-	echo ? vlib_node_add_next (vm, cpb_probe6_node.index, echo->index) :
-	       ~0;
-      icmp6_register_type (vm, ICMP6_echo_reply, cpb_probe6_node.index);
-      icmp6_register_type (vm, ICMP6_time_exceeded, cpb_probe6_node.index);
-      icmp6_register_type (vm, ICMP6_destination_unreachable,
-			   cpb_probe6_node.index);
-      pm->hooked6 = 1;
-    }
+  if (is_ip6)
+    pm->hooked6 = 1;
+  else
+    pm->hooked4 = 1;
   vlib_worker_thread_barrier_release (vm);
 }
 
@@ -646,8 +716,8 @@ cpb_probe_show (vlib_main_t *vm, unformat_input_t *in,
 		vlib_cli_command_t *cmd)
 {
   cpb_probe_main_t *pm = &cpb_probe_main;
-  vlib_cli_output (vm, "probe hooked4 %u hooked6 %u active %u foreign %llu",
-		   pm->hooked4, pm->hooked6, pm->active, pm->foreign);
+  vlib_cli_output (vm, "probe hooked4 %u hooked6 %u active %u foreign %llu malformed %llu",
+		   pm->hooked4, pm->hooked6, pm->active, pm->foreign, pm->malformed);
   return 0;
 }
 

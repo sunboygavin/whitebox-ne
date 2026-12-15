@@ -136,6 +136,31 @@ log "===== 9. 华为 display ====="
 python3 -m ge_ne.cli --name pe1 -c "display segment-routing ipv6 local-sid" -c "display bgp evpn peer" \
   -c "display ip routing-table vpn-instance vpn1" -c "display ip vpn-instance" | tee -a "$REPORT"
 
+log "===== 10. CLI 走查整改项实网核对（VPN 实例 BGP、vpnv4 显示、路由出接口、ARP 老化、一致性巡检）====="
+cli pe1 "system-view" "bgp 100" "ipv4-family vpn-instance vpn1" "peer 10.10.1.10 as-number 65001" "return"
+if vtysh -N pe1 -c "show running-config bgpd" | sed -n '/^router bgp 100 vrf vpn1/,/^exit/p' | grep -q "neighbor 10.10.1.10 remote-as 65001" \
+   && ! vtysh -N pe1 -c "show running-config bgpd" | sed -n '/^router bgp 100$/,/^exit/p' | grep -q "10.10.1.10"; then
+  ok "VPN 地址族里的 peer as-number 下到 router bgp 100 vrf vpn1，没有落到公网"
+else bad "VPN 地址族邻居下发位置不对"; fi
+VP="$(python3 -m ge_ne.cli --name pe1 -c 'display bgp vpnv4 all peer')"
+echo "$VP" | tee -a "$REPORT"
+if echo "$VP" | grep -q "3.3.3.3" && echo "$VP" | grep -q "VPN-Instance vpn1" && echo "$VP" | grep -q "10.10.1.10"; then
+  ok "display bgp vpnv4 all peer：公网 EVPN 邻居 + VPN 实例 CE 邻居"
+else bad "display bgp vpnv4 all peer 内容不全"; fi
+cli pe1 "system-view" "bgp 100" "ipv4-family vpn-instance vpn1" "undo peer 10.10.1.10" "return"
+if ! vtysh -N pe1 -c "show running-config bgpd" | grep -q "10.10.1.10"; then ok "undo peer 后 VRF 邻居删除干净"; else bad "VRF 邻居残留"; fi
+RT="$(python3 -m ge_ne.cli --name pe1 -c 'display ip routing-table vpn-instance vpn1')"
+if echo "$RT" | grep "10.20.1.0/24" | grep -q "SRv6-" && ! echo "$RT" | grep -q "unspec"; then
+  ok "VPN 路由出接口显示 SRv6-BE/TE（不再是 unspec(-)）"
+else bad "VPN 路由出接口显示不对"; echo "$RT" | tee -a "$REPORT"; fi
+ip netns exec ce1 ping -c 1 -W 1 10.10.1.1 >/dev/null 2>&1
+ARP="$(python3 -m ge_ne.cli --name pe1 -c 'display arp')"
+EXP="$(echo "$ARP" | awk '$1=="10.10.1.10"{print $3}')"
+if [[ "$EXP" =~ ^[0-9]+$ ]] && (( EXP >= 1 && EXP <= 20 )); then ok "动态 ARP 剩余老化时间 ${EXP} 分钟（1-20）"; else bad "ARP 老化时间显示不对：'$EXP'"; echo "$ARP" | tee -a "$REPORT"; fi
+CON="$(python3 -m ge_ne.cli --name pe1 -c 'display configuration consistency verbose')"
+echo "$CON" >> "$REPORT"
+if echo "$CON" | grep -q "BGP 邻居 3.3.3.3" && ! echo "$CON" | grep -q "不一致"; then ok "一致性巡检含 BGP 邻居且全部一致"; else bad "一致性巡检：缺 BGP 邻居或有不一致"; echo "$CON" | tail -20; fi
+
 log "===== 结果：PASS ${PASS} FAIL ${FAIL} ====="
 evidence_pack lab
 if [[ $KEEP -eq 0 ]]; then cleanup; fi
