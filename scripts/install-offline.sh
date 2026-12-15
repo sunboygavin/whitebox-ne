@@ -91,7 +91,7 @@ install_debs() {
 # 本包将覆盖的 /usr 文件先备份一份（回退用），连同上一版管理面、组件清单
 backup() {
   mkdir -p "$BK"
-  local old; old="$(cat /opt/whitebox-ne/VERSION 2>/dev/null | tr ' ()' '__' || echo none)"
+  local old; old="$(cat /opt/whitebox-ne/VERSION 2>/dev/null || echo none)"
   [[ -d /opt/whitebox-ne ]] || return 0
   rm -rf "$BK/prev"; mkdir -p "$BK/prev"
   tar -tzf "$HERE/host/frr-cpbridge-root.tar.gz" | sed 's#^\./#/#' | while read -r f; do [[ -f "$f" ]] && echo "$f"; done \
