@@ -263,6 +263,10 @@ class Supervisor:
             REBOOT_REQUEST["pending"] = False
             self.cold_restart(REBOOT_REQUEST.get("why") or "reboot")
             return
+        if REBOOT_REQUEST.get("hot"):
+            REBOOT_REQUEST["hot"] = False
+            self.hot_restart("software upgrade", alarm=False)
+            return
         # 1. VPP
         if not self.vpp.alive():
             self.vpp.last_exit = self.vpp.exit_text() or "gone"
@@ -576,11 +580,12 @@ class Supervisor:
         sys.stderr.flush()
         os.execvpe(self.recover_argv[0], self.recover_argv, env)
 
-    def hot_restart(self, why: str) -> None:
+    def hot_restart(self, why: str, alarm: bool = True) -> None:
         from . import lifecycle
 
         lifecycle.mark(self.root, "restarting", why)
-        self.vpp.restarts.append(time.time())
+        if alarm:  # 升级要求的重启不算异常重启次数（不触发 process-flapping）
+            self.vpp.restarts.append(time.time())
         try:
             self.dump()  # 新进程从 process.json 接上重启次数与事件
         except Exception:  # noqa: BLE001
@@ -597,7 +602,10 @@ class Supervisor:
                         "aaa": snap_aaa, "why": why,
                         "time": time.strftime("%F %T")},
                        ensure_ascii=False), encoding="utf-8")
-        self.alarm("ne-hot-restart", f"网元热重启：{why}")
+        if alarm:
+            self.alarm("ne-hot-restart", f"网元热重启：{why}")
+        else:
+            self.note(f"hot restart requested: {why}")
         for c in self.frr:
             if c.alive():
                 c.proc.terminate()

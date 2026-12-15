@@ -560,7 +560,13 @@ def _install_reboot_handler() -> None:
         REBOOT_REQUEST["pending"] = True
         REBOOT_REQUEST["why"] = "reboot command"
 
+    def _on_usr2(signum, frame):  # noqa: ARG001
+        # 软件升级 / 回退（install.sh upgrade|rollback 发）：原地热重启，换成新装的程序，按运行配置恢复；
+        # 网络命名空间与业务口保留，未保存的配置不丢
+        REBOOT_REQUEST["hot"] = True
+
     signal.signal(signal.SIGUSR1, _on_usr1)
+    signal.signal(signal.SIGUSR2, _on_usr2)
 
 
 CLI_FORMAT = 3  # 配置记录（applied_cli）的格式版本，随 state.json / 启动配置一起保存

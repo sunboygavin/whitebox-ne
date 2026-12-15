@@ -229,29 +229,55 @@ upgrade() {
   mapfile -t nes < <(running_nes)
   old="$(cat /opt/whitebox-ne/VERSION 2>/dev/null || echo 无)"; new="$(cat "$HERE/VERSION")"
   echo "升级 $old -> $new；运行中的网元：${nes[*]:-无}"
-  for n in "${nes[@]}"; do ne_stop "$n"; done
+  # 网元不停：先装新版本（运行中的进程继续用已加载的旧程序），再让每个网元原地热重启换成新程序。
+  # 原地热重启保留网络命名空间与业务口，按运行配置恢复（未保存的配置不丢）；停了再起会拆掉业务口。
   if ! ( host ); then
     echo "新版本安装失败"
     ok=0
   else
-    for n in "${nes[@]}"; do ne_start "$n" || { ok=0; echo "网元 $n 在新版本上没有就绪"; }; done
+    for n in "${nes[@]}"; do ne_reload "$n" || { ok=0; echo "网元 $n 在新版本上没有就绪"; }; done
   fi
   if [[ $ok == 1 ]]; then
     echo "升级完成：$new"; return 0
   fi
   echo "升级失败，自动回退到 $old"
-  for n in "${nes[@]}"; do ne_stop "$n"; done
   rollback
-  for n in "${nes[@]}"; do ne_start "$n" || echo "回退后网元 $n 仍没有就绪，见 wbctl doctor $n"; done
+  for n in "${nes[@]}"; do ne_reload "$n" || echo "回退后网元 $n 仍没有就绪，见 wbctl doctor $n"; done
+  return 1
+}
+
+# 原地热重启（SIGUSR2）并等它重新就绪：换成新装的程序，按运行配置恢复
+ne_reload() {
+  local f="/var/lib/whitebox/$1/lifecycle.json" pid before i
+  pid="$(python3 -c "import json,sys;print(json.load(open(sys.argv[1]))['supervisor_pid'])" \
+         "/var/lib/whitebox/$1/process.json" 2>/dev/null)" || return 1
+  before="$(stat -c %Y.%N "$f" 2>/dev/null || echo 0)"
+  kill -USR2 "$pid" 2>/dev/null || return 1
+  for ((i = 0; i < 300; i++)); do
+    if [[ "$(stat -c %Y.%N "$f" 2>/dev/null || echo 0)" != "$before" ]] && grep -q '"phase": "ready"' "$f" 2>/dev/null; then
+      echo "网元 $1 已换成 $(cat /opt/whitebox-ne/VERSION) 并就绪"; return 0
+    fi
+    sleep 1
+  done
   return 1
 }
 
 ne_stop() {
+  local pid i
+  pid="$(python3 -c "import json,sys;print(json.load(open(sys.argv[1]))['supervisor_pid'])" \
+         "/var/lib/whitebox/$1/process.json" 2>/dev/null || true)"
   if [[ -f /etc/systemd/system/whitebox-ne@.service ]] && systemctl is-active --quiet "whitebox-ne@$1"; then
     systemctl stop "whitebox-ne@$1"
   else
     /opt/whitebox-ne/scripts/stop-ne.sh "$1" >/dev/null 2>&1 || true
   fi
+  # 等主程序真正退出（转发面占内存大，新旧同时在跑会把内存吃光）
+  for ((i = 0; i < 60; i++)); do
+    [[ -z "$pid" ]] || ! kill -0 "$pid" 2>/dev/null && break
+    sleep 1
+  done
+  [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null && kill -9 "$pid" 2>/dev/null
+  return 0
 }
 
 ne_start() {
@@ -278,7 +304,7 @@ rollback() {
   fi
   # 新版本多出来的文件删掉，再把旧文件放回
   if [[ -f /opt/whitebox-ne/INSTALLED_FILES && -f "$BK/prev/files.txt" ]]; then
-    grep -vxF -f "$BK/prev/files.txt" /opt/whitebox-ne/INSTALLED_FILES | while read -r f; do rm -f "$f"; done
+    { grep -vxF -f "$BK/prev/files.txt" /opt/whitebox-ne/INSTALLED_FILES || true; } | while read -r f; do rm -f "$f"; done
   fi
   [[ -f "$BK/prev/usr-files.tar.gz" ]] && tar -C / -xzf "$BK/prev/usr-files.tar.gz"
   ldconfig
@@ -320,7 +346,10 @@ case "$MODE" in
   preflight) preflight ;;
   host) host ;;
   upgrade) upgrade ;;
-  rollback) rollback ;;
+  rollback)
+    mapfile -t _nes < <(running_nes)
+    rollback
+    for _n in "${_nes[@]}"; do ne_reload "$_n" || echo "网元 $_n 回退后没有就绪，见 wbctl doctor $_n"; done ;;
   uninstall) uninstall ;;
   docker) docker_mode "${2:-routing}" ;;
   check) check ;;
