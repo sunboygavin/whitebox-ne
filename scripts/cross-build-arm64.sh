@@ -150,7 +150,7 @@ mkdir -p /build/archives/partial
 apt-get -q -o APT::Architecture=arm64 -o APT::Architectures::=arm64 -o Dir::State::status="$STATUS" \
   -o Dir::Cache::archives=/build/archives -o Debug::NoLocking=1 \
   install -y --download-only --no-install-recommends \
-  iproute2 python3 python3-cryptography python3-paramiko python3-ncclient snmpd snmp procps tcpdump \
+  iproute2 python3 python3-cryptography python3-paramiko python3-ncclient python3-grpcio snmpd snmp procps tcpdump \
   libc-ares2 libjson-c5 libyang2t64 libprotobuf-c1 libpcre2-8-0 libcap2 libelf1t64 libunwind8 \
   libreadline8t64 \
   "$OUT"/debs/libvppinfra_*.deb "$OUT"/debs/vpp_*.deb "$OUT"/debs/vpp-plugin-core_*.deb \
