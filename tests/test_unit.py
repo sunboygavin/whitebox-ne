@@ -1,4 +1,4 @@
-"""不依赖守护进程的单元测试：国密、引擎、规格行、CLI 干跑。"""
+"""不依赖守护进程的单元测试：规格行、CLI 干跑。"""
 
 from __future__ import annotations
 
@@ -11,15 +11,11 @@ from pathlib import Path
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
-from ge_ne import gm
 from ge_ne.backend import DryBackend
 from ge_ne.bootstrap import lines
 from ge_ne.cli import NeStoppedError, Shell, attach, ne_alive
-from ge_ne.engine import AclRule, ApnInstance, DataEngine, IfitInstance
 from ge_ne.node import Node
 from ge_ne.profile import (
-    APN_CAPACITY,
-    IFIT_HEAD_CAPACITY,
     SECURITY_MODULES,
     SID_CAPACITY,
     load_profile,
@@ -34,125 +30,7 @@ def setUpModule():  # noqa: N802  两个用例文件一起跑时各用各的出�
     os.environ["NE_BOOTSTRAP"] = "demo"
 
 
-class GmTest(unittest.TestCase):
-    def test_sm3_empty_and_abc(self):
-        self.assertEqual(
-            gm.sm3(b"").hex(),
-            "1ab21d8355cfa17f8e61194831e81a8f22bec8c728fefb747ed035eb5082aa2b",
-        )
-        self.assertEqual(
-            gm.sm3(b"abc").hex(),
-            "66c7f0f462eeedd9d1f2d46bdc10e4e24167c4875cf2f7a2297da02b8f4ba8e0",
-        )
-
-    def test_sm4_block(self):
-        key = bytes.fromhex("0123456789abcdeffedcba9876543210")
-        plain = bytes.fromhex("0123456789abcdeffedcba9876543210")
-        rk = gm.sm4_key_schedule(key)
-        ct = gm.sm4_encrypt_block(plain, rk)
-        self.assertEqual(ct.hex(), "681edf34d206965e86b3e94f536e4246")
-        self.assertEqual(gm.sm4_decrypt_block(ct, rk), plain)
-
-    def test_sm2_sign_verify(self):
-        d = int("128B2FA8BD433C6C068C8D803DFF79792A519A55171B1B650C23661D15897263", 16)
-        k = int("6CB28D99385C175C94F94E934817663FC176D925DD72B727260DBAAE1FB2F96F", 16)
-        msg = b"message digest"
-        r, s = gm.sm2_sign(d, msg, k)
-        # 与 py-gmssl（MIT）对同一私钥、同一 k、消息 "message digest" 的结果一致。
-        self.assertEqual(
-            f"{r:064x}",
-            "611c15a886a1ae2b0a631f3db47b329e75e2daa1e83826252352e9efb7682f85",
-        )
-        self.assertEqual(
-            f"{s:064x}",
-            "e74d5fde03f646f642647cd4bdd01520702842df50708a6afe7d2868c9554a41",
-        )
-        self.assertTrue(gm.sm2_verify(gm.sm2_public_key(d), msg, (r, s)))
-
-
-class EngineTest(unittest.TestCase):
-    def test_apn_capacity_and_doh(self):
-        eng = DataEngine(False)
-        for i in range(8):
-            eng.add_apn(ApnInstance(f"a{i}", i))
-        blob = eng.encapsulate_apn("a1", b"payload")
-        self.assertIn(b"APN1", blob)
-        self.assertEqual(blob[0], 59)
-        with self.assertRaises(ValueError):
-            eng2 = DataEngine(False)
-            for i in range(APN_CAPACITY + 1):
-                eng2.add_apn(ApnInstance(f"n{i}", i % APN_CAPACITY))
-
-    def test_ifit_periods_and_loss(self):
-        eng = DataEngine(False)
-        inst = IfitInstance("f", "vpn1", "GE0/0/0", "2001:db8::1", "2001:db8::2", 17, 1, 2, 10)
-        eng.add_ifit(inst)
-        eng.ifit_mark("f", b"\x45\x00", rx=False)
-        eng.ifit_mark("f", b"\x45\x00", rx=True)
-        eng.ifit_mark("f", b"\x45\x00", rx=False)
-        self.assertEqual(eng.ifit_loss("f"), 1)
-        with self.assertRaises(ValueError):
-            eng.add_ifit(IfitInstance("bad", "v", "i", "a", "b", 17, 1, 2, 15))
-        fresh = DataEngine(False)
-        for i in range(IFIT_HEAD_CAPACITY):
-            fresh.add_ifit(IfitInstance(f"h{i}", "v", "i", "a", "b", 17, 1, 2, 30))
-        with self.assertRaises(ValueError):
-            fresh.add_ifit(IfitInstance("overflow", "v", "i", "a", "b", 17, 1, 2, 60))
-
-    def test_nat_acl_alg_ztna_ips(self):
-        eng = DataEngine(True)
-        eng.add_nat66("2001:db8:10::1", "2001:db8:20::1")
-        self.assertEqual(eng.translate_nat66("2001:db8:10::1", "2001:db8::9"), ("2001:db8:20::1", "2001:db8::9"))
-        eng.set_nat64("64:ff9b::/96", ["198.51.100.10"])
-        self.assertEqual(eng.embed_nat64("1.2.3.4"), "64:ff9b::0102:0304")
-        eng.add_acl(AclRule("3000", 5, "permit", src="10.1.1.0/24", dst="10.9.0.0/24", proto="tcp", dport="80",
-                            src6="2001:db8:1::", dst6="2001:db8:90::"))
-        self.assertEqual(eng.match_acl("3000", {"src": "10.1.1.10", "dst": "10.9.0.10", "proto": "tcp", "dport": "80"}), "permit")
-        self.assertEqual(eng.alg_detect(b"INVITE sip:a SIP/2.0\r\n"), "sip")
-        self.assertEqual(eng.alg_detect(b"DESCRIBE rtsp://x RTSP/1.0\r\n"), "rtsp")
-        self.assertIn("198,51,100,10", eng.alg_rewrite_ftp_port("PORT", "198.51.100.10", 2000))
-        eng.add_ztna({"name": "corp", "users": ["alice"], "min_score": 60, "action": "permit", "dest": "any"})
-        self.assertEqual(eng.ztna_eval("alice", 80, "any"), "permit")
-        self.assertEqual(eng.ztna_eval("bob", 80, "any"), "deny")
-        eng.load_builtin_signatures()
-        hit = eng.scan(b"xx ${jndi:ldap://evil} yy")
-        self.assertEqual(hit["action"], "block")
-        self.assertEqual(eng.scan_archive([b"a", b"b"])["action"], "permit")
-        self.assertEqual(eng.scan_archive([b"x"] * 101)["action"], "block")
-        cap = eng.capability()
-        self.assertGreaterEqual(cap["ips_target"], 15000)
-        self.assertGreaterEqual(cap["app_target"], 4000)
-        self.assertGreaterEqual(cap["url_cloud_target"], 500_000_000)
-        self.assertLess(cap["ips_loaded"], 15000)
-        color = eng.police if False else None
-        eng.set_car("ge", 1000, 2000)
-        self.assertEqual(eng.police("ge", 100), "green")
-
-
-class L3VpnTest(unittest.TestCase):
-    def test_overlay_is_ipv4_vpn_not_only_l2(self):
-        from ge_ne.l3vpn import frr_lines
-
-        lines = frr_lines(
-            local_asn="65001",
-            peer_asn="65002",
-            router_id="10.0.0.1",
-            local_v6="fd00:c::1",
-            peer_v6="fd00:c::2",
-            locator="MAIN",
-            locator_prefix="2001:db8:a::/64",
-            vrf="vpn1",
-            rd="65001:1",
-            rt="65001:1",
-            local_prefix="10.10.1.0/24",
-        )
-        text = "\n".join(lines)
-        self.assertIn("address-family ipv4 vpn", text)
-        self.assertIn("network 10.10.1.0/24", text)
-        self.assertIn("sid vpn export auto", text)
-        self.assertIn("advertise ipv4 unicast", text)
-        self.assertNotIn("type macip", text)
-
+class BootstrapTest(unittest.TestCase):
     def test_minimal_frr_bootstrap_keeps_bgp_and_qos(self):
         os.environ["NE_FRR_MINIMAL"] = "1"
         try:
@@ -160,7 +38,7 @@ class L3VpnTest(unittest.TestCase):
         finally:
             os.environ.pop("NE_FRR_MINIMAL", None)
         self.assertIn("bgp 65001", text)
-        self.assertIn("qos car cir 100000 pir 200000", text)
+        self.assertIn("qos car inbound cir 100000 pir 200000", text)
         self.assertIn("locator MAIN", text)
         self.assertNotIn("ospf 1", text)
         self.assertNotIn("\nisis 1\n", "\n" + text + "\n")
@@ -184,25 +62,38 @@ class L3VpnTest(unittest.TestCase):
         self.assertIn("main-heap-size 64M", text)
         self.assertNotIn("empty-plugins", text)
 
-    def test_qos_car_survives_missing_policer_cli(self):
-        from ge_ne.backend import CommandError
-
-        class NoPolicer(DryBackend):
-            def vpp_ok(self, line: str) -> str:
-                if line.startswith("policer "):
-                    raise CommandError("unknown command: policer")
-                return super().vpp_ok(line)
-
+    def test_qos_car_binds_policer_to_interface(self):
         os.environ["NE_PROFILE"] = "routing"
-        node = Node(load_profile("routing"), NoPolicer(), tempfile.mkdtemp(prefix="wb-car-"))
-        spec = node.ensure_if("GE0/0/0")
-        node.qos_car(spec, 100000, 200000)
-        self.assertEqual(node.ifs["GE0/0/0"]["car"]["cir"], 100000)
-        self.assertTrue(any("policer unavailable" in line for line in node.log))
+        node = Node(load_profile("routing"), DryBackend(), tempfile.mkdtemp(prefix="wb-car-"))
+        sh = Shell(node)
+        out = sh.run_lines(["system-view", "interface GE0/0/0", "qos car inbound cir 100000 pir 200000",
+                            "qos car outbound cir 5000", "qos car inbound cir 100 pir 50"])
+        self.assertIn("PIR 不能小于 CIR", out)
+        vpp = [c[1] for c in node.backend.calls if c[0] == "vpp"]
+        vif = node.ifs["GE0/0/0"]["vpp"]
+        self.assertIn("policer add name car-GE0-0-0-in cir 100000 eir 200000 cb 1250000 eb 2500000 rate kbps "
+                      "type 2r3c-2698 conform-action transmit exceed-action transmit violate-action drop", vpp)
+        self.assertIn(f"policer input name car-GE0-0-0-in {vif}", vpp)
+        self.assertIn("policer add name car-GE0-0-0-out cir 5000 cb 62500 rate kbps type 1r2c "
+                      "conform-action transmit exceed-action drop", vpp)
+        self.assertIn(f"policer output name car-GE0-0-0-out {vif}", vpp)
+        cfg = node.running_config()
+        self.assertIn(" qos car inbound cir 100000 pir 200000 cbs 1250000 pbs 2500000", cfg)
+        self.assertIn(" qos car outbound cir 5000 cbs 62500", cfg)
+        n0 = len(node.backend.calls)
+        self.assertNotIn("Error", sh.execute("undo qos car outbound"))
+        vpp = [c[1] for c in node.backend.calls[n0:] if c[0] == "vpp"]
+        self.assertIn(f"policer output unapply name car-GE0-0-0-out {vif}", vpp)
+        self.assertIn("policer del name car-GE0-0-0-out", vpp)
+        self.assertNotIn("outbound", node.running_config())
+        self.assertIn("Error", sh.execute("undo qos car outbound"))
+        # bandwidth 只是接口带宽（协议开销、显示），不限速
+        n0 = len(node.backend.calls)
+        sh.execute("bandwidth 1000000")
+        self.assertFalse([c for c in node.backend.calls[n0:] if c[0] == "vpp"])
+        self.assertIn(" bandwidth 1000000", node.running_config())
 
     def test_locator_rehome_and_l2_evpn_command(self):
-        from ge_ne.l2vpn import frr_lines as l2_lines
-
         os.environ["NE_PROFILE"] = "routing"
         node = Node(load_profile("routing"), DryBackend(), tempfile.mkdtemp(prefix="wb-l2-"))
         node.set_locator("MAIN", "2001:db8:a::", 64)
@@ -228,16 +119,6 @@ class L3VpnTest(unittest.TestCase):
         self.assertIn("create sub-interfaces", "\n".join(
             c[1] for c in node.backend.calls if c[0] == "vpp"
         ))
-        rendered = "\n".join(l2_lines(
-            local_asn="65001", peer_asn="65002", router_id="10.0.0.1",
-            local_v6="fd00:c::1", peer_v6="fd00:c::2",
-            vni="100", rd="65001:100", rt="65001:100", mac="02:00:00:00:00:0a",
-        ))
-        self.assertIn("address-family l2vpn evpn", rendered)
-        self.assertIn("advertise-all-vni", rendered)
-        self.assertIn("vni 100", rendered)
-        self.assertNotIn("bgp local-mac", rendered)
-        self.assertNotIn("address-family ipv4 vpn", rendered)
 
     def test_display_srv6_syncs_locator_from_vpp(self):
         class SidBackend(DryBackend):
@@ -302,32 +183,6 @@ class L3VpnTest(unittest.TestCase):
         self.assertIn("sr steer l3 10.20.1.0/24 via bsid 2001:db8:a::b1", vpp)
 
 
-class NetconfAuthTest(unittest.TestCase):
-    def test_edit_config_without_password_is_rejected(self):
-        from ge_ne.mgmt import netconf_reply
-
-        root = Path(tempfile.mkdtemp(prefix="wb-nc-"))
-        (root / "mgmt.user").write_text("admin\n", encoding="utf-8")
-        (root / "mgmt.password").write_text("secret\n", encoding="utf-8")
-        reply = netconf_reply(
-            "unused",
-            b"<edit-config><cmd>system-view</cmd><cmd>ip route-static 1.2.3.0 255.255.255.0 1.2.3.1</cmd></edit-config>",
-            root=root,
-        )
-        self.assertIn(b"access-denied", reply)
-        self.assertNotIn(b"<ok/>", reply)
-
-    def test_edit_config_with_password_is_not_denied(self):
-        from ge_ne.mgmt import rpc_authorized
-
-        root = Path(tempfile.mkdtemp(prefix="wb-nc-"))
-        (root / "mgmt.user").write_text("admin\n", encoding="utf-8")
-        (root / "mgmt.password").write_text("secret\n", encoding="utf-8")
-        text = "<edit-config><mgmt-user>admin</mgmt-user><mgmt-password>secret</mgmt-password><cmd>display version</cmd></edit-config>"
-        self.assertTrue(rpc_authorized(text, root))
-        self.assertFalse(rpc_authorized("<edit-config><cmd>system-view</cmd></edit-config>", root))
-
-
 class SpecTest(unittest.TestCase):
     def test_every_excel_row_present(self):
         basic = [r for r in ROWS if r["sheet"] == "GE基础款"]
@@ -348,7 +203,10 @@ class SpecTest(unittest.TestCase):
         security = load_profile("security")
         for row in ROWS:
             mod = row["module_id"]
-            if row["kind"] == "feature_off":
+            if row["kind"] == "not_supported":
+                self.assertNotIn(mod, routing.enabled, row)
+                self.assertNotIn(mod, security.enabled, row)
+            elif row["kind"] == "feature_off":
                 self.assertNotIn(mod, routing.enabled)
                 self.assertNotIn(mod, security.enabled)
             elif row["kind"] == "security_on":
@@ -361,7 +219,6 @@ class SpecTest(unittest.TestCase):
                 self.assertIn(mod, routing.enabled, row)
                 self.assertIn(mod, security.enabled, row)
         self.assertEqual(SID_CAPACITY, 128)
-        self.assertGreaterEqual(APN_CAPACITY, 1024)
 
 
 class CliAttachTest(unittest.TestCase):
@@ -550,14 +407,12 @@ class CliDryTest(unittest.TestCase):
         shell = Shell(node)
         text = shell.run_lines(lines("security"))
         self.assertNotIn("Error:", text, text)
-        self.assertTrue(node.engine.nat66)
-        self.assertIn("64:ff9b::/96", node.engine.nat64_prefix)
+        self.assertEqual(node.nat6["static66"], [{"local": "2001:db8:10::1", "global": "2001:db8:20::1"}])
+        self.assertEqual(node.nat6["prefixes"], ["64:ff9b::/96"])
         self.assertIn("1", node.ipsec["ike_proposals"])
         self.assertEqual(node.ipsec["proposals"]["1"]["enc"], "aes-256")
-        alg = shell.execute("diagnose alg ftp")
-        self.assertIn("ftp", alg)
-        ips = shell.execute("diagnose ips scan")
-        self.assertIn("block", ips)
+        for gone in ("diagnose alg ftp", "diagnose ips scan", "ztna policy x", "apn instance a"):
+            self.assertIn("Error", shell.execute(gone))
 
 
 if __name__ == "__main__":

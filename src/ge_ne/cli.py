@@ -136,12 +136,21 @@ class Shell:
             return f"[{name}-bfd-{self.ctx.get('bfd')}]"
         from . import remoteauth, sshkey
 
+        from . import telemetry as _tmy
+
         sub = remoteauth.prompt(v, self.ctx) or sshkey.prompt(v, self.ctx)
+        tp = _tmy.prompt(v, self.ctx, name)
+        if tp:
+            return tp
         if sub:
             return f"[{name}-{sub}]"
         return f"[{name}-{v}]"
 
     def run_lines(self, lines: list[str], source: str = "cli", progress=None) -> str:
+        with self.node.batch():
+            return self._run_lines(lines, source, progress)
+
+    def _run_lines(self, lines: list[str], source: str, progress) -> str:
         out = []
         done = 0
         for raw in lines:
@@ -484,8 +493,6 @@ class Shell:
 
             args = shlex.split(line)
             return (diag.run_ping if args[0] == "ping" else diag.run_tracert)(self.node, args[1:])
-        if line.startswith("diagnose"):
-            return self._diagnose(line)
         if line.split()[0] == "license":
             from . import license as _lic
 
@@ -592,6 +599,13 @@ class Shell:
         handled = _acl.handle_config(self, parts)
         if handled is not None:
             return handled
+        if parts[0] == "telemetry" or parts[:2] == ["undo", "telemetry"] or self.view.startswith("tm-") \
+                or self.view == "telemetry":
+            from . import telemetry as _tmy
+
+            handled = _tmy.system(self, parts) if self.view == "system" else _tmy.view(self, parts)
+            if handled is not None:
+                return handled
         from . import l2ext
 
         handled = l2ext.handle_config(self, parts)
@@ -806,12 +820,8 @@ class Shell:
         if self.view == "vpn" and parts[0] in ("ipv4-family", "ipv6-family"):
             self.stack.append("vpn-af")
             return ""
-        if parts[0] == "acl" and len(parts) >= 2:
-            self.ctx["acl"] = parts[-1]
-            self.stack.append("acl")
-            return ""
-        if self.view == "acl" and parts[0] == "rule":
-            return self._acl_rule(parts)
+        if parts[:2] == ["acl", "name"]:
+            return "Error: 本设备用编号 ACL：acl [ ipv6 ] number 2000-3999（基本 2000-2999，高级 3000-3999）"
         if parts[:2] == ["evpn", "vni"] and "mac" in parts and "interface" in parts:
             spec = self.node.ensure_if(parts[parts.index("interface") + 1])
             self.node.add_l2_evpn(
@@ -859,170 +869,47 @@ class Shell:
         if parts[0] == "bfd" and len(parts) == 1:
             self.stack.append("bfd")
             return ""
+        bfd_new = None
         if self.view == "bfd" and parts[0] == "session":
-            # session NAME peer IP interface IF
-            self.ctx["bfd"] = parts[1]
-            self.ctx["bfd_peer"] = parts[3]
-            self.ctx["bfd_if"] = parts[5]
-            self.ctx["bfd_tx"] = 100
-            self.ctx["bfd_rx"] = 100
-            self.ctx["bfd_mult"] = 3
+            bfd_new = (parts[1], parts[3], parts[5])  # 旧写法：bfd 视图下 session NAME peer IP interface IF
+        elif parts[0] == "bfd" and len(parts) >= 5 and parts[2:4] == ["bind", "peer-ip"]:
+            # 华为：bfd NAME bind peer-ip IP [ interface IF ]
+            bfd_new = (parts[1], parts[4], parts[6] if len(parts) > 6 else "")
+        if bfd_new:
+            name, peer, ifn = bfd_new
+            old = next((b for b in self.node.bfd if b["name"] == name), None)
+            tx, rx, mult = (old["tx"], old["rx"], old["mult"]) if old else (100, 100, 3)
+            spec = self.node.ensure_if(ifn) if ifn else None
+            self.node.add_bfd(name, peer, spec, tx, rx, mult)  # 绑定即建会话（缺省 100ms × 3）
+            self.ctx.update({"bfd": name})
             self.stack.append("bfd-sess")
+            self.node.save()
+            return ""
+        if parts[:2] == ["undo", "bfd"] and len(parts) == 3:
+            self.node.remove_bfd(parts[2])
+            self.node.save()
+            return ""
+        if self.view == "bfd-sess" and parts == ["commit"]:
             return ""
         if self.view == "bfd-sess" and parts[0] in ("min-tx-interval", "min-rx-interval", "detect-multiplier"):
+            b = next(x for x in self.node.bfd if x["name"] == self.ctx["bfd"])
+            tx, rx, mult = b["tx"], b["rx"], b["mult"]
             if parts[0] == "min-tx-interval":
-                self.ctx["bfd_tx"] = int(parts[1])
+                tx = int(parts[1])
             elif parts[0] == "min-rx-interval":
-                self.ctx["bfd_rx"] = int(parts[1])
+                rx = int(parts[1])
             else:
-                self.ctx["bfd_mult"] = int(parts[1])
-            spec = self.node.ensure_if(self.ctx["bfd_if"])
-            self.node.add_bfd(
-                self.ctx["bfd"], self.ctx["bfd_peer"], spec,
-                self.ctx["bfd_tx"], self.ctx["bfd_rx"], self.ctx["bfd_mult"],
-            )
+                mult = int(parts[1])
+            spec = self.node.ensure_if(b["interface"]) if b.get("interface") else None
+            self.node.add_bfd(b["name"], b["peer"], spec, tx, rx, mult)
             self.node.save()
             return ""
-        if parts[:2] == ["apn", "instance"]:
-            self.node.require("apn")
-            self.ctx["apn"] = parts[2]
-            self.ctx["apn_id"] = int(parts[4]) if len(parts) >= 5 and parts[3] == "id" else 1
-            self.stack.append("apn")
-            from .engine import ApnInstance
+        if parts[0] in ("nat64", "nat66") or (parts[0] == "undo" and parts[1:2] and parts[1] in ("nat64", "nat66")):
+            from . import nat6
 
-            self.node.engine.add_apn(ApnInstance(self.ctx["apn"], self.ctx["apn_id"]))
-            self.node.save()
-            return ""
-        if self.view == "apn" and parts[0] == "match":
-            inst = self.node.engine.apn[self.ctx["apn"]]
-            if "destination" in parts:
-                inst.dst = parts[parts.index("destination") + 1]
-            if "source" in parts:
-                inst.src = parts[parts.index("source") + 1]
-            if "protocol" in parts:
-                inst.proto = parts[parts.index("protocol") + 1]
-            if "dest-port" in parts:
-                inst.dport = int(parts[parts.index("dest-port") + 1])
-            self.node.save()
-            return ""
-        if parts[:2] == ["ifit", "instance"]:
-            self.node.require("ifit")
-            self.ctx["ifit"] = parts[2]
-            self.stack.append("ifit")
-            return ""
-        if self.view == "ifit" and parts[0] == "period":
-            self.ctx["ifit_period"] = int(parts[1])
-            return ""
-        if self.view == "ifit" and parts[0] == "flow":
-            from .engine import IfitInstance
-
-            def grab(flag, default=""):
-                return parts[parts.index(flag) + 1] if flag in parts else default
-
-            inst = IfitInstance(
-                name=self.ctx["ifit"],
-                vpn=grab("vpn", "vpn1"),
-                interface=grab("interface", "GE0/0/0"),
-                src=grab("source"),
-                dst=grab("destination"),
-                proto=int(grab("protocol", "17")),
-                sport=int(grab("source-port", "0")),
-                dport=int(grab("dest-port", "0")),
-                period=int(self.ctx.get("ifit_period", 10)),
-                e2e=True,
-                hop=True,
-            )
-            self.node.engine.add_ifit(inst)
-            self.node.save()
-            return ""
-        if parts[0] == "telemetry" and parts[1] == "sample-interval":
-            self.node.telemetry_interval(int(parts[2]))
-            self.node.save()
-            return ""
-        if parts[:2] == ["dns", "resolve"]:
-            self.node.require("dns")
-            self.node.dns["enabled"] = True
-            self.node.save()
-            return ""
-        if parts[:2] == ["dns", "server"]:
-            self.node.require("dns")
-            if parts[2] not in self.node.dns["servers"]:
-                self.node.dns["servers"].append(parts[2])
-            self.node.save()
-            return ""
-        if parts == ["dhcp", "enable"]:
-            self.node.require("dhcp")
-            self.node.dhcp["enabled"] = True
-            self.node.save()
-            return ""
-        if parts[:2] == ["ip", "pool"]:
-            self.node.require("dhcp")
-            self.ctx["pool"] = parts[2]
-            self.node.dhcp["pools"].setdefault(parts[2], {})
-            self.stack.append("pool")
-            self.node.save()
-            return ""
-        if self.view == "pool" and parts[0] == "network":
-            pool = self.node.dhcp["pools"][self.ctx["pool"]]
-            pool["network"] = parts[1]
-            pool["mask"] = parts[3] if len(parts) > 3 else "255.255.255.0"
-            self.node.save()
-            return ""
-        if self.view == "pool" and parts[0] == "gateway-list":
-            self.node.dhcp["pools"][self.ctx["pool"]]["gateway"] = parts[1]
-            self.node.save()
-            return ""
-        if parts[:2] == ["nat66", "static"]:
-            local = parts[parts.index("local") + 1]
-            external = parts[parts.index("external") + 1]
-            self.node.add_nat66(local, external)
-            self.node.save()
-            return ""
-        if parts[:2] == ["nat64", "prefix"]:
-            self.ctx["nat64_prefix"] = parts[2]
-            self.ctx["nat64_plen"] = int(parts[3]) if len(parts) > 3 else 96
-            return ""
-        if parts[:2] == ["nat64", "pool"]:
-            self.node.add_nat64(
-                self.ctx.get("nat64_prefix", "64:ff9b::"),
-                int(self.ctx.get("nat64_plen", 96)),
-                parts[2],
-                parts[3],
-            )
-            self.node.save()
-            return ""
-        if parts[:2] == ["ztna", "policy"]:
-            self.ctx["ztna"] = parts[2]
-            self.ctx["ztna_body"] = {"name": parts[2], "users": [], "min_score": 0, "action": "permit", "dest": "any"}
-            self.stack.append("ztna")
-            return ""
-        if self.view == "ztna":
-            body = self.ctx["ztna_body"]
-            if parts[0] == "user":
-                if parts[1] not in body["users"]:
-                    body["users"].append(parts[1])
-            elif parts[0] == "min-score":
-                body["min_score"] = int(parts[1])
-            elif parts[0] == "action":
-                body["action"] = parts[1]
-            self.node.add_ztna(body)
-            self.node.save()
-            return ""
-        if parts == ["ips", "enable"]:
-            n = self.node.enable_ips()
-            self.node.save()
-            return f"Info: IPS 引擎已加载示例签名 {n} 条（目标库 {self.node.engine.capability()['ips_target']}，feed 未挂载）"
-        if parts == ["alg", "enable"]:
-            self.node.require("alg")
-            self.node.note("alg enabled")
-            self.node.save()
-            return ""
-        if parts[0] == "tilfa" or (parts[:3] == ["srv6", "ti-lfa", "enable"]):
-            self.node.require("tilfa")
-            return ""
-        if "vpn-frr" in line:
-            self.node.require("vpn_frr")
-            return ""
+            r = nat6.system(self, parts)
+            if r is not None:
+                return r
         return f"Error: 无法识别的命令: {line}"
 
     def _if_cmd(self, parts: list[str]) -> str:
@@ -1034,6 +921,12 @@ class Shell:
         o3 = _o3.interface(self, spec, parts)
         if o3 is not None:
             return o3
+        if parts[0] in ("nat64", "nat66") or parts[:2] in (["undo", "nat64"], ["undo", "nat66"]):
+            from . import nat6
+
+            r6 = nat6.interface(self, spec, parts)
+            if r6 is not None:
+                return r6
         nd_out = ipv6nd.command(self.node, spec, parts)
         if nd_out is not None:
             if not nd_out:
@@ -1041,14 +934,11 @@ class Shell:
             return nd_out
         if parts[0] == "description":
             self.node.set_description(spec, " ".join(parts[1:]).strip('"'))
-        elif parts[:2] == ["ip", "address"] and parts[2] != "dhcp-alloc":
+        elif parts[:2] == ["ip", "address"]:
             if parts[4:5] == ["sub"]:
                 self.node.add_ipv4_sub(spec, parts[2], parts[3])
             else:
                 self.node.set_ipv4(spec, parts[2], parts[3])
-        elif parts[:3] == ["ip", "address", "dhcp-alloc"]:
-            self.node.require("dhcp")
-            self.node.ifs[spec["huawei"]]["dhcp"] = "client"
         elif parts[:2] == ["ipv6", "address"]:
             token = parts[2]
             if "/" in token:
@@ -1103,21 +993,28 @@ class Shell:
             self.node.set_speed_duplex(spec, None, parts[1])
         elif parts[:3] == ["dot1q", "termination", "vid"]:
             self.node.set_dot1q(spec, int(parts[3]))
-        elif parts[:2] == ["qos", "car"]:
-            cir = int(parts[parts.index("cir") + 1])
-            pir = int(parts[parts.index("pir") + 1]) if "pir" in parts else cir
-            self.node.qos_car(spec, cir, pir)
-        elif parts[0] == "bandwidth":
-            kbps = int(parts[1])
-            self.node.qos_car(spec, kbps, kbps)
-            self.node.ifs[spec["huawei"]]["bandwidth"] = kbps
+        elif parts[:2] == ["qos", "car"] or parts[:3] == ["undo", "qos", "car"]:
+            undo = parts[0] == "undo"
+            w = parts[1:] if undo else parts
+            dirn = w[2] if len(w) > 2 and w[2] in ("inbound", "outbound") else "inbound"
+            if undo:
+                self.node.qos_car_undo(spec, dirn)
+            else:
+                cir = int(w[w.index("cir") + 1])
+                pir = int(w[w.index("pir") + 1]) if "pir" in w else 0
+                cbs = int(w[w.index("cbs") + 1]) if "cbs" in w else 0
+                pbs = int(w[w.index("pbs") + 1]) if "pbs" in w else 0
+                self.node.qos_car(spec, dirn, cir, pir, cbs, pbs)
+        elif parts[0] == "bandwidth" or parts[:2] == ["undo", "bandwidth"]:
+            # 华为：接口带宽只用于协议开销计算与显示，不限速（限速用 qos car）
+            if parts[0] == "undo":
+                self.node.ifs[spec["huawei"]].pop("bandwidth", None)
+            else:
+                self.node.ifs[spec["huawei"]]["bandwidth"] = int(parts[1])
         elif parts[:2] == ["isis", "enable"]:
             self.node.isis_enable_if(spec, parts[2])
         elif parts[:3] == ["undo", "isis", "enable"]:
             self.node.isis_disable_if(spec)
-        elif parts[:2] == ["dhcp", "select"]:
-            self.node.require("dhcp")
-            self.node.ifs[spec["huawei"]]["dhcp"] = "server"
         else:
             return f"Error: 接口视图无法识别: {' '.join(parts)}"
         self.node.save()
@@ -1448,50 +1345,6 @@ class Shell:
         n.save()
         return ""
 
-    def _acl_rule(self, parts: list[str]) -> str:
-        # rule 5 permit tcp source 10.1.1.0 0.0.0.255 destination 10.9.0.0 0.0.0.255 destination-port eq 80
-        rule_id = int(parts[1])
-        action = parts[2]
-        proto = "ip"
-        src = "any"
-        dst = "any"
-        dport = "any"
-        mac = ""
-        app = ""
-        zone = ""
-        src6 = ""
-        dst6 = ""
-        if len(parts) > 3 and parts[3] in ("tcp", "udp", "icmp", "ip"):
-            proto = parts[3]
-        if "source" in parts:
-            src = parts[parts.index("source") + 1]
-            if ":" in src:
-                src6 = src
-        if "destination" in parts:
-            dst = parts[parts.index("destination") + 1]
-            if ":" in dst:
-                dst6 = dst
-        if "destination-port" in parts and "eq" in parts:
-            dport = parts[parts.index("eq") + 1]
-        if "mac-address" in parts:
-            mac = parts[parts.index("mac-address") + 1]
-        if "application" in parts:
-            app = parts[parts.index("application") + 1]
-        if "source-zone" in parts:
-            zone = parts[parts.index("source-zone") + 1]
-        if src not in ("any",) and ":" not in src and "/" not in src and "." in src:
-            # wildcard follows
-            idx = parts.index("source") + 2
-            if idx < len(parts) and "." in parts[idx]:
-                from .node import wildcard_to_cidr
-
-                src = wildcard_to_cidr(src, parts[idx])
-        self.node.acl_rule(
-            self.ctx["acl"], rule_id, action, src=src, dst=dst, src6=src6, dst6=dst6,
-            proto=proto, dport=dport, mac=mac, app=app, zone=zone,
-        )
-        self.node.save()
-        return ""
 
     def _pipe(self, line: str) -> str:
         """display ... | include/exclude/begin/count 正则（与 VRP 一致，正则区分大小写）"""
@@ -1530,7 +1383,6 @@ class Shell:
 
     def _display(self, what: str) -> str:
         n = self.node
-        b = n.backend
         from . import mgmtcli
 
         out = mgmtcli.handle_display(self, what)
@@ -1640,19 +1492,18 @@ class Shell:
             return hwdisplay.isis_peer(n, False)
         if what.startswith("bfd"):
             return hwdisplay.bfd_session(n, "verbose" in what)
+        if what.startswith("telemetry"):
+            from . import telemetry as _tmy
+
+            got = _tmy.display(n, what.split())
+            if got is not None:
+                return got
         if what.startswith(("acl", "traffic-filter")):
             from . import acl as _acl
 
             got = _acl.display(n, what.split())
             if got is not None:
                 return got
-        if what.startswith("acl"):
-            lines = []
-            for acl, rules in n.engine.acls.items():
-                lines.append(f"ACL {acl}")
-                for r in rules:
-                    lines.append(f" rule {r.rule_id} {r.action} {r.proto} src {r.src} dst {r.dst} dport {r.dport}")
-            return "\n".join(lines) or "Info: 没有配置 ACL"
         if what.startswith("srv6"):
             n.reconcile_srv6_from_vpp()
             lines = [f"Locator {n.srv6.get('locator')} {n.srv6.get('prefix')}"]
@@ -1682,31 +1533,9 @@ class Shell:
             rows.append(f" Total EVPN instance(s): {len(n.l2evpn)}")
             return "\n".join(rows)
         if what.startswith("qos"):
-            lines = [f"{k}: CIR {v['cir']} kbps PIR {v['pir']} kbps" for k, v in n.engine.qos.items()]
-            return "\n".join(lines) or "Info: 没有配置 QoS（接口限速：qos car cir ... pir ...）"
-        if what.startswith("apn"):
-            lines = [f"capacity {__import__('ge_ne.profile', fromlist=['APN_CAPACITY']).APN_CAPACITY} used {len(n.engine.apn)}"]
-            for inst in n.engine.apn.values():
-                lines.append(f" {inst.name} id {inst.apn_id} dst {inst.dst} packets {inst.packets}")
-            return "\n".join(lines)
-        if what.startswith("ifit"):
-            lines = []
-            for inst in n.engine.ifit.values():
-                lines.append(
-                    f"{inst.name} period {inst.period}s vpn {inst.vpn} if {inst.interface} "
-                    f"tx {inst.tx} rx {inst.rx} loss {n.engine.ifit_loss(inst.name)} e2e={inst.e2e} hop={inst.hop}"
-                )
-            return "\n".join(lines) or "No IFIT instance"
-        if what in ("nat", "nat66", "nat all"):
-            lines = [f"NAT66 {item}" for item in n.engine.nat66]
-            return "\n".join(lines) or "Info: 没有配置 NAT66"
-        if what == "nat64":
-            return f"NAT64 prefix {n.engine.nat64_prefix or '-'} pool {n.engine.nat64_pool or '-'}"
-        if what.startswith("ztna"):
-            n.require("ztna")
-            return json.dumps({"policies": n.engine.ztna, "decisions": n.engine.ztna_decisions[-5:]}, ensure_ascii=False, indent=2)
-        if what.startswith("ips") or what.startswith("security engine"):
-            return json.dumps(n.engine.capability(), ensure_ascii=False, indent=2)
+            return n.qos_display()
+        if what.startswith(("nat66", "nat64")):
+            return n.nat6_display(what)
         if what == "security modules" or what == "module":
             mods = sorted(n.profile.enabled)
             return "Enabled modules:\n" + "\n".join(f"  {m}" for m in mods)
@@ -1753,11 +1582,12 @@ class Shell:
             "ospfv3": lambda b: b[0].startswith("ospfv3 "),
             "vpn": lambda b: b[0] == f"ip vpn-instance {self.ctx.get('vpn')}",
             "srv6": lambda b: b[0] == "segment-routing ipv6",
+            "telemetry": lambda b: b[0] == "telemetry",
         }.get(v)
         if head is None:
             # 更深的视图：取第一个顶层祖先视图的块
             for anc in reversed(self.stack[:-1]):
-                if anc in ("bgp", "isis", "ospf", "ospfv3", "vpn", "srv6"):
+                if anc in ("bgp", "isis", "ospf", "ospfv3", "vpn", "srv6", "telemetry"):
                     self.stack.append(anc)
                     try:
                         return self._display_this()
@@ -1825,68 +1655,6 @@ class Shell:
         out = b.vtysh("show " + cmd) if w[0] == "control-plane" else b.vpp("show " + cmd)
         return out if out.strip() else "Info: 组件没有回显（未运行或命令无输出）"
 
-    def _diagnose(self, line: str) -> str:
-        try:
-            return self._diagnose_impl(line)
-        except (IndexError, KeyError, ValueError) as exc:
-            return f"Error: diagnose 参数错误或对象不存在（{exc}）"
-
-    def _diagnose_impl(self, line: str) -> str:
-        parts = shlex.split(line)
-        n = self.node
-        if parts[:3] == ["diagnose", "apn", "inject"] or (len(parts) >= 3 and parts[0] == "diagnose" and parts[1] == "apn"):
-            name = parts[-1]
-            blob = n.engine.encapsulate_apn(name, b"\x60" + b"\x00" * 16)
-            n.save()
-            return f"APN DOH+payload {blob[:24].hex()} packets {n.engine.apn[name].packets}"
-        if len(parts) >= 3 and parts[1] == "ifit":
-            name = parts[3] if len(parts) > 3 else parts[2]
-            count = int(parts[parts.index("count") + 1]) if "count" in parts else 4
-            payload = b"\x45" + b"\x00" * 19
-            for i in range(count):
-                n.engine.ifit_mark(name, payload, rx=i % 2 == 1)
-            if count:
-                n.engine.ifit_rotate(name)
-            n.save()
-            inst = n.engine.ifit[name]
-            return f"IFIT {name} tx {inst.tx} rx {inst.rx} loss {n.engine.ifit_loss(name)} color {inst.color}"
-        if len(parts) >= 2 and parts[1] == "acl":
-            acl = parts[3] if len(parts) > 3 else parts[2]
-            pkt = {"src": "10.1.1.10", "dst": "10.9.0.10", "proto": "tcp", "dport": "80"}
-            return f"ACL {acl} -> {n.engine.match_acl(acl, pkt)}"
-        if len(parts) >= 2 and parts[1] == "nat66":
-            src = parts[parts.index("src") + 1]
-            dst = parts[parts.index("dst") + 1]
-            return "translate " + str(n.engine.translate_nat66(src, dst))
-        if len(parts) >= 2 and parts[1] == "ztna":
-            user, score, dest = parts[2], int(parts[3]), parts[4] if len(parts) > 4 else "any"
-            return n.engine.ztna_eval(user, score, dest)
-        if len(parts) >= 2 and parts[1] == "alg":
-            sample = {
-                "ftp": b"PORT 10,1,1,10,0,80\r\n",
-                "dns": b"\x00\x01\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00",
-                "sip": b"INVITE sip:bob@example SIP/2.0\r\n",
-                "rtsp": b"DESCRIBE rtsp://cam/1 RTSP/1.0\r\n",
-                "h323": b"\x03\x00\x00\x10H323",
-                "netbios": b"NetBIOS name",
-                "msn": b"MSNP1",
-                "pptp": b"\x00\x01PPTP",
-                "rsh": b"\x02rsh",
-                "sqlnet": b"(DESCRIPTION=(ADDRESS=(PROTOCOL=TCP)))",
-            }.get(parts[2], b"")
-            kind = n.engine.alg_detect(sample)
-            extra = ""
-            if parts[2] == "ftp":
-                extra = " rewrite " + n.engine.alg_rewrite_ftp_port("PORT", "198.51.100.10", 2000).strip()
-            return f"alg {kind}{extra}"
-        if len(parts) >= 2 and parts[1] == "ips":
-            n.enable_ips()
-            payload = parts[-1].encode() if len(parts) > 3 else b"probe ${jndi:ldap://evil/a}"
-            hit = n.engine.scan(payload)
-            n.save()
-            return json.dumps(hit or {"action": "permit"}, ensure_ascii=False)
-        return "Error: diagnose 用法见文档"
-
     def _help(self) -> str:
         return self.help("?")
 
@@ -1917,12 +1685,6 @@ def _config_blocks(text: str) -> list[list[str]]:
 
 class NeStoppedError(RuntimeError):
     """网元已停止：状态文件残留但底层进程不在。"""
-
-
-def _sock_reachable(path: str | None, timeout: float = 0.5) -> bool:
-    from .lifecycle import sock_reachable
-
-    return sock_reachable(path, timeout)
 
 
 def ne_alive(runtime: dict) -> bool:

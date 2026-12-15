@@ -1,0 +1,5 @@
+{
+ "product": "whitebox-ne",
+ "note": "仓库里的缺省清单，只有期望版本；离线包里的 COMPONENTS.json 由 tools/gen_manifest.py 生成，另带每个文件的 sha256",
+ "versions": {"vpp": "26.10", "frr": "8.4.4", "net-snmp": "5.9", "python": "3.12", "kernel": "5.4"}
+}

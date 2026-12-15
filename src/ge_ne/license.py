@@ -22,7 +22,7 @@ import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 
-FEATURES = {"security": "安全能力（IPsec、防火墙/安全策略、NAT、IPS、URL 过滤、防病毒、ZTNA）"}
+FEATURES = {"security": "安全能力（IPsec、安全区域与安全策略、NAT44/NAT64/NAT66、防 IP 欺骗）"}
 GRACE_DAYS = 60
 ACTIVE_NAME = "active.lic"
 _FNAME = re.compile(r"[A-Za-z0-9._-]{1,64}")

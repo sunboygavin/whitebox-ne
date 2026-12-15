@@ -28,11 +28,6 @@ def _hw(sheet, row, item, cpe):
          "虚拟化网元没有重量、尺寸、电源，不在设备上显示", "规格声明，见 profile.HARDWARE")
 
 
-def _soft_pair():
-    """两张表 D 列软件行。文本按工作表原文。"""
-    return None
-
-
 # ----- GE基础款 -----
 S = "GE基础款"
 _hw(S, 3, "重量", "3 kg")
@@ -137,6 +132,40 @@ _add(Z, 45, "性能规格", "可信接入能力", "SRv6+APN+IPsec6 叠加转发 
 _add(Z, 46, "性能规格", "APNID规格", "APNID ≥1K", "是", "capacity", "apn", "扩展数据面", "上限 1024")
 _add(Z, 47, "性能规格", "IPSEC隧道数", "策略≥512 且并发隧道≥512", "是", "capacity", "ipsec", "VPP+引擎",
      "分配器接受 512、拒绝 513；live 在 VPP 安装实际 SA")
+
+
+# ---------------------------------------------------------------- 2026-12-15 复核后的结论
+# 以前只在管理面 Python 里模拟（报文不经过转发面）的条目改为“不提供”；Telemetry、QoS、NETCONF、NAT64/66 已做实。
+_NS = "本版本不提供：以前只在管理面模拟（报文不经过转发面），已删除；要提供需在转发面（VPP）实现"
+_NOT_SUPPORTED = {(S, 29): "apn", (S, 30): "apn", (S, 31): "ifit", (S, 32): "ifit", (S, 33): "ifit", (S, 34): "ifit",
+                  (S, 35): "ifit", (S, 36): "ifit", (S, 37): "apn",
+                  (Z, 29): "apn", (Z, 30): "apn", (Z, 31): "ifit", (Z, 32): "ifit", (Z, 33): "ifit", (Z, 34): "ifit",
+                  (Z, 35): "ifit", (Z, 36): "ifit", (Z, 37): "ztna", (Z, 40): "gm", (Z, 42): "alg", (Z, 44): "ips",
+                  (Z, 46): "apn"}
+_EVIDENCE = {
+    "telemetry": ("管理+转发面", "华为静态订阅（sensor-group / destination-group / subscription），gRPC dial-out 上报现采的"
+                  "接口计数、CPU、内存、BGP 邻居；另有 :9095/metrics。实测见 scripts/telemetry-lab.sh"),
+    "qos": ("VPP", "qos car inbound|outbound cir/pir/cbs/pbs → VPP policer 绑定接口（单速双色 / 双速三色），"
+                   "display qos car 显示转发面计数"),
+    "snmp": ("管理", "Net-SNMP（IF-MIB 取转发面计数）、Syslog、NETCONF（RFC 6241/6242，ietf-interfaces/ip/routing/"
+                     "system + whitebox-cli，事件通知 RFC 5277/6470）"),
+    "nat66": ("VPP", "nat64 prefix / address-group + 接口 nat64 enable|outbound；nat66 static + 接口 inside|outside；"
+                     "VPP nat64 / nat66 插件转发"),
+    "acl": ("VPP", "acl [ipv6] number 2000-3999（源/目的 IP、协议、端口）+ traffic-filter，VPP acl-plugin；"
+                   "按安全域的控制用 security-policy（安全版）。MAC、应用、时间段匹配不提供"),
+    "vrf": ("FRR+VPP", "ip vpn-instance（IPv4/IPv6 地址族）+ L3EVPN over SRv6 BE/TE，End.DT4/End.DT6"),
+}
+for _r in ROWS:
+    _key = (_r["sheet"], _r["row"])
+    if _key in _NOT_SUPPORTED:
+        _r.update(kind="not_supported", module_id=_NOT_SUPPORTED[_key], plane="—", evidence=_NS, note="")
+    elif _r["module_id"] in _EVIDENCE and _r["kind"] in ("feature_on", "security_on", "capacity"):
+        if _r["module_id"] == "telemetry" and _r["kind"] == "capacity":
+            _r["evidence"] = "订阅 sample-interval 小于 50ms 被拒绝"
+            continue
+        _r["plane"], _r["evidence"] = _EVIDENCE[_r["module_id"]]
+        if _r["module_id"] == "acl":
+            _r["note"] = "MAC、应用、时间段匹配不提供"
 
 
 def render_markdown() -> str:

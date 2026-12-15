@@ -34,6 +34,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 HEALTH_EVERY = 10.0
+HOUSEKEEP_EVERY = 300.0
 HEALTH_FAILS = 3
 FLAP_WINDOW = 300.0
 FLAP_LIMIT = 5
@@ -172,29 +173,20 @@ class Supervisor:
             pass
 
     def alarm(self, key: str, text: str) -> None:
-        p = self.root / "alarms.json"
-        try:
-            data = json.loads(p.read_text(encoding="utf-8")) if p.exists() else {}
-        except ValueError:
-            data = {}
+        from . import alarms
+
         try:
             from .facade import plane_words
 
             text = plane_words(text)
         except Exception:  # noqa: BLE001
             pass
-        data[key] = {"severity": "major", "text": text, "time": time.strftime("%F %T"),
-                     "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
-        p.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+        alarms.raise_(self.root, key, text, "major")
 
     def clear_alarm(self, key: str) -> None:
-        p = self.root / "alarms.json"
-        try:
-            data = json.loads(p.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            return
-        if data.pop(key, None) is not None:
-            p.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+        from . import alarms
+
+        alarms.clear(self.root, key)
 
     def _run(self, argv: list[str], timeout: float = 10) -> subprocess.CompletedProcess:
         try:
@@ -306,14 +298,29 @@ class Supervisor:
         self.persist_frr()
         # 5. 告警历史：各模块只维护活动告警表 alarms.json，这里统一比对出产生/恢复事件
         self.track_alarms()
+        # 6. 日志轮转与磁盘（每 5 分钟）
+        if now - getattr(self, "last_housekeep", 0) >= HOUSEKEEP_EVERY:
+            self.last_housekeep = now
+            self.housekeep()
         self.dump()
 
+    def housekeep(self) -> None:
+        from . import housekeeping
+
+        done = housekeeping.run(self.root, self.log_dir)
+        if done:
+            self.note("log rotated: " + ", ".join(done))
+        pct, free = housekeeping.disk_usage(self.root)
+        if pct >= 95 or (free and free < 200 * 1024 * 1024):
+            self.alarm("disk-full", f"网元数据分区已用 {pct}%，剩 {free // (1024 * 1024)} MB；"
+                                    "配置保存、日志与告警记录可能失败，请清理磁盘")
+        elif pct < 90:
+            self.clear_alarm("disk-full")
+
     def track_alarms(self) -> None:
-        path = self.root / "alarms.json"
-        try:
-            cur = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
-        except (OSError, ValueError):
-            return
+        from . import alarms
+
+        cur = alarms.read(self.root)
         prev = getattr(self, "_alarm_prev", None)
         hist = self.root / "alarm-history.jsonl"
         if prev is None:
@@ -351,6 +358,8 @@ class Supervisor:
             e["seq"] = seq
             lines.append(json.dumps(e, ensure_ascii=False))
         self._alarm_seq = seq
+        for e in events:  # NETCONF 通知等订阅者
+            alarms.publish("alarm", dict(e))
         try:
             old = hist.read_text(encoding="utf-8").splitlines() if hist.exists() else []
             keep = (old + lines)[-1000:]

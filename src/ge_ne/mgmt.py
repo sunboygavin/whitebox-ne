@@ -8,7 +8,6 @@ import hashlib
 import html
 import ipaddress
 import json
-import re
 import secrets
 import socket
 import ssl
@@ -87,62 +86,6 @@ def start_alarm_poller(name: str, root: Path) -> None:
     threading.Thread(target=_alarms, args=(name, root), name="alarms", daemon=True).start()
 
 
-def rpc_authorized(text: str, root: Path) -> bool:
-    user, password = _creds(root)
-    found_user = re.search(r"<mgmt-user>(.*?)</mgmt-user>", text)
-    found_pw = re.search(r"<mgmt-password>(.*?)</mgmt-password>", text)
-    if not found_user or not found_pw or not password:
-        return False
-    return secrets.compare_digest(found_user.group(1), user) and secrets.compare_digest(
-        found_pw.group(1), password
-    )
-
-
-def netconf_reply(name: str, payload: bytes, root: Path | None = None) -> bytes:
-    root = root or Path("/var/lib/whitebox") / name
-    text = payload.decode("utf-8", errors="replace")
-    if not rpc_authorized(text, root):
-        body = (
-            "<rpc-reply xmlns='urn:ietf:params:xml:ns:netconf:base:1.0'>"
-            "<rpc-error><error-tag>access-denied</error-tag>"
-            "<error-message>NETCONF 需要 mgmt-user 与 mgmt-password</error-message>"
-            "</rpc-error></rpc-reply>]]>]]>"
-        )
-        return body.encode()
-    if "<edit-config" in text or "<cli>" in text:
-        cmds = re.findall(r"<cmd>(.*?)</cmd>", text, flags=re.S)
-        if not cmds:
-            block = re.search(r"<cli>(.*?)</cli>", text, flags=re.S)
-            if block:
-                cmds = [ln.strip() for ln in block.group(1).splitlines() if ln.strip()]
-        from .cli import attach
-
-        output = attach(name).run_lines(cmds, source="netconf") if cmds else "Error: edit-config 里没有 <cli> 或 <cmd>"
-        body = (
-            "<rpc-reply xmlns='urn:ietf:params:xml:ns:netconf:base:1.0'><ok/>"
-            f"<result>{_xml(output)}</result></rpc-reply>]]>]]>"
-        )
-        return body.encode()
-    xml = ""
-    path = root / "running.xml"
-    if path.exists():
-        xml = path.read_text(encoding="utf-8")
-    body = (
-        "<rpc-reply xmlns='urn:ietf:params:xml:ns:netconf:base:1.0'>"
-        + xml
-        + "</rpc-reply>]]>]]>"
-    )
-    return body.encode()
-
-
-def _xml(text: str) -> str:
-    return (
-        text.replace("&", "&amp;")
-        .replace("<", "&lt;")
-        .replace(">", "&gt;")
-    )
-
-
 def _alarms(name: str, root: Path) -> None:
     while True:
         proc = subprocess.run(
@@ -151,20 +94,12 @@ def _alarms(name: str, root: Path) -> None:
             text=True,
         )
         text = (proc.stdout or "") + (proc.stderr or "")
-        active_path = root / "alarms.json"
-        try:
-            active = json.loads(active_path.read_text(encoding="utf-8")) if active_path.exists() else {}
-        except json.JSONDecodeError:
-            active = {}
+        from . import alarms
+
         if "Status: down" in text:
-            active["bfd-down"] = {
-                "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-                "severity": "major",
-                "text": "BFD 会话处于 Down",
-            }
+            alarms.raise_(root, "bfd-down", "BFD 会话处于 Down", "major")
         else:
-            active.pop("bfd-down", None)
-        active_path.write_text(json.dumps(active, ensure_ascii=False, indent=2), encoding="utf-8")
+            alarms.clear(root, "bfd-down")
         time.sleep(5)
 
 
@@ -350,8 +285,14 @@ def _route(method: str, path: str, body: bytes, name: str, root: Path,
         text = (root / "alarms.json").read_text(encoding="utf-8") if (root / "alarms.json").exists() else "{}"
         return 200, text, "application/json; charset=utf-8"
     if path == "/api/openconfig" and method == "GET":
-        text = (root / "openconfig.json").read_text(encoding="utf-8") if (root / "openconfig.json").exists() else "{}"
-        return 200, text, "application/json; charset=utf-8"
+        from . import hub
+
+        h = hub.get(name)
+        if h is None:
+            return 503, "NE not ready", "text/plain; charset=utf-8"
+        with h.lock:  # 按需生成（以前每条命令都写一次 openconfig.json）
+            data = h.node.openconfig()
+        return 200, json.dumps(data, indent=2, ensure_ascii=False), "application/json; charset=utf-8"
     if path == "/api/cli" and method == "POST":
         from .cli import attach
 

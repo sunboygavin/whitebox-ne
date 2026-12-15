@@ -79,6 +79,8 @@ def prompt(view: str, ctx: dict) -> str | None:
 def ensure(a: dict) -> dict:
     if not isinstance(a.get("peer_keys"), dict):
         a["peer_keys"] = {}
+    a.setdefault("users", {})
+    a.setdefault("ssh_users", {})  # 出厂配置还没建 SSH 用户时直接 ssh user X authentication-type 不能报错
     return a
 
 

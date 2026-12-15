@@ -266,6 +266,52 @@ def main() -> int:
     check("display netconf session", "netadmin" in ns, ns)
     m.close_session()
 
+    # 事件通知（RFC 5277）：配置变更（RFC 6470）与告警产生/恢复
+    mn = manager.connect(host=host, port=args.nc_port, username="netadmin", password=pw_admin,
+                         hostkey_verify=False, look_for_keys=False, allow_agent=False, timeout=30)
+    check("hello: notification / interleave 能力",
+          "urn:ietf:params:netconf:capability:notification:1.0" in mn.server_capabilities and
+          "urn:ietf:params:netconf:capability:interleave:1.0" in mn.server_capabilities)
+    mn.create_subscription()
+    necli(n, "system-view", "interface LoopBack9", "description notif-test", "return")
+    got = []
+    t_end = time.time() + 15
+    while time.time() < t_end:
+        nt = mn.take_notification(timeout=2)
+        if nt is None:
+            continue
+        got.append(nt.notification_xml)
+        if any("notif-test" in g for g in got):
+            break
+    x = "\n".join(got)
+    check("配置变更通知 netconf-config-change（含 CLI 命令与来源）", "netconf-config-change" in x and
+          "description notif-test" in x and "running" in x, x[:600])
+    r = mn.get_config("running")  # interleave：订阅后照常收发 RPC
+    check("订阅后会话照常执行 get-config（interleave）", "cli-config" in r.data_xml)
+    from pathlib import Path as _P
+
+    sys.path.insert(0, str(_P(__file__).resolve().parents[1] / "src"))
+    from ge_ne import alarms as _al
+
+    _al.raise_(_P("/var/lib/whitebox") / n, "nc-notif-test", "NETCONF 通知验收", "warning")
+    got = []
+    t_end = time.time() + 20
+    while time.time() < t_end:
+        nt = mn.take_notification(timeout=2)
+        if nt is not None:
+            got.append(nt.notification_xml)
+            if any("nc-notif-test" in g for g in got):
+                break
+    _al.clear(_P("/var/lib/whitebox") / n, "nc-notif-test")
+    x = "\n".join(got)
+    check("告警产生通知 alarm-notification", "alarm-notification" in x and "nc-notif-test" in x and "raise" in x, x[:600])
+    try:
+        mn.create_subscription()
+        check("重复订阅被拒", False)
+    except RPCError:
+        check("重复订阅被拒", True)
+    mn.close_session()
+
     # 1 级用户 NETCONF 只读
     try:
         mr = manager.connect(host=host, port=args.nc_port, username="ro", password=pw_ro,

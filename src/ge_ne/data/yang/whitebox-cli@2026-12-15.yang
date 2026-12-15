@@ -6,6 +6,9 @@ module whitebox-cli {
   import ietf-routing {
     prefix rt;
   }
+  import ietf-netconf-notifications {
+    prefix ncn;
+  }
 
   organization "Unitechs";
   contact "whitebox-ne";
@@ -20,8 +23,17 @@ module whitebox-cli {
        run on <commit>.
      - RPC execute-cli runs commands in the user view (display, ping,
        tracert, or system-view followed by configuration commands) and
-       returns their text output.";
+       returns their text output.
+     - Notification alarm-notification: device alarm raised / cleared
+       (same events as 'display alarm history'), sent to sessions that
+       did <create-subscription/> on stream NETCONF.
+     - netconf-config-change (RFC 6470) is augmented with the Huawei CLI
+       command and the channel it came from, since configuration is made
+       with CLI commands from any channel (console, SSH, NETCONF, Web).";
 
+  revision 2026-12-15 {
+    description "Add alarm-notification and the config-change augmentation.";
+  }
   revision 2026-12-11 {
     description "Initial revision.";
   }
@@ -73,6 +85,29 @@ module whitebox-cli {
       leaf error-count {
         type uint32;
       }
+    }
+  }
+
+  notification alarm-notification {
+    description "A device alarm was raised or cleared.";
+    leaf alarm-name { type string; }
+    leaf event {
+      type enumeration {
+        enum raise;
+        enum clear;
+      }
+    }
+    leaf severity { type string; }
+    leaf description { type string; }
+    leaf sequence { type uint32; }
+  }
+
+  augment "/ncn:netconf-config-change" {
+    description "The CLI command that changed the configuration.";
+    leaf cli-command { type string; }
+    leaf channel {
+      type string;
+      description "cli / console / ssh / netconf / web / startup.";
     }
   }
 }

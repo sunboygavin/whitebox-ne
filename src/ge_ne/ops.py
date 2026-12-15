@@ -51,10 +51,9 @@ def render_state(node, data: dict) -> str:
 
     tmp = Node(node.profile, DryBackend(), str(node.root))
     for k, v in data.items():
-        if k in ("profile", "engine"):
+        if k in ("profile", "engine", "dns", "dhcp", "nqa", "mirrors", "telemetry_ms"):
             continue
         setattr(tmp, k, v)
-    tmp._engine_load(data.get("engine") or {})
     return tmp.running_config()
 
 
@@ -123,7 +122,9 @@ def handle_user(shell, line: str) -> str | None:
         (node.root / "logbuffer.log").write_text("", encoding="utf-8")
         return ""
     if w == ["reset", "alarm", "active"]:
-        (node.root / "alarms.json").write_text("{}", encoding="utf-8")
+        from . import alarms
+
+        alarms.clear_all(node.root)
         return "Info: 活动告警已清除"
     return None
 

@@ -189,7 +189,13 @@ def main() -> int:
     h = Host(a.dev, a.ip)
     if a.mode == "serve":
         h.ns(h.ip)  # 上线时发一次（类似 DAD），让交换网学到 MAC
-        h.pump(a.seconds)
+
+        def show(g):  # 打印收到的回显请求的源地址（验证 NAT66 等翻译）
+            if g[0] == "echo-request":
+                print(f"echo-request from {ipaddress.IPv6Address(g[1])} hlim={g[2]}", flush=True)
+            return False
+
+        h.pump(a.seconds, show)
         return 0
     gw = ipaddress.IPv6Address(a.gw).packed
     gmac = h.resolve(gw)

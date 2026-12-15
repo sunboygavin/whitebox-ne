@@ -199,12 +199,3 @@ def entering(view: str, hw_line: str) -> str | None:
     return None
 
 
-def translate_error(out: str, line: str) -> str:
-    low = out.lower()
-    if "% unknown command" in low or "% invalid input" in low:
-        return "Error: Unrecognized command found at '^' position.\n" + out.strip()
-    if "% command incomplete" in low:
-        return "Error: Incomplete command found at '^' position."
-    if out.strip().startswith("%"):
-        return "Error: " + out.strip().lstrip("% ")
-    return out

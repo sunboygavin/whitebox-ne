@@ -3,11 +3,11 @@
 运行在通用 x86_64 / ARM64 服务器上的运营商网关网元。同一套代码，用参数启动两个版本：
 
 - 基础能力（不需要 License）：接口、静态路由、OSPF、IS-IS、BGP、VPN 实例、L3EVPN over SRv6（BE/TE）、BFD、VRRP、LLDP、GRE、QoS CAR
-- 安全能力（导入安全 License，`license active` 后重启生效，见使用手册 2.10）：基础能力全部，另加 IPsec VPN（IKEv2）、安全区域与安全策略（有状态防火墙）、NAT44、防 IP 欺骗
+- 安全能力（导入安全 License，`license active` 后重启生效，见使用手册 2.10）：基础能力全部，另加 IPsec VPN（IKEv2）、安全区域与安全策略（有状态防火墙）、NAT44、NAT64、NAT66、防 IP 欺骗
 
 控制面是 FRR 8.4.4，转发面是 VPP 26.10，两者**合一**：VPP 发现接口并上报 FRR，协议报文经 cpbridge 在两者之间收发，FRR 的路由由 zebra 直接下发 VPP，不经过 Linux 内核协议栈。一个主程序拉起并看护 VPP 与全部 FRR 进程（自动拉起、热重启、systemd 看门狗）。
 
-命令行、配置与显示格式按华为 VRP 设计：`?` 在线帮助、Tab 补全、关键字缩写、`^` 定位报错、`display current-configuration` / `save` / `compare configuration`。管理接口有 SSH、NETCONF、HTTPS Web/REST、SNMP v2c/v3、Syslog、NTP。
+命令行、配置与显示格式按华为 VRP 设计：`?` 在线帮助、Tab 补全、关键字缩写、`^` 定位报错、`display current-configuration` / `save` / `compare configuration`。管理接口有 SSH、NETCONF（含 RFC 5277 事件通知）、HTTPS Web/REST、SNMP v2c/v3、Syslog、NTP、Telemetry（华为静态订阅 gRPC dial-out）。宿主机上的 `wbctl` 统筹管理各开源组件：版本配套、完整性校验、体检、诊断包、组件重启。
 
 ## 快速开始
 
@@ -16,7 +16,9 @@
 ```bash
 sha256sum -c whitebox-ne-offline-<版本>-amd64.tar.gz.sha256
 tar xzf whitebox-ne-offline-<版本>-amd64.tar.gz && cd whitebox-ne-offline-<版本>-amd64
-sudo ./install.sh host                              # 宿主机直装（生产、多网元、组网测试）
+sudo ./install.sh preflight                         # 安装前体检（只读）
+sudo ./install.sh host                              # 宿主机直装（生产、多网元、组网测试）；升级用 upgrade，回退 rollback
+sudo wbctl doctor                                   # 安装后体检
 sudo systemctl enable --now whitebox-ne@cpe1        # 启动网元 cpe1（参数在 /etc/whitebox-ne/cpe1.env）
 sudo necli --name cpe1                              # 进入命令行
 ```

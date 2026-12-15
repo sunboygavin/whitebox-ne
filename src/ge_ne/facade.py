@@ -42,11 +42,6 @@ def module(proc: str) -> str:
     return MODULES.get(proc, (proc, ""))[0]
 
 
-def module_desc(proc: str) -> str:
-    code, desc = MODULES.get(proc, (proc, ""))
-    return f"{desc}（{code}）" if desc and desc != code else code
-
-
 def if_map(node) -> dict[str, str]:
     """内部接口名 -> 华为接口名（Linux 名、转发面名都收）"""
     out: dict[str, str] = {}

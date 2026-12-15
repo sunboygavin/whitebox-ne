@@ -102,6 +102,8 @@ def _write_vpp_startup(root: Path, sock: str, prefix: str, name: str = "",
             "  plugin dhcp_plugin.so { enable }",
             "  plugin acl_plugin.so { enable }",
             "  plugin nat_plugin.so { enable }",
+            "  plugin nat64_plugin.so { enable }",
+            "  plugin nat66_plugin.so { enable }",
             "  plugin lldp_plugin.so { enable }",
             "  plugin lacp_plugin.so { enable }",
             "  plugin vrrp_plugin.so { enable }",
@@ -547,7 +549,7 @@ def _install_reboot_handler() -> None:
     signal.signal(signal.SIGUSR1, _on_usr1)
 
 
-CLI_FORMAT = 2  # 配置记录（applied_cli）的格式版本，随 state.json / 启动配置一起保存
+CLI_FORMAT = 3  # 配置记录（applied_cli）的格式版本，随 state.json / 启动配置一起保存
 
 
 def migrate_cli(cmds: list[str], fmt: int) -> list[str]:
@@ -556,13 +558,44 @@ def migrate_cli(cmds: list[str], fmt: int) -> list[str]:
     格式 1 → 2：旧版本接口上 isis enable 会同时使能 IPv4 和 IPv6 IS-IS（进程固定多拓扑），
     现在与华为一致分开配。转换：isis 进程下补 ipv6 enable topology ipv6，
     每条 isis enable N 后补 isis ipv6 enable N（之后若有 undo isis ipv6 enable 照常生效），
-    undo isis enable 后补 undo isis ipv6 enable。"""
-    if fmt >= 2:
-        return cmds
+    undo isis enable 后补 undo isis ipv6 enable。
+    格式 2 → 3：去掉旧的 telemetry sample-interval（只是写本地文件的占位，没有上报）；
+    遥测改成华为 telemetry 视图下的订阅（sensor-group / destination-group / subscription）。
+    同时去掉只在管理面模拟、报文不经过的功能（APN6、iFIT、ZTNA、IPS、ALG、DNS/DHCP 记录、TI-LFA 占位）及其视图里的命令；
+    qos car 改成华为带方向的写法（旧的 qos car cir … 等价于 inbound）；NAT64/NAT66 改成新写法。"""
     out: list[str] = []
+    skip_view = False
     for c in cmds:
-        out.append(c)
         w = c.split()
+        if fmt < 3:
+            if skip_view:
+                if w == ["quit"]:
+                    skip_view = False
+                    continue
+                if w in (["return"],) or (w and w[0] in ("interface", "bgp", "isis", "ospf", "aaa")):
+                    skip_view = False  # 没 quit 就离开了：这一行照常处理
+                else:
+                    continue
+            if w[:2] == ["telemetry", "sample-interval"]:
+                continue
+            if w[:2] in (["apn", "instance"], ["ifit", "instance"], ["ztna", "policy"], ["ip", "pool"]):
+                skip_view = True
+                continue
+            if w in (["ips", "enable"], ["alg", "enable"], ["dns", "resolve"], ["dhcp", "enable"], ["tilfa"],
+                     ["srv6", "ti-lfa", "enable"], ["ip", "address", "dhcp-alloc"]) or w[:2] in (
+                    ["dns", "server"], ["dhcp", "select"]):
+                continue
+            if w[:2] == ["qos", "car"] and len(w) > 2 and w[2] == "cir":
+                c = "qos car inbound " + " ".join(w[2:])
+            elif w[:2] == ["nat64", "pool"] and len(w) >= 3:
+                c = "nat64 address-group 1 " + " ".join(w[2:])
+            elif w[:2] == ["nat64", "prefix"] and len(w) == 3:
+                c = c + " 96"
+            elif w[:2] == ["nat66", "static"] and "external" in w:
+                c = c.replace(" external ", " global ")
+        out.append(c)
+        if fmt >= 2:
+            continue
         if len(w) == 2 and w[0] == "isis" and w[1].isdigit():
             out.append("ipv6 enable topology ipv6")
         elif w[:2] == ["isis", "enable"]:
@@ -665,10 +698,7 @@ def start(profile_name: str, name: str, foreground: bool) -> None:
         frr_pids = _start_frr(name, log_dir)
         _wait_vtysh(name)
 
-    # 宿主机上的 necli 需要知道 netns 名字才能改接口。容器内为空。
-    netns = None if os.environ.get("NE_IN_CONTAINER") == "1" else os.environ.get("NE_NETNS", name)
-    if os.environ.get("NE_INSIDE") == "1" and os.environ.get("NE_IN_CONTAINER") == "1":
-        netns = None
+    # 宿主机上的 necli 需要知道 netns 名字才能改接口（下面 runtime["netns"]）。容器内为空。
     runtime = {
         "version": __version__,
         "name": name,
@@ -864,10 +894,9 @@ def _ne_pids(name: str) -> list[int]:
 def _raise_alarm_file(root: Path, key: str, text: str) -> None:
     """主程序还没建好 Node 时也要能记告警（直接写 alarms.json）"""
     try:
-        p = root / "alarms.json"
-        data = json.loads(p.read_text(encoding="utf-8")) if p.exists() else {}
-        data[key] = {"ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "text": text, "severity": "critical"}
-        p.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+        from . import alarms
+
+        alarms.raise_(root, key, text, "critical")
     except (OSError, ValueError):
         pass
 

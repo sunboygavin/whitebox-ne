@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import sys
 import tempfile
+import json
 import unittest
 from pathlib import Path
 
@@ -315,7 +316,7 @@ class IsisDualStackTest(_Base):
 
         self.ok("system-view", "sysname X", "return")
         self.node.save()
-        self.assertEqual(json.loads((Path(self.root) / "state.json").read_text(encoding="utf-8"))["cli_format"], 2)
+        self.assertEqual(json.loads((Path(self.root) / "state.json").read_text(encoding="utf-8"))["cli_format"], 3)
 
 
 class ConfigLayoutTest(_Base):
@@ -323,9 +324,11 @@ class ConfigLayoutTest(_Base):
         self.ok("system-view", "clock timezone BJ add 08:00:00", "snmp-agent", "ntp-service unicast-server 1.2.3.4",
                 "radius-server template r1", "quit", "aaa", "local-user netops password irreversible-cipher Huawei@2026",
                 "quit")
+        self.ok("telemetry", "sensor-group S", "sensor-path huawei-devm:devm/cpuInfos/cpuInfo", "quit", "quit")
         lines = self.cfg().splitlines()
-        i = lines.index("telemetry sample-interval 50")
-        self.assertEqual(lines[i + 1], "#")
+        i = lines.index("telemetry")
+        j = lines.index("#", i)
+        self.assertTrue(all(x.startswith(" ") for x in lines[i + 1:j]))
         for key in ("clock timezone", "snmp-agent", "ntp-service", "radius-server template", "aaa"):
             j = next(k for k, x in enumerate(lines) if x.startswith(key))
             self.assertEqual(lines[j - 1], "#", key)
@@ -340,6 +343,144 @@ class ConfigLayoutTest(_Base):
         for bad in ("Weight", "Dimensions", "Power", "规格声明"):
             self.assertNotIn(bad, out)
         self.assertIn("Service ports", out)
+
+
+class TelemetryTest(_Base):
+    CFG = ("system-view", "telemetry", "sensor-group SG1",
+           "sensor-path huawei-ifm:ifm/interfaces/interface/mib-statistics",
+           "sensor-path openconfig-bgp:bgp/neighbors/neighbor/state", "quit",
+           "destination-group DG1", "ipv4-address 192.0.2.10 port 57000 protocol grpc no-tls",
+           "ipv6-address 2001:db8::10 port 57001 protocol grpc", "quit",
+           "subscription S1", "sensor-group SG1 sample-interval 1000", "destination-group DG1", "quit", "quit")
+
+    def test_config_render_and_replay(self):
+        self.ok(*self.CFG)
+        c = self.cfg()
+        blk = c[c.index("\ntelemetry\n") + 1:]
+        blk = blk[:blk.index("\n#")]
+        self.assertEqual(blk.splitlines(), [
+            "telemetry", " sensor-group SG1", "  sensor-path huawei-ifm:ifm/interfaces/interface/mib-statistics",
+            "  sensor-path openconfig-bgp:bgp/neighbors/neighbor/state", " destination-group DG1",
+            "  ipv4-address 192.0.2.10 port 57000 protocol grpc no-tls",
+            "  ipv6-address 2001:db8::10 port 57001 protocol grpc", " subscription S1",
+            "  sensor-group SG1 sample-interval 1000", "  destination-group DG1"])
+        # 回放当前配置得到同样的配置
+        from ge_ne.telemetry import _plan
+
+        senders, jobs = _plan(self.node.telemetry)
+        self.assertEqual(sorted(senders), ["S1|192.0.2.10|57000", "S1|2001:db8::10|57001"])
+        self.assertFalse(senders["S1|192.0.2.10|57000"]["tls"])
+        self.assertTrue(senders["S1|2001:db8::10|57001"]["tls"])
+        self.assertEqual(jobs, {("S1", "SG1", 1000): ["huawei-ifm:ifm/interfaces/interface/mib-statistics",
+                                                      "openconfig-bgp:bgp/neighbors/neighbor/state"]})
+
+    def test_validation(self):
+        out = self.run_("system-view", "telemetry", "sensor-group A", "sensor-path huawei-xx:foo")
+        self.assertIn("不支持的采样路径", out)
+        out = self.run_("quit", "destination-group D", "ipv4-address 1.1.1.1 port 1 vpn-instance v protocol grpc")
+        self.assertIn("管理网", out)
+        out = self.run_("quit", "subscription S", "sensor-group NOPE sample-interval 1000")
+        self.assertIn("不存在", out)
+        out = self.run_("sensor-group A")
+        self.assertIn("sample-interval", out)
+        out = self.run_("sensor-group A sample-interval 10")
+        self.assertIn("最小 50", out)
+        out = self.run_("encoding gpb")
+        self.assertIn("JSON", out)
+        self.ok("sensor-group A sample-interval 100", "quit")
+        out = self.run_("undo sensor-group A")
+        self.assertIn("正被订阅 S 引用", out)
+        self.ok("subscription S", "undo sensor-group A", "quit", "undo sensor-group A", "undo subscription S")
+
+    def test_old_simulated_features_migrated(self):
+        from ge_ne.startup import migrate_cli
+
+        old = ["system-view", "apn instance app1 id 1", "match destination 10.9.0.10", "quit",
+               "ifit instance f1", "period 10", "flow vpn vpn1 interface GE0/0/0", "quit",
+               "dns resolve", "dns server 8.8.8.8", "dhcp enable", "ip pool p1", "network 10.1.1.0 mask 255.255.255.0",
+               "quit", "nat64 prefix 64:ff9b:: 96", "nat64 pool 198.51.100.10 198.51.100.20",
+               "nat66 static local 2001:db8:10::1 external 2001:db8:20::1", "ztna policy corp", "user alice", "quit",
+               "ips enable", "alg enable", "interface GE0/0/0", "qos car cir 100000 pir 200000", "ip address dhcp-alloc",
+               "return"]
+        self.assertEqual(migrate_cli(old, 2), [
+            "system-view", "nat64 prefix 64:ff9b:: 96", "nat64 address-group 1 198.51.100.10 198.51.100.20",
+            "nat66 static local 2001:db8:10::1 global 2001:db8:20::1", "interface GE0/0/0",
+            "qos car inbound cir 100000 pir 200000", "return"])
+
+    def test_old_sample_interval_migrated(self):
+        from ge_ne.startup import migrate_cli
+
+        self.assertEqual(migrate_cli(["system-view", "telemetry sample-interval 50", "sysname A"], 2),
+                         ["system-view", "sysname A"])
+        out = self.run_("system-view", "telemetry sample-interval 50")
+        self.assertIn("Error", out)
+
+    def test_service_args_roundtrip(self):
+        from ge_ne.telemetry import build_message, decode_service_args, encode_service_args
+
+        msg = build_message("CPE1", "S1", "huawei-devm:devm/cpuInfos/cpuInfo", 7, 1000, 1000,
+                            [{"devm": {"cpuInfos": {"cpuInfo": [{"systemCpuUsage": 12}]}}}])
+        raw = encode_service_args(300, data_json=msg)
+        d = decode_service_args(raw)
+        self.assertEqual(d["ReqId"], 300)
+        tm = json.loads(d["data_json"])
+        self.assertEqual((tm["node_id_str"], tm["subscription_id_str"], tm["collection_id"]), ("CPE1", "S1", 7))
+        rows = json.loads(tm["data_str"])["row"]
+        self.assertEqual(rows[0]["content"]["devm"]["cpuInfos"]["cpuInfo"][0]["systemCpuUsage"], 12)
+
+    def test_sampler_parses_dataplane_counters(self):
+        from ge_ne.telemetry import Sampler, prometheus
+
+        self.ok("system-view", "interface GE0/0/1", "ip address 10.1.1.1 24", "return")
+        vpp = self.node.ifs["GE0/0/1"]["vpp"]
+        show_if = (f"              Name               Idx    State  MTU (L3/IP4/IP6/MPLS)     Counter          Count\n"
+                   f"{vpp}                         2      up          1500/0/0/0     rx packets                    10\n"
+                   f"                                                                    rx bytes                    1000\n"
+                   f"                                                                    tx packets                     5\n"
+                   f"                                                                    tx bytes                     500\n"
+                   f"                                                                    drops                          3\n"
+                   f"                                                                    rx-multicast                   2\n")
+        b = self.node.backend
+        b.vpp = lambda line: show_if if line == "show interface" else (
+            "total: 256.00M, used: 45.50M" if "main-heap" in line else "")
+        b.vtysh = lambda *c: json.dumps({"default": {"ipv4Unicast": {"peers": {"3.3.3.3": {
+            "remoteAs": 100, "state": "Established", "pfxRcd": 4, "peerUptimeMsec": 1000}}}}})
+        s = Sampler(self.node)
+        r = s.rows("huawei-ifm:ifm/interfaces/interface/mib-statistics")
+        st = r[0]["ifm"]["interfaces"]["interface"][0]
+        self.assertEqual(st["name"], "GE0/0/1")
+        self.assertEqual((st["mib-statistics"]["receive-packet"], st["mib-statistics"]["send-byte"],
+                          st["mib-statistics"]["receive-drop-packet"],
+                          st["mib-statistics"]["receive-multicast-packet"]), (10, 500, 3, 2))
+        bgp = s.rows("openconfig-bgp:bgp/neighbors/neighbor/state")[0]["bgp"]["neighbors"]["neighbor"][0]["state"]
+        self.assertEqual((bgp["session-state"], bgp["prefixes-received"], bgp["network-instance"]),
+                         ("ESTABLISHED", 4, "_public_"))
+        mem = s.rows("huawei-devm:devm/memoryInfos/memoryInfo")[0]["devm"]["memoryInfos"]["memoryInfo"][0]
+        self.assertEqual(mem["doMemoryTotal"], 256 * 1024)
+        text = prometheus(s)
+        self.assertIn('ne_interface_receive_packets_total{interface="GE0/0/1"} 10', text)
+        self.assertIn('ne_bgp_peer_established{peer="3.3.3.3",vpn="_public_",afi="ipv4Unicast"} 1', text)
+
+
+class BfdTest(_Base):
+    def test_huawei_bind_syntax_render_and_undo(self):
+        self.ok("system-view", "interface GE0/0/0", "ip address 10.1.1.1 24", "quit",
+                "bfd b1 bind peer-ip 10.1.1.2 interface GE0/0/0", "min-tx-interval 150", "commit", "quit")
+        f = "\n".join(self.frr())
+        self.assertIn("peer 10.1.1.2 interface ge000", f)
+        self.assertIn("transmit-interval 150", f)
+        c = self.cfg()
+        self.assertIn("bfd b1 bind peer-ip 10.1.1.2 interface GE0/0/0\n min-tx-interval 150\n min-rx-interval 100\n"
+                      " detect-multiplier 3\n#", c)
+        # 旧写法：bfd 视图 session，只写 session 不带参数也建会话
+        self.ok("bfd", "session w2 peer 10.1.1.3 interface GE0/0/0", "quit", "quit")
+        self.assertIn("bfd w2 bind peer-ip 10.1.1.3", self.cfg())
+        n0 = len(self.node.backend.calls)
+        self.ok("undo bfd w2")
+        self.assertIn("no peer 10.1.1.3 interface ge000", "\n".join(
+            ln for c_ in self.node.backend.calls[n0:] if c_[0] == "frr" for ln in c_[1]))
+        self.assertNotIn("w2", self.cfg())
+        self.assertIn("不存在", self.run_("undo bfd w2"))
 
 
 class AclTrafficFilterTest(_Base):

@@ -70,23 +70,33 @@ cp -a scripts/. "$PKG/app/scripts/"
 cp -a docs/. "$PKG/app/docs/"
 # 现场验收工具：管理面/运维面活网元测试、命令审计
 mkdir -p "$PKG/app/tests" "$PKG/app/tools"
-cp tests/live_mgmt.py tests/live_oam.py tests/live_supervisor.py tests/live_session.py tests/live_stelnet.py tests/perf_pg.py \
+cp tests/test_ipv6.py tests/live_mgmt.py tests/live_oam.py tests/live_supervisor.py tests/live_session.py tests/live_stelnet.py tests/perf_pg.py \
    tests/report_capture.py tests/test_unit.py tests/test_fuzz.py tests/test_behavior.py tests/test_license.py \
    tests/test_remoteauth.py tests/test_stelnet.py tests/test_ipv6.py tests/fakeaaa.py tests/v6host.py "$PKG/app/tests/"
 cp tools/audit_cli.py tools/audit_cli.txt tools/license_tool.py tools/ne_behavior_check.py \
-   tools/ne_integration_check.py "$PKG/app/tools/"
+   tools/ne_integration_check.py tools/telemetry_collector.py tools/gen_manifest.py "$PKG/app/tools/"
 cp -a tools/login_e2e "$PKG/app/tools/"
 cp docker/entrypoint-cpe.sh "$PKG/app/docker/"
 mkdir -p "$PKG/app/packaging" && cp -a packaging/. "$PKG/app/packaging/"
 cp docker-compose.cpe.yml README.md "$PKG/app/" 2>/dev/null || true
-chmod +x "$PKG/install.sh" "$PKG/app/scripts/"*.sh "$PKG/app/scripts/necli"
+chmod +x "$PKG/install.sh" "$PKG/app/scripts/"*.sh "$PKG/app/scripts/necli" "$PKG/app/scripts/wbctl"
+# 组件清单：期望版本、deb 版本、装到 /usr 的每个文件的 sha256（wbctl versions / verify / doctor 用）
+python3 tools/gen_manifest.py --root "$ART/out" --debs "$PKG/host/debs" --version "${VERSION} (${GIT})" \
+  --arch "$ARCH" -o "$PKG/COMPONENTS.json"
+cp "$PKG/COMPONENTS.json" "$PKG/app/COMPONENTS.json"
 
 cat > "$PKG/README.txt" <<EOF
 数联 CPE 离线安装包 ${VERSION}（${GIT}），架构 ${ARCH}
 FRR 8.4.4 + VPP 26.10 合一（cpbridge），不需要外网。
 
+安装前体检（不改系统）：
+  sudo ./install.sh preflight
 宿主机直装（组网测试、一台机多网元）：
   sudo ./install.sh host
+升级（停网元 → 装新版本 → 起网元，起不来自动回退）/ 回退 / 卸载：
+  sudo ./install.sh upgrade      sudo ./install.sh rollback      sudo ./install.sh uninstall [--purge]
+装好后的统筹管理：
+  sudo wbctl list | status <网元> | versions | verify | doctor | diag <网元> | logs <网元> [组件]
   然后：cd /opt/whitebox-ne && sudo ./scripts/srv6-evpn-lab.sh          # 单机三网元 L3EVPN over SRv6
         两台虚机组网见 docs/组网测试方案-L3EVPN-SRv6.md
 容器（单网元）：

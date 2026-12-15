@@ -55,7 +55,7 @@ ENV DEBIAN_FRONTEND=noninteractive
 COPY --from=vppdebs /debs /vppdebs
 RUN apt-get update && mkdir -p /rtdebs \
     && apt-get install -y --no-install-recommends --download-only \
-        iproute2 python3 python3-cryptography python3-paramiko python3-ncclient snmpd snmp procps tcpdump \
+        iproute2 python3 python3-cryptography python3-paramiko python3-ncclient python3-grpcio snmpd snmp procps tcpdump \
         libc-ares2 libjson-c5 libyang2t64 libprotobuf-c1 libpcre2-8-0 libcap2 libelf1t64 \
         libunwind8 libreadline8t64 libnuma1 libmbedtls14t64 libssl3t64 libsubunit0 \
     && cp /var/cache/apt/archives/*.deb /rtdebs/ \
@@ -83,7 +83,7 @@ ENV DEBIAN_FRONTEND=noninteractive \
     NE_VPP_PLUGINS=core
 COPY --from=outsrc /debs /debs
 RUN apt-get update && apt-get install -y --no-install-recommends \
-        ca-certificates iproute2 python3 python3-cryptography python3-paramiko snmpd snmp procps tcpdump \
+        ca-certificates iproute2 python3 python3-cryptography python3-paramiko python3-grpcio snmpd snmp procps tcpdump \
         libc-ares2 libjson-c5 libyang2t64 libprotobuf-c1 libpcre2-8-0 libcap2 libelf1t64 \
         libunwind8 libreadline8t64 \
     && VPP_INSTALL_SKIP_SYSCTL=1 apt-get install -y --no-install-recommends \
@@ -97,9 +97,10 @@ RUN ldconfig && mkdir -p /var/run/frr /var/log/frr && chown frr:frr /var/run/frr
 COPY src /opt/whitebox-ne/src
 COPY scripts /opt/whitebox-ne/scripts
 COPY tools/license_tool.py /opt/whitebox-ne/tools/license_tool.py
+COPY tools/telemetry_collector.py /opt/whitebox-ne/tools/telemetry_collector.py
 COPY docker/entrypoint-cpe.sh /opt/whitebox-ne/docker/entrypoint-cpe.sh
 RUN chmod +x /opt/whitebox-ne/scripts/*.sh /opt/whitebox-ne/docker/entrypoint-cpe.sh
 
 WORKDIR /opt/whitebox-ne
-EXPOSE 179/tcp 830/tcp 161/udp 8080/tcp 9095/tcp 18443/tcp
+EXPOSE 179/tcp 830/tcp 161/udp 8080/tcp 9095/tcp
 ENTRYPOINT ["/opt/whitebox-ne/docker/entrypoint-cpe.sh"]

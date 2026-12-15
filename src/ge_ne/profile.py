@@ -11,29 +11,10 @@ from dataclasses import dataclass, field
 
 # 数联 CPE D 列数字（两张表一致的部分，以及安全表增量）
 SID_CAPACITY = 128
-APN_CAPACITY = 1024
-IFIT_HEAD_CAPACITY = 128
 TELEMETRY_MIN_MS = 50
 BFD_MIN_TX_MS = 100
 BFD_MAX_DETECT_MS = 500
-IFIT_PERIODS = (10, 30, 60, 300)
-FORWARDING_MBPS = 1000
-IPSEC_POLICY_CAPACITY = 512
 IPSEC_TUNNEL_CAPACITY = 512
-IPS_SIGNATURE_TARGET = 15000
-APP_PROTOCOL_TARGET = 4000
-CVE_SIGNATURE_TARGET = 12000
-URL_CLOUD_TARGET = 500_000_000
-ARCHIVE_DEPTH = 100
-
-HARDWARE = {
-    "weight": "3 kg",
-    "memory": "4GB",
-    "cpu": "4核",
-    "interfaces": "10*GE/FE(光口)+8*GE/FE(电口)",
-    "dimensions": "400mm（宽）x220mm(深)x47mm(高)",
-    "power": "AC+DC双电源保护（可外置）",
-}
 
 # 路由版默认打开的模块。D 列明确为「否」的不在这里。
 ROUTING_MODULES = {
@@ -57,32 +38,20 @@ ROUTING_MODULES = {
     "netconf",
     "telemetry",
     "bfd",
-    "apn",
-    "ifit",
     "acl",
-    "dhcp",
-    "dns",
     "aaa",
     "vrrp",
     "gre",
-    "nqa",
-    "mirror",
 }
 
 # D 列「否」：命令保留，默认关闭。
-SPEC_OFF = {"ospfv3", "bgp4plus", "tilfa", "vpn_frr"}
+SPEC_OFF = {"ospfv3", "bgp4plus"}
 
 SECURITY_MODULES = {
     "ipsec",
-    "gm",
     "nat66",
     "nat64",
     "nat44",
-    "alg",
-    "ztna",
-    "ips",
-    "urlfilter",
-    "av",
     "secpolicy",
 }
 

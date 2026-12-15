@@ -152,7 +152,6 @@ def _route_rows(node, data: dict, vrf: str, steering: dict) -> list[tuple]:
             if not e.get("selected") and not e.get("destSelected"):
                 continue
             proto = _proto_name(node, e)
-            flags = ""
             nhs = e.get("nexthops") or [{}]
             for i, nh in enumerate(nhs):
                 if nh.get("active") is False or nh.get("resolver"):
@@ -735,10 +734,6 @@ def vpn_instance(node, verbose: bool) -> str:
 # 接口
 
 
-def _addr_mask(cidr: str) -> str:
-    return cidr if cidr else "unassigned"
-
-
 def interface_brief(node) -> str:
     oper = vpp_ifs(node)
     out = ["PHY: Physical", "*down: administratively down", "(l): loopback", "(s): spoofing",
@@ -1227,13 +1222,10 @@ def _local_ts(node, iso: str) -> str:
 
 
 def alarm_active(node) -> str:
-    import json as _json
 
-    path = node.root / "alarms.json"
-    try:
-        data = _json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
-    except ValueError:
-        data = {}
+    from . import alarms
+
+    data = alarms.read(node.root)
     if not data:
         return "Info: 当前无活动告警"
     rows = ["Sequence  Severity  Date Time            AlarmName                Description",

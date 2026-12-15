@@ -122,20 +122,6 @@ run_profile() {
       return 1
     fi
     log "PASS 安全版 VPP IPsec SA"
-    local zt
-    zt="$(sudo ip netns exec "$name" python3 - <<'PY'
-import socket
-s=socket.create_connection(("127.0.0.1",18443),2)
-s.sendall(b"alice 80 any\n")
-print(s.recv(64).decode().strip())
-s.close()
-PY
-)"
-    if [[ "$zt" != "permit" ]]; then
-      log "FAIL 零信任代理返回: $zt"
-      return 1
-    fi
-    log "PASS 零信任代理 permit"
   fi
   if [[ "$profile" == "routing" ]]; then
     log "===== 持久化：save 后重启 ====="

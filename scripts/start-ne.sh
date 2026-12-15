@@ -9,9 +9,11 @@ export PYTHONPATH="${ROOT}/src${PYTHONPATH:+:$PYTHONPATH}"
 # 输出重定向到文件时 python 会整块缓冲，"started" 行要及时落盘（脚本靠它判断启动完成）。
 export PYTHONUNBUFFERED=1
 PROFILE="${1:-${NE_PROFILE:-routing}}"
+# 管理面解释器（缺省 python3；Ubuntu 24.04 就是系统自带的 3.12，gRPC 等运行库按它装）
+PY="${NE_PYTHON:-python3}"
 NAME="${2:-${NE_NAME:-cpe-${PROFILE}}}"
 if [[ "${NE_IN_CONTAINER:-}" == "1" ]]; then
-  exec python3 -m ge_ne.startup start --profile "$PROFILE" --name "$NAME" --foreground
+  exec "$PY" -m ge_ne.startup start --profile "$PROFILE" --name "$NAME" --foreground
 fi
 if [[ "$(id -u)" -ne 0 ]]; then
   exec sudo -E NE_PROFILE="$PROFILE" NE_NAME="$NAME" PYTHONPATH="$PYTHONPATH" "$0" "$PROFILE" "$NAME"
@@ -43,4 +45,4 @@ exec ip netns exec "$NAME" env \
   NE_FACTORY_RESET="${NE_FACTORY_RESET:-}" NE_DATAPATH="${NE_DATAPATH:-}" \
   NE_BOOTSTRAP="${NE_BOOTSTRAP:-}" NE_PORT_PEER_TAG="${NE_PORT_PEER_TAG:-}" \
   NE_PORT_ATTACH="${NE_PORT_ATTACH:-}" NE_HOST_NETNS="${HOST_NS}" \
-  python3 -m ge_ne.startup start --profile "$PROFILE" --name "$NAME" --foreground
+  "$PY" -m ge_ne.startup start --profile "$PROFILE" --name "$NAME" --foreground

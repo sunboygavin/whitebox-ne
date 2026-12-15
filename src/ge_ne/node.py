@@ -1,4 +1,4 @@
-"""网元配置状态，并把华为命令落到 FRR / VPP / 扩展引擎。"""
+"""网元配置状态，并把华为命令落到 FRR（控制面）/ VPP（转发面）。"""
 
 from __future__ import annotations
 
@@ -10,16 +10,12 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from .backend import CommandError, DryBackend
-from .engine import AclRule, ApnInstance, DataEngine, IfitInstance, SecurityPolicy
-from .ports import TOTAL_PORTS, parse_interface
+from .ports import parse_interface
 from .srv6evpn import Srv6EvpnMixin
 from .profile import (
     BFD_MAX_DETECT_MS,
     BFD_MIN_TX_MS,
-    IFIT_PERIODS,
     SID_CAPACITY,
-    TELEMETRY_MIN_MS,
-    FeatureDisabled,
     Profile,
 )
 
@@ -66,13 +62,11 @@ class Node(Srv6EvpnMixin):
         self.bfd: list[dict] = []
         self.srv6: dict = {"locator": None, "prefix": None, "opcodes": [], "policies": []}
         self.sids_used = 0
-        self.telemetry_ms = TELEMETRY_MIN_MS
+        self.telemetry: dict = {}
         self.syslog: list[str] = []
         self.snmp_community = ""
         self.ntp_server = ""
         self.netconf = False
-        self.dns = {"enabled": False, "servers": []}
-        self.dhcp = {"enabled": False, "pools": {}}
         self.aaa: dict[str, dict] = {}
         self.mgmt: dict = {}
         self.oam: dict = {}
@@ -84,10 +78,8 @@ class Node(Srv6EvpnMixin):
         self.cfg_extra: dict[str, list[str]] = {}
         self.vrrp: list[dict] = []
         self.gre: list[dict] = []
-        self.nqa: list[dict] = []
-        self.mirrors: list[dict] = []
+        self.nat6: dict = {}
         self.applied_cli: list[str] = []
-        self.engine = DataEngine(profile.is_security)
         self.log: list[str] = []
 
     @property
@@ -96,7 +88,28 @@ class Node(Srv6EvpnMixin):
         return getattr(self.backend, "datapath", "legacy") == "cpbridge"
 
     # ----- persistence -----
-    def save(self) -> None:
+    def batch(self):
+        """成批执行命令（启动恢复、run_lines、NETCONF 事务）时把运行配置的落盘合并到最后一次。
+        以前每条命令都整份序列化写一遍 state.json，配置一大、成百上千条命令回放就是平方级的开销。"""
+        import contextlib
+
+        @contextlib.contextmanager
+        def _cm():
+            self._defer = getattr(self, "_defer", 0) + 1
+            try:
+                yield
+            finally:
+                self._defer -= 1
+                if self._defer == 0 and getattr(self, "_dirty", False):
+                    self.save()
+
+        return _cm()
+
+    def save(self, force: bool = False) -> None:
+        if getattr(self, "_defer", 0) and not force:
+            self._dirty = True
+            return
+        self._dirty = False
         payload = {
             "sysname": self.sysname,
             "profile": self.profile.name,
@@ -115,13 +128,11 @@ class Node(Srv6EvpnMixin):
             "bfd": self.bfd,
             "srv6": self.srv6,
             "sids_used": self.sids_used,
-            "telemetry_ms": self.telemetry_ms,
+            "telemetry": self.telemetry,
             "syslog": self.syslog,
             "snmp_community": self.snmp_community,
             "ntp_server": self.ntp_server,
             "netconf": self.netconf,
-            "dns": self.dns,
-            "dhcp": self.dhcp,
             "aaa": self.aaa,
             "mgmt": self.mgmt,
             "oam": self.oam,
@@ -133,26 +144,20 @@ class Node(Srv6EvpnMixin):
             "cfg_extra": self.cfg_extra,
             "vrrp": self.vrrp,
             "gre": self.gre,
-            "nqa": self.nqa,
-            "mirrors": self.mirrors,
+            "nat6": self.nat6,
             "applied_cli": self.applied_cli,
-            "cli_format": 2,  # 见 startup.CLI_FORMAT
-            "engine": self._engine_dump(),
+            "cli_format": 3,  # 见 startup.CLI_FORMAT
         }
         path = self.root / "state.json"
         # 原子写：常驻服务（IPsec/OAM 对账）随时在读，不能读到写了一半的文件
         tmp = path.with_name(f".state.json.{os.getpid()}.tmp")
-        tmp.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+        tmp.write_text(json.dumps(payload, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
         os.chmod(tmp, 0o640)
         os.replace(tmp, path)
-        (self.root / "openconfig.json").write_text(
-            json.dumps(self.openconfig(), indent=2, ensure_ascii=False), encoding="utf-8"
-        )
-        (self.root / "running.xml").write_text(self.netconf_xml(), encoding="utf-8")
 
     def write_startup(self) -> None:
         """把当前运行配置写入启动配置。重启只恢复这一份。"""
-        self.save()
+        self.save(force=True)
         target = self.root / "startup-config.json"
         # 与真实设备一致：保存过程中掉电不能把启动配置写坏。先写临时文件再原子替换，上一份留作 .bak
         tmp = target.with_name(f".startup-config.json.{os.getpid()}.tmp")
@@ -185,42 +190,33 @@ class Node(Srv6EvpnMixin):
         if not ok and not is_query and not source.startswith(("cli", "ssh", "console")):
             # 自动化下发（NETCONF、启动恢复）失败才告警；人在命令行敲错不算告警
             self.raise_alarm("config-fail", f"{source} 失败: {command}")
+        if not is_query and ok and not source.startswith("startup"):
+            try:
+                from . import alarms
+
+                alarms.publish("config", {"source": source, "command": command})
+            except Exception:  # noqa: BLE001
+                pass
         if not is_query:
             try:
                 from .oam import syslog
 
                 syslog(self.root, "notification" if ok else "warning", "SHELL",
                        f"CMDRECORD: Recorded command information. (Task={source}, Command=\"{command}\", "
-                       f"Result={'Success' if ok else 'Failed'})")
+                       f"Result={'Success' if ok else 'Failed'})",
+                       {"oam": self.oam, "sysname": self.sysname})  # 直接用内存里的配置，不再每条命令读一遍 state.json
             except Exception:
                 pass
 
     def raise_alarm(self, key: str, text: str) -> None:
-        active_path = self.root / "alarms.json"
-        active = {}
-        if active_path.exists():
-            try:
-                active = json.loads(active_path.read_text(encoding="utf-8"))
-            except json.JSONDecodeError:
-                active = {}
-        active[key] = {
-            "ts": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-            "text": text,
-            "severity": "major" if key != "config-fail" else "warning",
-        }
-        active_path.write_text(json.dumps(active, ensure_ascii=False, indent=2), encoding="utf-8")
+        from . import alarms
+
+        alarms.raise_(self.root, key, text, "warning" if key == "config-fail" else "major")
 
     def clear_alarm(self, key: str) -> None:
-        active_path = self.root / "alarms.json"
-        if not active_path.exists():
-            return
-        try:
-            active = json.loads(active_path.read_text(encoding="utf-8"))
-        except json.JSONDecodeError:
-            return
-        if key in active:
-            active.pop(key)
-            active_path.write_text(json.dumps(active, ensure_ascii=False, indent=2), encoding="utf-8")
+        from . import alarms
+
+        alarms.clear(self.root, key)
 
     def load(self) -> None:
         path = self.root / "state.json"
@@ -228,47 +224,10 @@ class Node(Srv6EvpnMixin):
             return
         data = json.loads(path.read_text(encoding="utf-8"))
         for key, value in data.items():
-            if key in ("profile", "engine"):
+            # engine / dns / dhcp / nqa / mirrors / telemetry_ms：旧版本里只在管理面模拟、不进转发面的功能，已删除
+            if key in ("profile", "engine", "dns", "dhcp", "nqa", "mirrors", "telemetry_ms"):
                 continue
             setattr(self, key, value)
-        self._engine_load(data.get("engine") or {})
-
-    def _engine_dump(self) -> dict:
-        e = self.engine
-        return {
-            "apn": [vars(v) for v in e.apn.values()],
-            "ifit": [vars(v) for v in e.ifit.values()],
-            "acls": {
-                k: [vars(r) for r in rules] for k, rules in e.acls.items()
-            },
-            "nat66": e.nat66,
-            "nat64_prefix": e.nat64_prefix,
-            "nat64_pool": e.nat64_pool,
-            "ztna": e.ztna,
-            "qos": e.qos,
-            "ips_loaded": e.ips_loaded,
-            "zones": e.zones,
-            "time_ranges": e.time_ranges,
-            "sec_policies": [vars(p) if hasattr(p, "__dict__") else p for p in e.policies],
-        }
-
-    def _engine_load(self, blob: dict) -> None:
-        e = self.engine
-        for item in blob.get("apn") or []:
-            e.apn[item["name"]] = ApnInstance(**item)
-        for item in blob.get("ifit") or []:
-            e.ifit[item["name"]] = IfitInstance(**item)
-        for acl, rules in (blob.get("acls") or {}).items():
-            e.acls[acl] = [AclRule(**r) for r in rules]
-        e.nat66 = blob.get("nat66") or []
-        e.nat64_prefix = blob.get("nat64_prefix") or ""
-        e.nat64_pool = blob.get("nat64_pool") or []
-        e.ztna = blob.get("ztna") or []
-        e.qos = blob.get("qos") or {}
-        e.ips_loaded = bool(blob.get("ips_loaded"))
-        e.zones = blob.get("zones") or {}
-        e.time_ranges = blob.get("time_ranges") or {}
-        e.policies = [SecurityPolicy(**item) for item in (blob.get("sec_policies") or [])]
 
     def note(self, text: str) -> None:
         self.log.append(text)
@@ -448,66 +407,6 @@ class Node(Srv6EvpnMixin):
         # full 插件 + 256M 堆时 set interface l2 bridge 会在 l2fib_table_init 里把 VPP 打成 OOM。
         self.backend.vpp(f"set interface state {spec['vpp']} up")
         self.note(f"dot1q {spec['huawei']} vid {vid}")
-
-    def qos_car(self, spec: dict, cir: int, pir: int) -> None:
-        self.require("qos")
-        name = spec["linux"]
-        self.engine.set_car(name, cir, pir)
-        self.ifs[spec["huawei"]]["car"] = {"cir": cir, "pir": pir}
-        # cir 单位 kbps，与已在本机验证过的 VPP policer CLI 一致。
-        # core 模式若没加载 policer，CLI 不存在。限速仍记在引擎里，不能让出厂配置整段失败。
-        try:
-            self.backend.vpp_ok(
-                f"policer add name {name} cir {cir} cb 10000 rate kbps type 1r2c "
-                "conform-action transmit exceed-action drop"
-            )
-        except CommandError as exc:
-            text = str(exc).lower()
-            if any(tok in text for tok in ("unknown", "parse error", "not found", "no such", "unavailable")):
-                self.note(f"policer unavailable ({exc}); qos car recorded in engine only")
-            else:
-                raise
-
-    # ----- routes -----
-    def add_route(self, family: str, dest: str, mask: str, nh: str, preference: int = 60) -> None:
-        self.require("ipv6_static" if family == "ipv6" else "static")
-        if "/" in dest:
-            cidr = dest
-        elif "." in str(mask) and not str(mask).startswith("255"):
-            cidr = wildcard_to_cidr(dest, mask)
-        else:
-            cidr = f"{dest}/{prefix_len(mask)}"
-        dev = self._dev_for_nh(nh, family)
-        item = {"family": family, "cidr": cidr, "nh": nh, "preference": preference, "dev": dev}
-        self.routes = [r for r in self.routes if not (r["cidr"] == cidr and r["nh"] == nh)]
-        self.routes.append(item)
-        if self.cpbridge:
-            # 只进 FRR：zebra 选路后经 VPP API 下发，动态路由同一条路径
-            kw = "ipv6 route" if family == "ipv6" else "ip route"
-            self.backend.frr_set(f"{kw} {cidr} {nh} {preference}")
-        elif family == "ipv6":
-            self.backend.frr_set(f"ipv6 route {cidr} {nh} {dev} {preference}")
-            self.backend.vpp_ok(f"ip route add {cidr} via {nh} {self._vpp_if(dev)}")
-        else:
-            self.backend.frr_set(f"ip route {cidr} {nh} {dev} {preference}")
-            self.backend.vpp_ok(f"ip route add {cidr} via {nh} {self._vpp_if(dev)}")
-        self.note(f"route {cidr} via {nh}")
-
-    def add_route_if(self, family: str, dest: str, mask: str, spec: dict, gw: str, preference: int = 60) -> None:
-        """ip route-static 网段 掩码 出接口 [下一跳]"""
-        self.require("ipv6_static" if family == "ipv6" else "static")
-        cidr = dest if "/" in dest else f"{dest}/{prefix_len(mask)}"
-        item = {"family": family, "cidr": cidr, "nh": gw or spec["huawei"], "preference": preference,
-                "dev": spec["linux"]}
-        self.routes = [r for r in self.routes if not (r["cidr"] == cidr and r["nh"] == item["nh"])]
-        self.routes.append(item)
-        kw = "ipv6 route" if family == "ipv6" else "ip route"
-        target = f"{gw} {spec['linux']}" if gw else spec["linux"]
-        self.backend.frr_set(f"{kw} {cidr} {target} {preference}")
-        if not self.cpbridge:
-            via = f"via {gw} {spec['vpp']}" if gw else f"via {spec['vpp']}"
-            self.backend.vpp_ok(f"ip route add {cidr} {via}")
-        self.note(f"route {cidr} via {item['nh']}")
 
     def undo_route(self, family: str, cidr: str, nh: str) -> None:
         self.routes = [r for r in self.routes if not (r["cidr"] == cidr and r["nh"] == nh)]
@@ -885,24 +784,27 @@ class Node(Srv6EvpnMixin):
         item = {
             "name": name,
             "peer": peer,
-            "interface": spec["huawei"],
-            "linux": spec["linux"],
+            "interface": spec["huawei"] if spec else "",
+            "linux": spec["linux"] if spec else "",
             "tx": tx,
             "rx": rx,
             "mult": mult,
         }
+        old = next((b for b in self.bfd if b["name"] == name), None)
+        if old and (old["peer"], old.get("linux")) != (peer, item["linux"]):
+            self.remove_bfd(name)  # 对端或接口换了：旧会话先删
         self.bfd = [b for b in self.bfd if b["name"] != name]
         self.bfd.append(item)
         self.backend.frr_set(
             "bfd",
-            f"peer {peer} interface {spec['linux']}",
+            f"peer {peer}" + (f" interface {spec['linux']}" if spec else ""),
             f"transmit-interval {tx}",
             f"receive-interval {rx}",
             f"detect-multiplier {mult}",
             "exit",
             "exit",
         )
-        if self.cpbridge:
+        if self.cpbridge or not spec:
             # bfdd 报文经 VPP punt 收发，会话状态在 FRR
             return
         # VPP BFD 间隔单位是微秒。
@@ -910,6 +812,15 @@ class Node(Srv6EvpnMixin):
             f"bfd udp session add interface {spec['vpp']} local-addr {self._local_on(spec)} "
             f"peer-addr {peer} desired-min-tx {tx * 1000} required-min-rx {rx * 1000} detect-mult {mult}"
         )
+
+    def remove_bfd(self, name: str) -> None:
+        self.require("bfd")
+        b = next((x for x in self.bfd if x["name"] == name), None)
+        if b is None:
+            raise ValueError(f"BFD 会话 {name} 不存在")
+        self.backend.frr_set("bfd", f"no peer {b['peer']}" + (f" interface {b['linux']}" if b.get("linux") else ""),
+                             "exit")
+        self.bfd = [x for x in self.bfd if x["name"] != name]
 
     def _local_on(self, spec: dict) -> str:
         cidr = self.ifs[spec["huawei"]].get("ipv4") or "10.1.1.1/24"
@@ -1094,58 +1005,80 @@ class Node(Srv6EvpnMixin):
         found["steer"] = prefix
         self.note(f"srv6 steer {prefix} policy {policy}")
 
-    def telemetry_interval(self, ms: int) -> None:
-        self.require("telemetry")
-        if ms < TELEMETRY_MIN_MS:
-            raise ValueError(f"Telemetry 最小采样周期为 {TELEMETRY_MIN_MS} ms")
-        self.telemetry_ms = ms
+    # ----- QoS：接口限速（VPP policer，绑定到接口的收/发方向） -----
+    def _car_name(self, spec: dict, dirn: str) -> str:
+        return f"car-{spec['huawei'].replace('/', '-').replace('.', '-')}-{'in' if dirn == 'inbound' else 'out'}"
 
-    # ----- security -----
-    def acl_rule(self, acl: str, rule_id: int, action: str, **kwargs) -> None:
-        self.require("acl")
-        if kwargs.get("zone") or kwargs.get("app") or kwargs.get("time_range"):
-            self.require("secpolicy")
-        rule = AclRule(acl=acl, rule_id=rule_id, action=action, **kwargs)
-        self.engine.add_acl(rule)
-        src = kwargs.get("src") or "0.0.0.0/0"
-        if "/" not in src and src not in ("any", ""):
-            src = f"{src}/32"
-        if src == "any":
-            src = "0.0.0.0/0"
-        self.backend.vpp(
-            f"set acl-plugin acl {action} src {src} proto 0"
-        )
+    def qos_car(self, spec: dict, dirn: str, cir: int, pir: int = 0, cbs: int = 0, pbs: int = 0) -> None:
+        """华为 qos car { inbound | outbound } cir <kbps> [ pir <kbps> ] [ cbs <字节> ] [ pbs <字节> ]：
+        单速双色（只给 cir）超出丢弃；给了 pir 用双速三色（RFC 2698），超出 pir 丢弃、cir~pir 之间放行。"""
+        self.require("qos")
+        if pir and pir < cir:
+            raise CommandError("PIR 不能小于 CIR")
+        cbs = cbs or max(10000, cir * 1000 // 8 // 10)   # 缺省约 100ms 的 CIR 字节数
+        name = self._car_name(spec, dirn)
+        st = self.ifs[spec["huawei"]]
+        cars = st.setdefault("cars", {})
+        if dirn in cars:
+            self._car_unbind(spec, dirn)
+        if pir:
+            pbs = pbs or max(cbs, pir * 1000 // 8 // 10)
+            line = (f"policer add name {name} cir {cir} eir {pir} cb {cbs} eb {pbs} rate kbps type 2r3c-2698 "
+                    "conform-action transmit exceed-action transmit violate-action drop")
+        else:
+            line = (f"policer add name {name} cir {cir} cb {cbs} rate kbps type 1r2c "
+                    "conform-action transmit exceed-action drop")
+        self.backend.vpp_ok(line)
+        self.backend.vpp_ok(f"policer {'input' if dirn == 'inbound' else 'output'} name {name} {spec['vpp']}")
+        cars[dirn] = {"cir": cir, "pir": pir, "cbs": cbs, "pbs": pbs if pir else 0}
+        st.pop("car", None)  # 旧格式（只记录、不生效）
 
-    def _vpp_optional(self, line: str) -> str:
-        try:
-            return self.backend.vpp_ok(line)
-        except CommandError as exc:
-            text = str(exc).lower()
-            if any(tok in text for tok in ("unknown", "parse error", "not found", "no such", "unavailable")):
-                self.note(f"vpp optional skipped ({exc})")
-                return ""
-            raise
+    def _car_unbind(self, spec: dict, dirn: str) -> None:
+        name = self._car_name(spec, dirn)
+        self.backend.vpp_ok(f"policer {'input' if dirn == 'inbound' else 'output'} unapply name {name} {spec['vpp']}")
+        self.backend.vpp_ok(f"policer del name {name}")
 
-    def add_nat66(self, local: str, external: str) -> None:
-        self.require("nat66")
-        self._vpp_optional("nat66 plugin enable")
-        self._vpp_optional(f"nat66 add static mapping local {local} external {external}")
-        self.engine.add_nat66(local, external)
+    def qos_car_undo(self, spec: dict, dirn: str) -> None:
+        self.require("qos")
+        cars = self.ifs[spec["huawei"]].get("cars") or {}
+        if dirn not in cars:
+            raise CommandError(f"接口 {spec['huawei']} 没有配置 {dirn} 方向的 qos car")
+        self._car_unbind(spec, dirn)
+        cars.pop(dirn)
 
-    def add_nat64(self, prefix: str, plen: int, pool_start: str, pool_end: str) -> None:
-        self.require("nat64")
-        self._vpp_optional("nat64 plugin enable")
-        self._vpp_optional(f"nat64 add prefix {prefix}/{plen}")
-        self._vpp_optional(f"nat64 add pool address {pool_start} - {pool_end}")
-        self.engine.set_nat64(f"{prefix}/{plen}", [pool_start, pool_end])
+    def qos_display(self) -> str:
+        """display qos car：配置与转发面里的实际统计（conform/exceed/violate 报文）"""
+        rows = []
+        stats = self.backend.vpp("show policer") or ""
+        for n, st in sorted(self.ifs.items()):
+            for dirn, c in sorted((st.get("cars") or {}).items()):
+                name = self._car_name({"huawei": n}, dirn)
+                blk = ""
+                m = re.search(rf"Name \"?{re.escape(name)}\"?.*?(?=\nName |\Z)", stats, re.S)
+                if m:
+                    blk = m.group(0)
 
-    def add_ztna(self, policy: dict) -> None:
-        self.require("ztna")
-        self.engine.add_ztna(policy)
+                def cnt(kind):
+                    mm = re.search(rf"{kind} (\d+) packets, (\d+) bytes", blk)
+                    return (int(mm.group(1)), int(mm.group(2))) if mm else (0, 0)
 
-    def enable_ips(self) -> int:
-        self.require("ips")
-        return self.engine.load_builtin_signatures()
+                ok, ex, vio = cnt("conform"), cnt("exceed"), cnt("violate")
+                # 单速双色：超出 CIR 即丢（转发面记在 violate）；双速三色：CIR~PIR 之间放行（exceed），超出 PIR 丢（violate）
+                passed = (ok[0] + (ex[0] if c.get("pir") else 0), ok[1] + (ex[1] if c.get("pir") else 0))
+                dropped = (vio[0] + (0 if c.get("pir") else ex[0]), vio[1] + (0 if c.get("pir") else ex[1]))
+                rows += [f" Interface: {n}  Direction: {dirn}",
+                         f"  CIR {c['cir']} kbps  CBS {c['cbs']} bytes" +
+                         (f"  PIR {c['pir']} kbps  PBS {c['pbs']} bytes" if c.get("pir") else ""),
+                         f"  Green  : {ok[0]} packets, {ok[1]} bytes",
+                         *([f"  Yellow : {ex[0]} packets, {ex[1]} bytes"] if c.get("pir") else []),
+                         f"  Passed : {passed[0]} packets, {passed[1]} bytes",
+                         f"  Dropped: {dropped[0]} packets, {dropped[1]} bytes", ""]
+        return "\n".join(rows).rstrip() or "Info: 没有配置接口限速（interface 视图：qos car inbound|outbound cir ...）"
+
+    def nat6_display(self, what: str) -> str:
+        from . import nat6
+
+        return nat6.display(self, what)
 
     # ----- render -----
     def running_config(self) -> str:
@@ -1283,8 +1216,14 @@ class Node(Srv6EvpnMixin):
                 lines.append(f" isis ipv6 enable {self.isis['id']}")
             for x in st.get("extra") or []:
                 lines.append(f" {x}")
-            if st.get("car"):
-                lines.append(f" qos car cir {st['car']['cir']} pir {st['car']['pir']}")
+            for dirn, c in sorted((st.get("cars") or {}).items()):
+                lines.append(f" qos car {dirn} cir {c['cir']}" + (f" pir {c['pir']}" if c.get("pir") else "") +
+                             f" cbs {c['cbs']}" + (f" pbs {c['pbs']}" if c.get("pir") else ""))
+            if st.get("bandwidth"):
+                lines.append(f" bandwidth {st['bandwidth']}")
+            from .nat6 import interface_lines as _nat6_if
+
+            lines.extend(_nat6_if(self, st["huawei"]))
             if not st.get("admin_up", True):
                 lines.append(" shutdown")
             lines.append("#")
@@ -1371,22 +1310,19 @@ class Node(Srv6EvpnMixin):
             for g in self.gen_lines:
                 where = " / ".join(g.get("ctx") or []) or "system"
                 lines.append(f"#  [{where}] {g['hw']}")
+        if self.bfd:
+            lines += ["bfd", "#"]
         for b in self.bfd:
-            lines.append(
-                f"bfd {b['name']} peer {b['peer']} interface {b['interface']} "
-                f"min-tx {b['tx']} min-rx {b['rx']} multiplier {b['mult']}"
-            )
-        for name, inst in self.engine.apn.items():
-            lines.append(f"apn instance {name} id {inst.apn_id}")
-        for name, inst in self.engine.ifit.items():
-            lines.append(f"ifit instance {name} period {inst.period} vpn {inst.vpn}")
-        if p.is_security:
-            for item in self.engine.nat66:
-                lines.append(f"nat66 static local {item['local']} external {item['external']}")
-            if self.engine.nat64_prefix:
-                lines.append(f"nat64 prefix {self.engine.nat64_prefix}")
-        lines.append(f"telemetry sample-interval {self.telemetry_ms}")
-        lines.append("#")
+            lines.append(f"bfd {b['name']} bind peer-ip {b['peer']}" +
+                         (f" interface {b['interface']}" if b.get("interface") else ""))
+            lines += [f" min-tx-interval {b['tx']}", f" min-rx-interval {b['rx']}", f" detect-multiplier {b['mult']}",
+                      "#"]
+        from .nat6 import config_lines as _nat6_lines
+
+        lines.extend(_nat6_lines(self))
+        from .telemetry import config_lines as _tm_lines
+
+        lines.extend(_tm_lines(self))
         from .mgmtcli import running_config as _mgmt_rc
         from .oam import running_config as _oam_rc
 
@@ -1482,16 +1418,6 @@ class Node(Srv6EvpnMixin):
             },
             "profile": self.profile.name,
         }
-
-    def netconf_xml(self) -> str:
-        body = self.running_config().replace("&", "&amp;").replace("<", "&lt;")
-        return (
-            '<data xmlns="urn:ietf:params:xml:ns:netconf:base:1.0">\n'
-            f"<sysname>{self.sysname}</sysname>\n"
-            f"<profile>{self.profile.name}</profile>\n"
-            f"<cli-config>{body}</cli-config>\n"
-            "</data>\n"
-        )
 
 
 def _len_to_mask(plen: int) -> str:

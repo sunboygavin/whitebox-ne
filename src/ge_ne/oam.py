@@ -649,10 +649,9 @@ class OamService:
                                 (f"1.3.6.1.2.1.2.2.1.8.{i}", "i", "1" if up else "2"),
                                 (f"1.3.6.1.2.1.2.2.1.2.{i}", "s", name)])
         self.last_if = cur
-        try:
-            alarms = json.loads((self.root / "alarms.json").read_text(encoding="utf-8"))
-        except Exception:
-            alarms = {}
+        from . import alarms as _alarms
+
+        alarms = _alarms.read(self.root)
         for k, v in alarms.items():
             if k not in self.last_alarms:
                 syslog(self.root, "error" if v.get("severity") in ("critical", "major") else "warning", "ALARM",

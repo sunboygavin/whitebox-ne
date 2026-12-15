@@ -62,10 +62,6 @@ def password_policy(password: str, user: str = "") -> str:
     return ""
 
 
-def default_aaa() -> dict:
-    return {"users": {}, "ssh_users": {}}
-
-
 def ensure_aaa(node) -> dict:
     a = node.aaa if isinstance(node.aaa, dict) else {}
     a.setdefault("users", {})

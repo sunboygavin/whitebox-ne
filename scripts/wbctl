@@ -1,0 +1,11 @@
+#!/bin/bash
+# 白盒网元统筹管理工具。用法：sudo wbctl list | status <网元> | versions | verify | doctor [网元] | diag <网元> | logs ...
+set -euo pipefail
+ROOT="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)"
+export PYTHONPATH="${ROOT}/src${PYTHONPATH:+:$PYTHONPATH}"
+export NE_INSTALL_DIR="${NE_INSTALL_DIR:-$ROOT}"
+PY="${NE_PYTHON:-python3}"
+if [[ "$(id -u)" -ne 0 && "${1:-}" != "versions" ]]; then
+  exec sudo -E PYTHONPATH="$PYTHONPATH" NE_INSTALL_DIR="$NE_INSTALL_DIR" "$PY" -m ge_ne.wbctl "$@"
+fi
+exec "$PY" -m ge_ne.wbctl "$@"

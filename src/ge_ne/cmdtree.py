@@ -28,25 +28,15 @@ KW_HELP = {
     "ssh": "SSH", "startup": "启动文件",
     "binding": "绑定",
     "l2vpn-family": "L2VPN 地址族视图",
-    "evpn": "EVPN",
     "advertise": "发布",
-    "l2vpn": "L2VPN",
-    "segment-routing": "段路由",
-    "locator": "SRv6 Locator",
     "ipv6-prefix": "Locator 前缀",
-    "static": "静态段长度",
     "best-effort": "SRv6 BE（尽力而为，直接封装 VPN SID）",
     "traffic-engineer": "SRv6 TE Policy（按颜色+端点选路）",
     "encapsulation": "封装",
-    "source-address": "封装源地址",
     "segment-list": "段列表",
     "index": "段序号",
     "sid": "段标识",
     "srv6-te": "SRv6 TE",
-    "policy": "策略",
-    "endpoint": "尾端地址",
-    "color": "颜色",
-    "binding-sid": "绑定 SID",
     "candidate-path": "候选路径",
     "weight": "权重",
     "route-policy": "路由策略",
@@ -54,17 +44,10 @@ KW_HELP = {
     "apply": "设置动作",
     "extcommunity": "扩展团体属性",
     "import": "引入",
-    "opcode": "SID 操作码",
-    "end": "End（节点 SID）",
-    "end-dt4": "End.DT4（解封装查 IPv4 VPN 表）",
-    "end-dt6": "End.DT6（解封装查 IPv6 VPN 表）",
     "psp": "倒数第二段弹出 SRH",
     "encap-type": "封装类型",
-    "srv6": "SRv6",
     "steering": "引流",
     "prefix-route": "IP 前缀路由（Type-5）",
-    "routing-table": "路由表",
-    "verbose": "详细信息",
     "topology": "拓扑",
 
     "display": "显示信息",
@@ -159,7 +142,6 @@ KW_HELP = {
     "min-rx-interval": "最小接收间隔(ms)",
     "detect-multiplier": "检测倍数",
     "address": "地址",
-    "dhcp-alloc": "DHCP 获取地址",
     "shutdown": "关闭接口",
     "mtu": "最大传输单元",
     "speed": "速率",
@@ -177,20 +159,17 @@ KW_HELP = {
     "bandwidth": "接口带宽(kbit/s)",
     "ipsec": "IPsec",
     "proposal": "安全提议",
-    "dhcp": "DHCP",
     "select": "选择",
     "global": "全局地址池",
     "network-type": "网络类型",
     "broadcast": "广播",
     "hello": "Hello 间隔",
     "dead": "失效时间",
-    "apn": "APN6",
     "instance": "实例",
     "id": "标识",
     "match": "匹配",
     "protocol": "协议",
     "dest-port": "目的端口",
-    "ifit": "随流检测",
     "period": "周期",
     "flow": "流",
     "telemetry": "遥测",
@@ -204,10 +183,8 @@ KW_HELP = {
     "ntp-service": "NTP 服务",
     "unicast-server": "单播服务器",
     "netconf": "NETCONF",
-    "dns": "DNS",
     "resolve": "动态解析",
     "server": "服务器",
-    "pool": "地址池",
     "mask": "掩码",
     "gateway-list": "网关",
     "transform": "安全协议",
@@ -244,11 +221,8 @@ KW_HELP = {
     "application": "应用",
     "mac-address": "MAC 地址",
     "action": "动作",
-    "ztna": "零信任",
     "user": "用户",
     "min-score": "最低信任分",
-    "ips": "入侵防御",
-    "alg": "应用层网关",
     "version": "版本",
     "current-configuration": "当前配置",
     "saved-configuration": "启动配置",
@@ -581,14 +555,7 @@ COMMON = [
     "display vlan",
     "display evpn",
     "display l2vpn",
-    "display qos car",
-    "display apn",
-    "display ifit",
-    "display nat66",
-    "display nat64",
-    "display ztna",
-    "display ips",
-    "display security engine",
+    "display qos [ car ] [ interface <IFNAME> ]",
     "display security modules",
     "display module",
     "display audit",
@@ -606,13 +573,6 @@ USER = [
     "save",
     "reboot",
     "screen-length 0 [ temporary ]",
-    "diagnose apn inject <STRING>",
-    "diagnose ifit flow <STRING> [ count <1-1000> ]",
-    "diagnose acl <TEXT>",
-    "diagnose nat66 src <X:X::X:X> dst <X:X::X:X>",
-    "diagnose ztna <STRING> <0-100> [ <STRING> ]",
-    "diagnose alg <STRING>",
-    "diagnose ips [ <TEXT> ]",
 ]
 
 SYSTEM = [
@@ -640,33 +600,18 @@ SYSTEM = [
     "ip vpn-instance <STRING>",
     "route-policy <STRING> { permit | deny } node <0-65535>",
     "undo route-policy <STRING>",
-    "acl name <STRING>",
     "evpn vni <1-16777215> rd <RD> rt <RD> mac <STRING> interface <IFNAME>",
     "segment-routing ipv6",
     "segment-routing",
     "bfd",
-    "apn instance <STRING> [ id <1-65535> ]",
-    "ifit instance <STRING>",
-    "telemetry sample-interval <1-3600000>",
-    "dns resolve",
-    "dns server <IPADDR>",
-    "dhcp enable",
-    "ip pool <STRING>",
-    "nat66 static local <X:X::X:X> external <X:X::X:X>",
-    "nat64 prefix <X:X::X:X> [ <0-128> ]",
-    "nat64 pool <A.B.C.D> <A.B.C.D>",
-    "ztna policy <STRING>",
-    "ips enable",
-    "alg enable",
-    "srv6 ti-lfa enable",
-    "tilfa",
+    "bfd <STRING> bind peer-ip <A.B.C.D> [ interface <IFNAME> ]",
+    "undo bfd <STRING>",
 ]
 
 INTERFACE = [
     "description <TEXT>",
     "undo description",
     "ip address <A.B.C.D> <MASK> [ sub ]",
-    "ip address dhcp-alloc",
     "undo ip address [ <A.B.C.D> <MASK> [ sub ] ]",
     "undo ipv6 address [ <X:X::X:X> [ <0-128> ] ]",
     "undo ipv6 address <PREFIX>",
@@ -693,8 +638,10 @@ INTERFACE = [
     "speed { 10 | 100 | 1000 | 10000 | auto }",
     "duplex { full | half | auto }",
     "dot1q termination vid <1-4094>",
-    "qos car cir <8-100000000> [ pir <8-100000000> ]",
+    "qos car { inbound | outbound } cir <8-100000000> [ pir <8-100000000> ] [ cbs <1000-1000000000> ] [ pbs <1000-1000000000> ]",
+    "undo qos car { inbound | outbound }",
     "bandwidth <1-100000000>",
+    "undo bandwidth",
     "isis enable <1-65535>",
     "undo isis enable [ <1-65535> ]",
     "undo isis ipv6 enable [ <1-65535> ]",
@@ -706,7 +653,6 @@ INTERFACE = [
     "ospf network-type { p2p | broadcast }",
     "ospf timer hello <1-65535>",
     "ospf timer dead <1-235926000>",
-    "dhcp select { global | interface }",
 ]
 
 OSPF = [
@@ -803,6 +749,17 @@ SYSTEM += _fw.SYSTEM_PATTERNS
 INTERFACE += _fw.INTERFACE_PATTERNS
 COMMON += _fw.DISPLAY_PATTERNS
 USER += _fw.USER_PATTERNS
+from . import nat6 as _nat6  # noqa: E402
+
+KW_HELP.update({k: v for k, v in _nat6.KW_HELP.items() if k not in KW_HELP})
+SYSTEM += _nat6.SYSTEM_PATTERNS
+INTERFACE += _nat6.INTERFACE_PATTERNS
+COMMON += _nat6.DISPLAY_PATTERNS
+from . import telemetry as _tmy  # noqa: E402
+
+KW_HELP.update({k: v for k, v in _tmy.KW_HELP.items() if k not in KW_HELP})
+SYSTEM += _tmy.SYSTEM_PATTERNS + ["undo telemetry"]
+COMMON += _tmy.DISPLAY_PATTERNS
 from . import l2ext as _l2  # noqa: E402
 
 KW_HELP.update({k: v for k, v in _l2.KW_HELP.items() if k not in KW_HELP})
@@ -937,16 +894,14 @@ VIEWS: dict[str, list[str]] = {
     ],
     "bfd": ["session <STRING> peer <IPADDR> interface <IFNAME>"],
     "bfd-sess": [
+        "commit",
         "min-tx-interval <3-1000>",
         "min-rx-interval <3-1000>",
         "detect-multiplier <3-50>",
     ],
-    "apn": ["match <TEXT>"],
-    "ifit": ["period { 1 | 10 | 30 | 60 }", "flow <TEXT>"],
-    "pool": ["network <A.B.C.D> mask <MASK>", "gateway-list <A.B.C.D>"],
-    "ztna": ["user <STRING>", "min-score <0-100>", "action { permit | deny }"],
     **_ipsec.VIEW_PATTERNS,
     **_fw.VIEW_PATTERNS,
+    **_tmy.VIEW_PATTERNS,
 }
 
 _TREES: dict[tuple, Node] = {}

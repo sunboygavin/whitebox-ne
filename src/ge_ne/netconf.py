@@ -4,8 +4,10 @@
 帧：先 1.0 的 ]]>]]> 结束符交换 hello，双方都支持 base:1.1 时改用 chunked framing。
 
 操作：get、get-config、edit-config、copy-config、delete-config、lock、unlock、
-      close-session、kill-session、commit、discard-changes、validate、get-schema，
-      以及 whitebox-cli:execute-cli。
+      close-session、kill-session、commit、discard-changes、validate、get-schema、
+      create-subscription（RFC 5277 事件通知，流 NETCONF，可带 subtree 过滤），以及 whitebox-cli:execute-cli。
+通知：配置变更（RFC 6470 netconf-config-change，附带 CLI 命令与来源通道）、
+      告警产生/恢复（whitebox-cli:alarm-notification）。订阅后会话照常收发 RPC（interleave）。
 数据库：running（可写）、candidate、startup。
 模型：ietf-system（hostname、NTP）、ietf-interfaces + ietf-ip（描述、开关、MTU、IPv4/IPv6 地址、
       运行状态与统计）、ietf-routing 静态路由（含 RIB 只读）、ietf-netconf-monitoring、
@@ -23,7 +25,6 @@ import ipaddress
 import json
 import re
 import threading
-import time
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
@@ -37,6 +38,8 @@ NS_V4UR = "urn:ietf:params:xml:ns:yang:ietf-ipv4-unicast-routing"
 NS_V6UR = "urn:ietf:params:xml:ns:yang:ietf-ipv6-unicast-routing"
 NS_NCM = "urn:ietf:params:xml:ns:yang:ietf-netconf-monitoring"
 NS_WB = "urn:whitebox:params:xml:ns:yang:whitebox-cli"
+NS_NOTIF = "urn:ietf:params:xml:ns:netconf:notification:1.0"
+NS_NCN = "urn:ietf:params:xml:ns:yang:ietf-netconf-notifications"
 
 YANG_DIR = Path(__file__).with_name("data") / "yang"
 
@@ -52,7 +55,8 @@ MODULES = [
     ("ietf-inet-types", "2013-07-15", "urn:ietf:params:xml:ns:yang:ietf-inet-types", ""),
     ("ietf-yang-types", "2013-07-15", "urn:ietf:params:xml:ns:yang:ietf-yang-types", ""),
     ("ietf-netconf-acm", "2018-02-14", "urn:ietf:params:xml:ns:yang:ietf-netconf-acm", ""),
-    ("whitebox-cli", "2026-12-11", NS_WB, ""),
+    ("ietf-netconf-notifications", "2012-02-06", NS_NCN, ""),
+    ("whitebox-cli", "2026-12-15", NS_WB, ""),
 ]
 
 CAPABILITIES = [
@@ -62,10 +66,13 @@ CAPABILITIES = [
     "urn:ietf:params:netconf:capability:candidate:1.0",
     "urn:ietf:params:netconf:capability:validate:1.1",
     "urn:ietf:params:netconf:capability:startup:1.0",
+    "urn:ietf:params:netconf:capability:notification:1.0",
+    "urn:ietf:params:netconf:capability:interleave:1.0",
 ] + [f"{ns}?module={m}&revision={r}" for m, r, ns, _ in MODULES]
 
 for _p, _u in (("nc", NS_BASE), ("if", NS_IF), ("ianaift", NS_IANAIFT), ("ip", NS_IP), ("sys", NS_SYS),
-               ("rt", NS_RT), ("v4ur", NS_V4UR), ("v6ur", NS_V6UR), ("ncm", NS_NCM), ("wbcli", NS_WB)):
+               ("rt", NS_RT), ("v4ur", NS_V4UR), ("v6ur", NS_V6UR), ("ncm", NS_NCM), ("wbcli", NS_WB),
+               ("ncEvent", NS_NOTIF), ("ncn", NS_NCN)):
     ET.register_namespace(_p, _u)
 
 
@@ -775,6 +782,8 @@ class Session:
         self.in_bad_rpcs = 0
         self.out_errors = 0
         self.closing = False
+        self.send_lock = threading.Lock()
+        self.notif_q = None
         self.sid = self.srv.register(self)
         self.hkey = None
         from . import hub
@@ -821,10 +830,11 @@ class Session:
 
     def send(self, text: str) -> None:
         data = text.encode("utf-8")
-        if self.chunked:
-            self.chan.sendall(b"\n#%d\n" % len(data) + data + b"\n##\n")
-        else:
-            self.chan.sendall(data + b"]]>]]>")
+        with self.send_lock:  # 通知线程与 RPC 应答可能同时发
+            if self.chunked:
+                self.chan.sendall(b"\n#%d\n" % len(data) + data + b"\n##\n")
+            else:
+                self.chan.sendall(data + b"]]>]]>")
 
     # ---------------- 主循环 ----------------
     def run(self) -> None:
@@ -862,6 +872,7 @@ class Session:
         except Exception:  # noqa: BLE001
             pass
         finally:
+            self._stop_notifications()
             self.srv.unregister(self, dropped)
             self._hub_close()
             try:
@@ -870,6 +881,7 @@ class Session:
                 pass
 
     def _kill(self) -> None:
+        self._stop_notifications()
         self.closing = True
         try:
             self.chan.close()
@@ -916,7 +928,7 @@ class Session:
         op = ops[0]
         name = local(op.tag)
         handler = getattr(self, "op_" + name.replace("-", "_"), None)
-        if handler is None or ns_of(op.tag) not in (NS_BASE, NS_NCM, NS_WB):
+        if handler is None or ns_of(op.tag) not in (NS_BASE, NS_NCM, NS_WB, NS_NOTIF):
             return self._error_reply(attrs, RpcError("operation-not-supported", f"不支持的操作 {name}", "protocol"))
         if self.level < 3 and name in ("edit-config", "copy-config", "delete-config", "commit", "lock",
                                        "kill-session", "discard-changes"):
@@ -1324,6 +1336,95 @@ class Session:
                 d.text = text
                 return d
         raise RpcError("invalid-value", f"没有模块 {ident}@{ver or '*'}", "application", {"bad-element": "identifier"})
+
+    # ---------------- 事件通知（RFC 5277） ----------------
+    def op_create_subscription(self, op: ET.Element) -> None:
+        if self.notif_q is not None:
+            raise RpcError("operation-failed", "本会话已经订阅过（RFC 5277：一个会话只能有一个订阅）")
+        stream = _text(_child(op, NS_NOTIF, "stream")) or "NETCONF"
+        if stream != "NETCONF":
+            raise RpcError("invalid-value", f"没有事件流 {stream}（只有 NETCONF）", "application",
+                           {"bad-element": "stream"})
+        if _child(op, NS_NOTIF, "startTime") is not None:
+            raise RpcError("operation-not-supported", "不支持事件回放（startTime）；历史告警用 display alarm history",
+                           "protocol", {"bad-element": "startTime"})
+        if _child(op, NS_NOTIF, "stopTime") is not None:
+            raise RpcError("invalid-value", "stopTime 只能与 startTime 一起用", "protocol", {"bad-element": "stopTime"})
+        flt = _child(op, NS_NOTIF, "filter")
+        if flt is not None and flt.get("type", "subtree") != "subtree":
+            raise RpcError("invalid-value", "只支持 subtree 过滤", "protocol", {"bad-attribute": "type"})
+        from . import alarms
+
+        self.notif_q = alarms.subscribe()
+        threading.Thread(target=self._notify_loop, args=(self.notif_q, flt), name=f"nc-notif-{self.sid}",
+                         daemon=True).start()
+        return None
+
+    def _stop_notifications(self) -> None:
+        q_ = self.notif_q
+        if q_ is not None:
+            from . import alarms
+
+            alarms.unsubscribe(q_)
+            try:
+                q_.put_nowait(None)
+            except Exception:  # noqa: BLE001
+                pass
+
+    @staticmethod
+    def event_xml(ev: dict) -> ET.Element | None:
+        """事件 -> 通知内容元素（不含 <notification>/<eventTime>）"""
+        if ev.get("kind") == "config":
+            src = ev.get("source") or ""
+            chan, _, who = src.partition(":")
+            user, _, host = who.partition("@")
+            el = ET.Element(q(NS_NCN, "netconf-config-change"))
+            cb = ET.SubElement(el, q(NS_NCN, "changed-by"))
+            if chan in ("cli", "startup", "system") and not user:
+                ET.SubElement(cb, q(NS_NCN, "server"))
+            else:
+                ET.SubElement(cb, q(NS_NCN, "username")).text = user or chan
+                ET.SubElement(cb, q(NS_NCN, "session-id")).text = "0"
+                if host:
+                    ET.SubElement(cb, q(NS_NCN, "source-host")).text = host
+            ET.SubElement(el, q(NS_NCN, "datastore")).text = "running"
+            ET.SubElement(el, q(NS_WB, "cli-command")).text = ev.get("command") or ""
+            ET.SubElement(el, q(NS_WB, "channel")).text = chan or "cli"
+            return el
+        if ev.get("kind") == "alarm":
+            el = ET.Element(q(NS_WB, "alarm-notification"))
+            ET.SubElement(el, q(NS_WB, "alarm-name")).text = ev.get("key") or ""
+            ET.SubElement(el, q(NS_WB, "event")).text = ev.get("event") or "raise"
+            ET.SubElement(el, q(NS_WB, "severity")).text = ev.get("severity") or ""
+            ET.SubElement(el, q(NS_WB, "description")).text = ev.get("text") or ""
+            if ev.get("seq") is not None:
+                ET.SubElement(el, q(NS_WB, "sequence")).text = str(ev["seq"])
+            return el
+        return None
+
+    def _notify_loop(self, q_, flt) -> None:
+        while not self.closing:
+            ev = q_.get()
+            if ev is None or self.closing:
+                return
+            body = self.event_xml(ev)
+            if body is None:
+                continue
+            if flt is not None and len(flt):
+                holder = ET.Element("holder")
+                holder.append(body)
+                kept = subtree_filter(holder, flt)
+                if not len(kept):
+                    continue
+                body = list(kept)[0]
+            n = ET.Element(q(NS_NOTIF, "notification"))
+            ET.SubElement(n, q(NS_NOTIF, "eventTime")).text = ev.get("time") or datetime.datetime.now(
+                datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            n.append(body)
+            try:
+                self.send(ET.tostring(n, encoding="unicode"))
+            except Exception:  # noqa: BLE001
+                return
 
     def op_execute_cli(self, op: ET.Element) -> ET.Element:
         cmds = [_text(c) for c in op if local(c.tag) == "command" and _text(c)]
