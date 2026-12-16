@@ -376,7 +376,7 @@ class TelemetryTest(_Base):
 
     def test_validation(self):
         out = self.run_("system-view", "telemetry", "sensor-group A", "sensor-path huawei-xx:foo")
-        self.assertIn("不支持的采样路径", out)
+        self.assertIn("Wrong parameter", out)  # 采样路径只能从支持的路径里选
         out = self.run_("quit", "destination-group D", "ipv4-address 1.1.1.1 port 1 vpn-instance v protocol grpc")
         self.assertIn("管理网", out)
         out = self.run_("quit", "subscription S", "sensor-group NOPE sample-interval 1000")
@@ -521,8 +521,12 @@ class AclTrafficFilterTest(_Base):
         self.assertIn("基本 ACL", out)
         out = self.run_("rule permit source 2001:db8::1")
         self.assertIn("IPv6", out)
-        out = self.run_("quit", "acl ipv6 3001", "rule permit icmp")
-        self.assertIn("icmpv6", out)
+        out = self.run_("quit", "acl ipv6 3001", "rule 7 permit icmp")
+        self.assertNotIn("Error", out)  # IPv6 ACL 里 icmp 是 icmpv6 的缩写（关键字按唯一前缀展开）
+        self.assertIn("rule 7 permit icmpv6", self.cfg())
+        out = self.run_("quit", "acl 3002", "rule permit icmpv6")
+        self.assertIn("IPv4 ACL 里用 icmp", out)
+        out = self.run_("quit", "acl ipv6 3001")
         out = self.run_("rule permit tcp source 10.0.0.0 0.255.0.255")
         self.assertIn("Error", out)
         out = self.run_("undo rule 99")

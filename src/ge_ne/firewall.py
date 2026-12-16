@@ -53,8 +53,8 @@ SERVICES = {
 }
 
 SYSTEM_PATTERNS = [
-    "firewall zone <STRING>",
-    "undo firewall zone <STRING>",
+    "firewall zone <ZONE>",
+    "undo firewall zone <ZONE>",
     "security-policy",
     "nat address-group <0-255> <A.B.C.D> <A.B.C.D>",
     "undo nat address-group <0-255>",
@@ -63,6 +63,20 @@ SYSTEM_PATTERNS = [
     "firewall session aging-time { tcp | udp | icmp } <10-65535>",
     "undo firewall session aging-time { tcp | udp | icmp }",
 ]
+_SVC_PROTO = {0: "任意协议", 1: "ICMP", 6: "TCP", 17: "UDP"}
+
+
+def _svc_help(name: str) -> str:
+    proto, ports = SERVICES[name]
+    if ports is None:
+        return f"预定义服务：{_SVC_PROTO[proto]}"
+    port = str(ports[0]) if ports[0] == ports[1] else f"{ports[0]}-{ports[1]}"
+    return f"预定义服务：{_SVC_PROTO[proto]} 端口 {port}"
+
+
+# ? 帮助里每个预定义服务的说明（service 后面的 tcp/udp/bgp 等与其它命令里的同名关键字含义不同）
+SCOPED_HELP = {("service", k): _svc_help(k) for k in SERVICES}
+SCOPED_HELP[("service", "protocol")] = "自定义服务：协议与端口"
 VIEW_PATTERNS = {
     "zone": [
         "set priority <1-100>",
@@ -70,22 +84,22 @@ VIEW_PATTERNS = {
         "undo add interface <IFNAME>",
     ],
     "secpolicy": [
-        "rule name <STRING>",
-        "undo rule name <STRING>",
+        "rule name <SEC-RULE>",
+        "undo rule name <SEC-RULE>",
         "default action { permit | deny }",
-        "rule move <STRING> { before | after } <STRING>",
+        "rule move <SEC-RULE> { before | after } <SEC-RULE>",
     ],
     "sec-rule": [
-        "source-zone <STRING>",
-        "undo source-zone <STRING>",
-        "destination-zone <STRING>",
-        "undo destination-zone <STRING>",
+        "source-zone <ZONE>",
+        "undo source-zone <ZONE>",
+        "destination-zone <ZONE>",
+        "undo destination-zone <ZONE>",
         "source-address { <A.B.C.D> { <0-32> | mask <MASK> } | <X:X::X:X> <0-128> | any }",
         "undo source-address { <A.B.C.D> { <0-32> | mask <MASK> } | <X:X::X:X> <0-128> | any }",
         "destination-address { <A.B.C.D> { <0-32> | mask <MASK> } | <X:X::X:X> <0-128> | any }",
         "undo destination-address { <A.B.C.D> { <0-32> | mask <MASK> } | <X:X::X:X> <0-128> | any }",
-        "service <STRING>",
-        "undo service <STRING>",
+        "service { " + " | ".join(SERVICES) + " }",
+        "undo service { " + " | ".join(SERVICES) + " }",
         "service protocol { tcp | udp } [ source-port <0-65535> [ to <0-65535> ] ] "
         "[ destination-port <0-65535> [ to <0-65535> ] ]",
         "action { permit | deny }",
@@ -105,8 +119,8 @@ INTERFACE_PATTERNS = [
     "[ inside <A.B.C.D> <1-65535> ]",
 ]
 DISPLAY_PATTERNS = [
-    "display firewall zone [ <STRING> ]",
-    "display security-policy rule { all | name <STRING> }",
+    "display firewall zone [ <ZONE> ]",
+    "display security-policy rule { all | name <SEC-RULE> }",
     "display firewall session table [ verbose ]",
     "display nat session all",
     "display nat server",

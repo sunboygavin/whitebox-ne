@@ -76,8 +76,8 @@ CONNECT_TIMEOUT = 15.0  # TCP 建连与 SSH 握手各自的超时（秒）
 AUTH_TRIES = 3
 
 USER_PATTERNS = [
-    "stelnet @STELNET <A.B.C.D> [ <1-65535> ] [ -vpn-instance <STRING> ]",
-    "stelnet ipv6 @STELNET <X:X::X:X> [ <1-65535> ] [ -vpn-instance <STRING> ]",
+    "stelnet @STELNET <A.B.C.D> [ <1-65535> ] [ -vpn-instance <VPN> ]",
+    "stelnet ipv6 @STELNET <X:X::X:X> [ <1-65535> ] [ -vpn-instance <VPN> ]",
 ]
 OPTSET = [
     ("-a", "<IPADDR>", "指定源 IP 地址"),
@@ -86,7 +86,7 @@ OPTSET = [
 SYSTEM_PATTERNS = [
     "ssh client first-time enable",
     "undo ssh client first-time enable",
-    "ssh client peer <STRING> assign { rsa-key | ecc-key } <STRING>",
+    "ssh client peer <STRING> assign { rsa-key | ecc-key } <PEER-KEY>",
     "undo ssh client peer <STRING> assign { rsa-key | ecc-key }",
 ]
 DISPLAY_PATTERNS = [

@@ -70,12 +70,12 @@ DH_KW = "{ group1 | group2 | group5 | group14 | group15 | group16 | group19 | gr
 SYSTEM_PATTERNS = [
     "ike proposal <1-99>",
     "undo ike proposal <1-99>",
-    "ike peer <STRING>",
-    "undo ike peer <STRING>",
-    "ipsec proposal <STRING>",
-    "undo ipsec proposal <STRING>",
-    "ipsec profile <STRING>",
-    "undo ipsec profile <STRING>",
+    "ike peer <IKE-PEER>",
+    "undo ike peer <IKE-PEER>",
+    "ipsec proposal <IPSEC-PROPOSAL>",
+    "undo ipsec proposal <IPSEC-PROPOSAL>",
+    "ipsec profile <IPSEC-PROFILE>",
+    "undo ipsec profile <IPSEC-PROFILE>",
 ]
 VIEW_PATTERNS = {
     "ike-proposal": [
@@ -120,9 +120,9 @@ VIEW_PATTERNS = {
         "esp authentication-algorithm { sha1 | sha2-256 | sha2-384 | sha2-512 | md5 }",
     ],
     "ipsec-profile": [
-        "ike-peer <STRING>",
+        "ike-peer <IKE-PEER>",
         "undo ike-peer",
-        "proposal <STRING>",
+        "proposal <IPSEC-PROPOSAL>",
         "undo proposal",
         f"pfs {{ dh-group2 | dh-group5 | dh-group14 | dh-group15 | dh-group16 | dh-group19 | dh-group20 }}",
         "undo pfs",
@@ -138,22 +138,22 @@ INTERFACE_PATTERNS = [
     "undo source",
     "destination <A.B.C.D>",
     "undo destination",
-    "ipsec profile <STRING>",
+    "ipsec profile <IPSEC-PROFILE>",
     "undo ipsec profile",
 ]
 DISPLAY_PATTERNS = [
     "display ike proposal [ number <1-99> ]",
-    "display ike peer [ name <STRING> ] [ verbose ]",
+    "display ike peer [ name <IKE-PEER> ] [ verbose ]",
     "display ike sa [ verbose ]",
-    "display ipsec proposal [ name <STRING> ]",
-    "display ipsec profile [ name <STRING> ]",
+    "display ipsec proposal [ name <IPSEC-PROPOSAL> ]",
+    "display ipsec profile [ name <IPSEC-PROFILE> ]",
     "display ipsec sa [ brief ]",
     "display ipsec statistics",
     "display interface tunnel",
 ]
 USER_PATTERNS = [
-    "reset ike sa [ peer <STRING> ]",
-    "reset ipsec sa [ profile <STRING> ]",
+    "reset ike sa [ peer <IKE-PEER> ]",
+    "reset ipsec sa [ profile <IPSEC-PROFILE> ]",
     "reset ipsec statistics",
 ]
 KW_HELP = {

@@ -28,8 +28,8 @@ ACTIVE_NAME = "active.lic"
 _FNAME = re.compile(r"[A-Za-z0-9._-]{1,64}")
 
 USER_PATTERNS = [
-    "license active <STRING>",
-    "license verify <STRING>",
+    "license active <LIC-FILE>",
+    "license verify <LIC-FILE>",
     "license revoke",
 ]
 DISPLAY_PATTERNS = [

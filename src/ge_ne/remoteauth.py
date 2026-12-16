@@ -51,20 +51,20 @@ AUTHOR_MODES = ("hwtacacs", "local", "if-authenticated", "none")
 ACCT_MODES = ("hwtacacs", "radius", "none")
 
 SYSTEM_PATTERNS = [
-    "radius-server template <STRING>",
-    "undo radius-server template <STRING>",
-    "hwtacacs-server template <STRING>",
-    "undo hwtacacs-server template <STRING>",
+    "radius-server template <RADIUS-TMPL>",
+    "undo radius-server template <RADIUS-TMPL>",
+    "hwtacacs-server template <HWTACACS-TMPL>",
+    "undo hwtacacs-server template <HWTACACS-TMPL>",
 ]
 AAA_PATTERNS = [
-    "authentication-scheme <STRING>",
-    "undo authentication-scheme <STRING>",
-    "authorization-scheme <STRING>",
-    "undo authorization-scheme <STRING>",
-    "accounting-scheme <STRING>",
-    "undo accounting-scheme <STRING>",
-    "domain <STRING>",
-    "undo domain <STRING>",
+    "authentication-scheme <AUTHEN-SCHEME>",
+    "undo authentication-scheme <AUTHEN-SCHEME>",
+    "authorization-scheme <AUTHOR-SCHEME>",
+    "undo authorization-scheme <AUTHOR-SCHEME>",
+    "accounting-scheme <ACCT-SCHEME>",
+    "undo accounting-scheme <ACCT-SCHEME>",
+    "domain <DOMAIN>",
+    "undo domain <DOMAIN>",
 ]
 RADIUS_PATTERNS = [
     "radius-server shared-key cipher <STRING>",
@@ -106,27 +106,27 @@ ACCT_PATTERNS = [
     "undo accounting-mode",
 ]
 DOMAIN_PATTERNS = [
-    "authentication-scheme <STRING>",
+    "authentication-scheme <AUTHEN-SCHEME>",
     "undo authentication-scheme",
-    "authorization-scheme <STRING>",
+    "authorization-scheme <AUTHOR-SCHEME>",
     "undo authorization-scheme",
-    "accounting-scheme <STRING>",
+    "accounting-scheme <ACCT-SCHEME>",
     "undo accounting-scheme",
-    "radius-server <STRING>",
+    "radius-server <RADIUS-TMPL>",
     "undo radius-server",
-    "hwtacacs-server <STRING>",
+    "hwtacacs-server <HWTACACS-TMPL>",
     "undo hwtacacs-server",
 ]
 USER_PATTERNS = [
-    "test-aaa <STRING> <STRING> { radius-template | hwtacacs-template } <STRING>",
+    "test-aaa <STRING> <STRING> { radius-template <RADIUS-TMPL> | hwtacacs-template <HWTACACS-TMPL> }",
 ]
 DISPLAY_PATTERNS = [
-    "display radius-server configuration [ template <STRING> ]",
-    "display hwtacacs-server template [ <STRING> ]",
-    "display authentication-scheme [ <STRING> ]",
-    "display authorization-scheme [ <STRING> ]",
-    "display accounting-scheme [ <STRING> ]",
-    "display domain [ name <STRING> ]",
+    "display radius-server configuration [ template <RADIUS-TMPL> ]",
+    "display hwtacacs-server template [ <HWTACACS-TMPL> ]",
+    "display authentication-scheme [ <AUTHEN-SCHEME> ]",
+    "display authorization-scheme [ <AUTHOR-SCHEME> ]",
+    "display accounting-scheme [ <ACCT-SCHEME> ]",
+    "display domain [ name <DOMAIN> ]",
 ]
 VIEWS = {
     "radius-tmpl": RADIUS_PATTERNS,

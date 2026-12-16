@@ -39,13 +39,13 @@ SYSTEM_PATTERNS = [
     "undo snmp-agent sys-info { contact | location }",
     "snmp-agent community { read | write } [ cipher ] <STRING> [ acl <2000-2999> ]",
     "undo snmp-agent community [ cipher ] <STRING>",
-    "snmp-agent group v3 <STRING> { authentication | privacy | noauthentication } "
+    "snmp-agent group v3 <SNMP-GROUP> { authentication | privacy | noauthentication } "
     "[ read-view <STRING> ] [ write-view <STRING> ]",
-    "undo snmp-agent group v3 <STRING>",
-    "snmp-agent usm-user v3 <STRING> group <STRING>",
-    "snmp-agent usm-user v3 <STRING> authentication-mode { sha | sha2-256 | md5 } [ cipher ] <STRING>",
-    "snmp-agent usm-user v3 <STRING> privacy-mode { aes128 | des56 } [ cipher ] <STRING>",
-    "undo snmp-agent usm-user v3 <STRING>",
+    "undo snmp-agent group v3 <SNMP-GROUP>",
+    "snmp-agent usm-user v3 <SNMP-USER> group <SNMP-GROUP>",
+    "snmp-agent usm-user v3 <SNMP-USER> authentication-mode { sha | sha2-256 | md5 } [ cipher ] <STRING>",
+    "snmp-agent usm-user v3 <SNMP-USER> privacy-mode { aes128 | des56 } [ cipher ] <STRING>",
+    "undo snmp-agent usm-user v3 <SNMP-USER>",
     "snmp-agent target-host trap address udp-domain <IPADDR> [ udp-port <1-65535> ] params securityname "
     "[ cipher ] <STRING> [ { v2c | v3 } ] [ { authentication | privacy } ]",
     "undo snmp-agent target-host trap address udp-domain <IPADDR> [ udp-port <1-65535> ]",

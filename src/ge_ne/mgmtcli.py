@@ -23,9 +23,9 @@ SYSTEM_PATTERNS = [
     "undo ssh server port",
     "ssh server-source { all-interface | -i <IFNAME> }",
     "undo ssh server-source { all-interface | -i <IFNAME> }",
-    "ssh user <STRING>",
-    "ssh user <STRING> service-type { stelnet | snetconf | all }",
-    "undo ssh user <STRING>",
+    "ssh user <SSH-USER>",
+    "ssh user <SSH-USER> service-type { stelnet | snetconf | all }",
+    "undo ssh user <SSH-USER>",
     "user-interface vty <0-4> [ <0-4> ]",
     "user-interface console 0",
     "user-interface maximum-vty <1-21>",
@@ -37,13 +37,13 @@ SYSTEM_PATTERNS = [
     "undo netconf",
 ]
 AAA_PATTERNS = [
-    "local-user <STRING> password { irreversible-cipher | cipher } <STRING>",
-    "local-user <STRING> service-type { ssh | terminal | telnet | http | ftp } "
+    "local-user <LOCAL-USER> password { irreversible-cipher | cipher } <STRING>",
+    "local-user <LOCAL-USER> service-type { ssh | terminal | telnet | http | ftp } "
     "[ { ssh | terminal | telnet | http | ftp } ] [ { ssh | terminal | telnet | http | ftp } ] "
     "[ { ssh | terminal | telnet | http | ftp } ]",
-    "local-user <STRING> privilege level <0-15>",
-    "local-user <STRING> state { active | block }",
-    "undo local-user <STRING>",
+    "local-user <LOCAL-USER> privilege level <0-15>",
+    "local-user <LOCAL-USER> state { active | block }",
+    "undo local-user <LOCAL-USER>",
     "local-user wrong-password retry-interval <5-1440> retry-time <3-32> block-time <5-1440>",
     "undo local-user wrong-password",
 ]
@@ -68,10 +68,10 @@ NETCONF_PATTERNS = [
     "undo idle-timeout",
 ]
 DISPLAY_PATTERNS = [
-    "display local-user [ username <STRING> ]",
+    "display local-user [ username <LOCAL-USER> ]",
     "display ssh server status",
     "display ssh server session",
-    "display ssh user-information [ <STRING> ]",
+    "display ssh user-information [ <SSH-USER> ]",
     "display netconf session",
     "display netconf capability",
     "display netconf statistics",

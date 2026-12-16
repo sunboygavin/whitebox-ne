@@ -31,11 +31,11 @@ KEY_TYPES = {"rsa": ("ssh-rsa",), "ecc": ("ecdsa-sha2-nistp256", "ecdsa-sha2-nis
 AUTH_TYPES = ("password", "rsa", "ecc", "password-rsa", "password-ecc", "all")
 
 SYSTEM_PATTERNS = [
-    "{ rsa | ecc } peer-public-key <STRING> [ encoding-type openssh ]",
-    "undo { rsa | ecc } peer-public-key <STRING>",
-    "ssh user <STRING> authentication-type { password | rsa | ecc | password-rsa | password-ecc | all }",
-    "ssh user <STRING> assign { rsa-key | ecc-key } <STRING>",
-    "undo ssh user <STRING> assign { rsa-key | ecc-key }",
+    "{ rsa | ecc } peer-public-key <PEER-KEY> [ encoding-type openssh ]",
+    "undo { rsa | ecc } peer-public-key <PEER-KEY>",
+    "ssh user <SSH-USER> authentication-type { password | rsa | ecc | password-rsa | password-ecc | all }",
+    "ssh user <SSH-USER> assign { rsa-key | ecc-key } <PEER-KEY>",
+    "undo ssh user <SSH-USER> assign { rsa-key | ecc-key }",
 ]
 PUBKEY_PATTERNS = [
     "public-key-code begin",
@@ -47,7 +47,7 @@ CODE_PATTERNS = [
 ]
 DISPLAY_PATTERNS = [
     "display { rsa | ecc } peer-public-key [ brief ]",
-    "display { rsa | ecc } peer-public-key name <STRING>",
+    "display { rsa | ecc } peer-public-key name <PEER-KEY>",
 ]
 KW_HELP = {
     "rsa": "RSA 密钥",

@@ -288,7 +288,49 @@ PARAM_HELP = {
     "<COLOR>": "颜色扩展团体属性，如 0:101",
     "<PREFIX4>": "IPv4 前缀，如 10.1.1.0/24",
     "<PREFIX6>": "IPv6 前缀，如 2001:db8::/64",
+    "<PORT>": "端口号 0-65535 或端口名",
 }
+
+# 引用型参数：取值是设备上已配置对象的名字（VPN 实例、ACL、路由策略……）。
+# 与 <STRING> 一样接受任意名字（新建对象、启动配置回放时对象还没建好都不能拦），
+# 区别是 ? 帮助与 Tab 补全会把设备上已有的对象逐个列出来供选择（取值见 cmdref.values）。
+REFS = {
+    "<VPN>": "VPN 实例名",
+    "<ACL-NAME>": "命名 ACL 名称",
+    "<ACL6-NAME>": "命名 IPv6 ACL 名称",
+    "<ROUTE-POLICY>": "路由策略名",
+    "<LOCATOR>": "SRv6 Locator 名称",
+    "<SEG-LIST>": "SRv6 Segment List 名称",
+    "<TE-POLICY>": "SRv6 TE Policy 名称",
+    "<IKE-PEER>": "IKE 对等体名",
+    "<IPSEC-PROPOSAL>": "IPsec 安全提议名",
+    "<IPSEC-PROFILE>": "IPsec 安全框架名",
+    "<ZONE>": "安全区域名",
+    "<SEC-RULE>": "安全策略规则名",
+    "<SENSOR-GROUP>": "Telemetry 采样组名",
+    "<DEST-GROUP>": "Telemetry 目标组名",
+    "<SUBSCRIPTION>": "Telemetry 订阅名",
+    "<LOCAL-USER>": "本地用户名",
+    "<SSH-USER>": "SSH 用户名",
+    "<AUTHEN-SCHEME>": "认证方案名",
+    "<AUTHOR-SCHEME>": "授权方案名",
+    "<ACCT-SCHEME>": "计费方案名",
+    "<DOMAIN>": "AAA 域名",
+    "<RADIUS-TMPL>": "RADIUS 服务器模板名",
+    "<HWTACACS-TMPL>": "HWTACACS 服务器模板名",
+    "<PEER-KEY>": "对端公钥名",
+    "<SNMP-GROUP>": "SNMPv3 组名",
+    "<SNMP-USER>": "SNMPv3 用户名",
+    "<BFD-NAME>": "BFD 会话名",
+    "<LIC-FILE>": "License 文件名（设备上的文件）",
+    "<CFG-SECTION>": "配置段（取当前配置里的段首关键字）",
+}
+PARAM_HELP.update(REFS)
+PARAM_HELP["<ACL-WC>"] = "反掩码，如 0.0.0.255（0 表示单个主机）"
+
+# 只在某个词后面才有的关键字说明：(前一个词, 关键字) -> 说明。
+# 同一个词在不同位置含义不同时用它（service 后的 bgp 是预定义服务，sensor-path 后是采样路径的说明）
+SCOPED_HELP: dict[tuple[str, str], str] = {}
 
 RANGE_RE = re.compile(r"^<(\d+)-(\d+)>$")
 
@@ -371,6 +413,12 @@ def param_ok(param: str, tok: str) -> bool:
         return tok.isdigit() and 1 <= int(tok) <= 4294967295
     if param == "<AREA>":
         return tok.isdigit() or _is_ipv4(tok)
+    if param == "<ACL-WC>":
+        return tok == "0" or _is_ipv4(tok)
+    if param == "<PORT>":
+        from .acl import PORT_NAMES
+
+        return (tok.isdigit() and int(tok) <= 65535) or tok in PORT_NAMES
     if param == "<IFNAME>":
         return bool(re.match(r"^(GE|GigabitEthernet|LoopBack|Vlanif|Tunnel|ge)[0-9/.]*$", tok, re.I))
     return bool(tok)
@@ -450,7 +498,7 @@ OPTSETS: dict[str, list[tuple[str, str | None, str]]] = {
         ("-t", "<0-65535>", "超时时间（毫秒），缺省 2000"),
         ("-tos", "<0-255>", "IP TOS / Traffic Class"),
         ("-v", None, "显示非本会话的 ICMP 报文（兼容）"),
-        ("-vpn-instance", "<STRING>", "在指定 VPN 实例里探测"),
+        ("-vpn-instance", "<VPN>", "在指定 VPN 实例里探测"),
     ],
     "ROUTE": [
         ("preference", "<1-255>", "路由优先级，缺省 60"),
@@ -465,10 +513,30 @@ OPTSETS: dict[str, list[tuple[str, str | None, str]]] = {
         ("-p", "<1-65535>", "UDP 目的端口起始值，缺省 33434"),
         ("-q", "<1-65535>", "每跳探测次数，缺省 3"),
         ("-tos", "<0-255>", "IP TOS / Traffic Class"),
-        ("-vpn-instance", "<STRING>", "在指定 VPN 实例里探测"),
+        ("-vpn-instance", "<VPN>", "在指定 VPN 实例里探测"),
         ("-w", "<0-65535>", "等待回应的超时时间（毫秒），缺省 5000"),
     ],
 }
+
+
+def _subpattern(kw: Node, param: str, loop: Node) -> None:
+    """选项的参数是一段子模式（如 { <A.B.C.D> [ <WILDCARD> ] | any }）：在 kw 下按子模式建路径，
+    每条路径的末端回到选项环。末端节点后面还有可选词时（地址后面可跟反掩码），先记下，
+    _build 结束时把选项环的关键字并进去（选项环此时才完整）。"""
+    ends: list[Node] = []
+    for seq in _expand(param):
+        n = kw
+        for tok in seq:
+            n = n.children.setdefault(tok, Node(on_native=True))
+        if not any(e is n for e in ends):
+            ends.append(n)
+    for n in ends:
+        loop.rets.append(n)
+        if n.children:
+            loop.mixed.append(n)
+        else:
+            n.children = loop.children
+        n.kwhelp = loop.kwhelp
 
 
 def _optset(hub: Node, name: str) -> Node:
@@ -477,11 +545,14 @@ def _optset(hub: Node, name: str) -> Node:
     loop 只含选项，hub 上原有的其它关键字（如 ping 的 ip/ipv6）不会在选项之后出现。"""
     loop = Node(on_native=True)
     loop.rets = []  # 选项走完后回到 loop 的节点；模式以选项集合结尾时它们都可结束命令
+    loop.mixed = []  # 既回到 loop、自己又有后续词的节点（见 _subpattern）
     for flag, param, text in OPTSETS[name]:
         loop.kwhelp[flag] = text
         hub.kwhelp[flag] = text
         kw = Node(on_native=True)
-        if param == "<TEXT>":
+        if param and (" " in param.strip() or param.startswith("{")):
+            _subpattern(kw, param, loop)
+        elif param == "<TEXT>":
             pn = Node(on_native=True, terminal=True, native=True)
             kw.children[param] = pn
         elif param:
@@ -500,6 +571,7 @@ def _optset(hub: Node, name: str) -> Node:
 
 def _build(patterns: list[str]) -> Node:
     root = Node()
+    all_loops: list[Node] = []
     for pat in patterns:
         for seq in _expand(pat):
             node = root
@@ -512,6 +584,7 @@ def _build(patterns: list[str]) -> Node:
                     loop = loops.get(tok[1:])
                     if loop is None:
                         loop = loops[tok[1:]] = _optset(node, tok[1:])
+                        all_loops.append(loop)
                     hubs.append((node, loop))
                     node = loop
                     continue
@@ -527,6 +600,10 @@ def _build(patterns: list[str]) -> Node:
                 for k, v in loop.children.items():
                     if not k.startswith("-"):
                         hub.children.setdefault(k, v)
+    for loop in all_loops:
+        for n in loop.mixed:
+            for k, v in loop.children.items():
+                n.children.setdefault(k, v)
     return root
 
 
@@ -540,7 +617,7 @@ COMMON = [
     "tracert ipv6 @TRACERT <X:X::X:X>",
     "display version",
     "display current-configuration [ interface [ <IFNAME> ] ]",
-    "display current-configuration configuration <TEXT>",
+    "display current-configuration configuration <CFG-SECTION> [ <TEXT> ]",
     "display saved-configuration",
     "display this",
     "display device",
@@ -575,22 +652,22 @@ COMMON = [
     "display ipv6 neighbors",
     "display srv6 local-sid",
     "display segment-routing ipv6 local-sid",
-    "display srv6-te policy [ <STRING> ]",
+    "display srv6-te policy [ <TE-POLICY> ]",
     "display srv6-te steering",
     "display bgp evpn peer",
     "display bgp vpnv4 all peer",
-    "display bgp vpnv4 vpn-instance <STRING> peer",
+    "display bgp vpnv4 vpn-instance <VPN> peer",
     "display bgp vpnv4 all routing-table",
-    "display bgp vpnv4 vpn-instance <STRING> routing-table",
+    "display bgp vpnv4 vpn-instance <VPN> routing-table",
     "display bgp vpnv6 all peer",
-    "display bgp vpnv6 vpn-instance <STRING> peer",
+    "display bgp vpnv6 vpn-instance <VPN> peer",
     "display bgp vpnv6 all routing-table",
-    "display bgp vpnv6 vpn-instance <STRING> routing-table",
+    "display bgp vpnv6 vpn-instance <VPN> routing-table",
     "display bgp evpn all routing-table [ prefix-route ]",
-    "display ip routing-table vpn-instance <STRING> [ <A.B.C.D> [ <MASK> ] ] [ verbose ]",
-    "display ipv6 routing-table vpn-instance <STRING> [ <X:X::X:X> [ <0-128> ] ] [ verbose ]",
-    "display ip routing-table vpn-instance <STRING> statistics",
-    "display ipv6 routing-table vpn-instance <STRING> statistics",
+    "display ip routing-table vpn-instance <VPN> [ <A.B.C.D> [ <MASK> ] ] [ verbose ]",
+    "display ipv6 routing-table vpn-instance <VPN> [ <X:X::X:X> [ <0-128> ] ] [ verbose ]",
+    "display ip routing-table vpn-instance <VPN> statistics",
+    "display ipv6 routing-table vpn-instance <VPN> statistics",
     "display ip vpn-instance [ verbose ]",
     "display vlan",
     "display evpn",
@@ -620,12 +697,12 @@ SYSTEM = [
     "diagnose",
     "interface <IFNAME>",
     "undo interface <IFNAME>",
-    "ip route-static [ vpn-instance <STRING> ] <A.B.C.D> <MASK> { <A.B.C.D> | <IFNAME> [ <A.B.C.D> ] | NULL0 "
-    "| vpn-instance <STRING> <A.B.C.D> | public <A.B.C.D> } @ROUTE",
-    "ipv6 route-static [ vpn-instance <STRING> ] <X:X::X:X> <0-128> { <X:X::X:X> | <IFNAME> [ <X:X::X:X> ] | NULL0 "
-    "| vpn-instance <STRING> <X:X::X:X> | public <X:X::X:X> } @ROUTE",
-    "undo ip route-static [ vpn-instance <STRING> ] <A.B.C.D> <MASK> [ { <A.B.C.D> | <IFNAME> [ <A.B.C.D> ] | NULL0 } ]",
-    "undo ipv6 route-static [ vpn-instance <STRING> ] <X:X::X:X> <0-128> [ { <X:X::X:X> | <IFNAME> [ <X:X::X:X> ] | NULL0 } ]",
+    "ip route-static [ vpn-instance <VPN> ] <A.B.C.D> <MASK> { <A.B.C.D> | <IFNAME> [ <A.B.C.D> ] | NULL0 "
+    "| vpn-instance <VPN> <A.B.C.D> | public <A.B.C.D> } @ROUTE",
+    "ipv6 route-static [ vpn-instance <VPN> ] <X:X::X:X> <0-128> { <X:X::X:X> | <IFNAME> [ <X:X::X:X> ] | NULL0 "
+    "| vpn-instance <VPN> <X:X::X:X> | public <X:X::X:X> } @ROUTE",
+    "undo ip route-static [ vpn-instance <VPN> ] <A.B.C.D> <MASK> [ { <A.B.C.D> | <IFNAME> [ <A.B.C.D> ] | NULL0 } ]",
+    "undo ipv6 route-static [ vpn-instance <VPN> ] <X:X::X:X> <0-128> [ { <X:X::X:X> | <IFNAME> [ <X:X::X:X> ] | NULL0 } ]",
     "ospf <1-65535> router-id <A.B.C.D>",
     "ospf <1-65535>",
     "undo ospf <1-65535>",
@@ -637,16 +714,16 @@ SYSTEM = [
     "undo isis <1-65535>",
     "rip [ <1-65535> ]",
     "vlan <1-4094>",
-    "ip vpn-instance <STRING>",
-    "undo ip vpn-instance <STRING>",
-    "route-policy <STRING> { permit | deny } node <0-65535>",
-    "undo route-policy <STRING>",
+    "ip vpn-instance <VPN>",
+    "undo ip vpn-instance <VPN>",
+    "route-policy <ROUTE-POLICY> { permit | deny } node <0-65535>",
+    "undo route-policy <ROUTE-POLICY>",
     "evpn vni <1-16777215> rd <RD> rt <RD> mac <STRING> interface <IFNAME>",
     "segment-routing ipv6",
     "segment-routing",
     "bfd",
-    "bfd <STRING> bind peer-ip <A.B.C.D> [ interface <IFNAME> ]",
-    "undo bfd <STRING>",
+    "bfd <BFD-NAME> bind peer-ip <A.B.C.D> [ interface <IFNAME> ]",
+    "undo bfd <BFD-NAME>",
 ]
 
 INTERFACE = [
@@ -687,7 +764,7 @@ INTERFACE = [
     "undo isis enable [ <1-65535> ]",
     "undo isis ipv6 enable [ <1-65535> ]",
     "isis ipv6 enable [ <1-65535> ]",
-    "ip binding vpn-instance <STRING>",
+    "ip binding vpn-instance <VPN>",
     "isis cost <1-16777215>",
     "isis circuit-type p2p",
     "ospf cost <1-65535>",
@@ -725,10 +802,10 @@ BGP = [
     "undo peer <IPADDR> password",
     "ipv4-family unicast",
     "ipv6-family unicast",
-    "ipv4-family vpn-instance <STRING>",
-    "ipv6-family vpn-instance <STRING>",
-    "undo ipv4-family vpn-instance <STRING>",
-    "undo ipv6-family vpn-instance <STRING>",
+    "ipv4-family vpn-instance <VPN>",
+    "ipv6-family vpn-instance <VPN>",
+    "undo ipv4-family vpn-instance <VPN>",
+    "undo ipv6-family vpn-instance <VPN>",
     "l2vpn-family evpn",
     # BGP 视图下的 network 作用于 IPv4 单播地址族（VRP 行为）
     "network <A.B.C.D> [ <MASK> ]",
@@ -762,11 +839,11 @@ BGP_VPN_AF = [
     "undo import-route { direct | static | ospf | ospfv3 | isis | rip } [ <1-65535> ]",
     "advertise l2vpn evpn",
     "undo advertise l2vpn evpn",
-    "segment-routing ipv6 locator <STRING> evpn",
+    "segment-routing ipv6 locator <LOCATOR> evpn",
     "segment-routing ipv6 best-effort evpn",
     "segment-routing ipv6 traffic-engineer evpn",
     "undo segment-routing ipv6 { best-effort | traffic-engineer } evpn",
-    "undo segment-routing ipv6 locator <STRING> evpn",
+    "undo segment-routing ipv6 locator <LOCATOR> evpn",
 ]
 
 ISIS = [
@@ -775,8 +852,8 @@ ISIS = [
     "cost-style wide",
     "import-route { direct | static | ospf | bgp | rip }",
     "undo import-route { direct | static | ospf | bgp | rip }",
-    "segment-routing ipv6 locator <STRING>",
-    "undo segment-routing ipv6 locator <STRING>",
+    "segment-routing ipv6 locator <LOCATOR>",
+    "undo segment-routing ipv6 locator <LOCATOR>",
     "ipv6 enable [ topology { standard | ipv6 } ]",
     "undo ipv6 enable",
 ]
@@ -804,11 +881,14 @@ from . import firewall as _fw  # noqa: E402
 from . import acl as _acl  # noqa: E402
 
 KW_HELP.update({k: v for k, v in _acl.KW_HELP.items() if k not in KW_HELP})
+OPTSETS.update(_acl.OPTSETS)
+SCOPED_HELP.update(_acl.SCOPED_HELP)
 SYSTEM += _acl.SYSTEM_PATTERNS
 INTERFACE += _acl.INTERFACE_PATTERNS
 COMMON += _acl.DISPLAY_PATTERNS
 
 KW_HELP.update({k: v for k, v in _fw.KW_HELP.items() if k not in KW_HELP})
+SCOPED_HELP.update(_fw.SCOPED_HELP)
 SYSTEM += _fw.SYSTEM_PATTERNS
 INTERFACE += _fw.INTERFACE_PATTERNS
 COMMON += _fw.DISPLAY_PATTERNS
@@ -822,6 +902,7 @@ COMMON += _nat6.DISPLAY_PATTERNS
 from . import telemetry as _tmy  # noqa: E402
 
 KW_HELP.update({k: v for k, v in _tmy.KW_HELP.items() if k not in KW_HELP})
+SCOPED_HELP.update(_tmy.SCOPED_HELP)
 SYSTEM += _tmy.SYSTEM_PATTERNS + ["undo telemetry"]
 COMMON += _tmy.DISPLAY_PATTERNS
 from . import l2ext as _l2  # noqa: E402
@@ -923,8 +1004,8 @@ VIEWS: dict[str, list[str]] = {
         "ipv6-family",
         "vpn-target <RD> [ { import-extcommunity | export-extcommunity | both } ] [ evpn ]",
         "undo vpn-target <RD> [ { import-extcommunity | export-extcommunity | both } ] [ evpn ]",
-        "import route-policy <STRING> [ evpn ]",
-        "undo import route-policy <STRING> [ evpn ]",
+        "import route-policy <ROUTE-POLICY> [ evpn ]",
+        "undo import route-policy <ROUTE-POLICY> [ evpn ]",
     ],
     "bgp-evpn": [
         "peer <IPADDR> enable",
@@ -941,21 +1022,22 @@ VIEWS: dict[str, list[str]] = {
         "candidate-path preference <1-65535>",
         "undo candidate-path preference <1-65535>",
     ],
-    "te-cp": ["segment-list <STRING> [ weight <1-4294967295> ]", "undo segment-list <STRING>"],
+    "te-cp": ["segment-list <SEG-LIST> [ weight <1-4294967295> ]", "undo segment-list <SEG-LIST>"],
     "acl": _acl.ACL_VIEW_PATTERNS,
+    **_acl.RULE_VIEWS,
     "srv6": [
         "encapsulation source-address <X:X::X:X>",
-        "locator <STRING> ipv6-prefix <X:X::X:X> <32-120> [ static <0-64> ]",
-        "segment-list <STRING>",
-        "srv6-te policy <STRING> endpoint <X:X::X:X> color <0-4294967295>",
-        "undo srv6-te policy <STRING>",
-        "locator <STRING>",
+        "locator <LOCATOR> ipv6-prefix <X:X::X:X> <32-120> [ static <0-64> ]",
+        "segment-list <SEG-LIST>",
+        "srv6-te policy <TE-POLICY> endpoint <X:X::X:X> color <0-4294967295>",
+        "undo srv6-te policy <TE-POLICY>",
+        "locator <LOCATOR>",
         "policy <STRING> endpoint <X:X::X:X> color <0-4294967295> binding-sid <X:X::X:X> next <X:X::X:X>",
         "steer l3 <PREFIX> policy <STRING>",
     ],
     "locator": [
         "prefix <X:X::X:X> [ <0-128> ]",
-        "opcode <SID> { end | end-dt4 | end-dt6 } [ vpn-instance <STRING> ] [ psp ]",
+        "opcode <SID> { end | end-dt4 | end-dt6 } [ vpn-instance <VPN> ] [ psp ]",
     ],
     "bfd": ["session <STRING> peer <IPADDR> interface <IFNAME>"],
     "bfd-sess": [
@@ -979,7 +1061,12 @@ _PARAM_SAME = {
     "<PREFIX6>": ("<PREFIX>",),
     "<1-4294967295>": ("<AS>",),
     "<1-65535>": ("<AREA>",),
+    "<STRING>": tuple(REFS),
 }
+
+
+# 生成命令（FRR 命令翻译来的）里 <STRING> 前一个词是这些时，按引用型参数处理
+_GEN_REF = {"vpn-instance": "<VPN>", "route-policy": "<ROUTE-POLICY>", "locator": "<LOCATOR>"}
 
 
 def _merge_param(node: "Node", tok: str) -> str:
@@ -1003,8 +1090,12 @@ def tree(view: str, gview: str | None = "") -> Node:
 
             for idx, hw in frrmap.entries_for(gview):
                 node = root
+                prev = ""
                 for tok in hw.split():
+                    if tok == "<STRING>" and prev in _GEN_REF:
+                        tok = _GEN_REF[prev]  # 生成命令里的对象名也列出设备上已有的对象
                     node = node.children.setdefault(_merge_param(node, tok), Node())
+                    prev = tok
                 node.terminal = True
                 node.gen.append((idx, hw))
         _TREES[key] = root
@@ -1032,7 +1123,7 @@ def _param_children(node: Node) -> list[str]:
     return [k for k in node.children if k.startswith("<")]
 
 
-GENERIC = ("<STRING>", "<TEXT>")
+GENERIC = ("<STRING>", "<TEXT>", *REFS)
 
 
 def walk(view: str, tokens: list[str], gview: str | None = "") -> Match:
@@ -1047,8 +1138,10 @@ def walk(view: str, tokens: list[str], gview: str | None = "") -> Match:
 def _candidates(node: Node, tok: str) -> tuple[list[tuple[str, str]], bool]:
     """返回 [(展开后的词, 子节点键)]，以及是否为关键字前缀二义"""
     kws = _kw_children(node)
-    exact = [k for k in kws if k == tok]
-    pref = [k for k in kws if k.startswith(tok.lower())]
+    low = tok.lower()
+    # 关键字不区分大小写（与 VRP 一致；Telemetry 路径里有 cpuInfos 这类大小写混写的词），展开成规范写法
+    exact = [k for k in kws if k == tok] or [k for k in kws if k.lower() == low]
+    pref = [k for k in kws if k.lower().startswith(low)]
     if len(pref) > 1:
         # 手写（华为）关键字只有一个以它开头时，优先于 FRR 全量生成的关键字（dis ip rou → routing-table）
         native = [k for k in pref if node.children[k].on_native]
@@ -1060,7 +1153,7 @@ def _candidates(node: Node, tok: str) -> tuple[list[tuple[str, str]], bool]:
     order = lambda ps: sorted(ps, key=lambda p: not node.children[p].on_native)  # noqa: E731
     cands: list[tuple[str, str]] = []
     if exact:
-        cands.append((tok, tok))
+        cands.append((exact[0], exact[0]))
     if len(pref) == 1 and not typed:
         # 唯一的关键字前缀优先于任意字符串参数（dis ip rou 不被当成名字）
         if not exact:
@@ -1088,12 +1181,12 @@ def _walk(node: Node, tokens: list[str], i: int, out: list[str]) -> Match:
     tok = tokens[i]
     if "<TEXT>" in node.children:
         kws = _kw_children(node)
-        others = [k for k in kws if k.startswith(tok.lower())] + [
+        others = [k for k in kws if k.lower().startswith(tok.lower())] + [
             p for p in _param_children(node) if p != "<TEXT>" and param_ok(p, tok)]
         if not others:
             return Match(True, out + tokens[i:], node.children["<TEXT>"])
     cands, ambiguous = _candidates(node, tok)
-    if "<TEXT>" in node.children and cands and not any(w == tok and k == tok for w, k in cands):
+    if "<TEXT>" in node.children and cands and not any(w == k and w.lower() == tok.lower() for w, k in cands):
         cands.append(("\x00TEXT", "<TEXT>"))
     if not cands:
         return Match(False, out, node, i, ambiguous=ambiguous)
@@ -1118,8 +1211,21 @@ def _kwh(k: str) -> str:
     return frrmap.kw_help(k)
 
 
-def help_lines(view: str, line: str, gview: str | None = "") -> list[tuple[str, str]]:
-    """line 以 ? 结尾。返回 (词, 说明) 列表"""
+def _values(values, param: str) -> list[tuple[str, str]]:
+    """参数的可选取值 [(值, 说明)]：引用型参数取设备上已有的对象，<PORT> 等给出常用名字"""
+    if values is None:
+        return []
+    try:
+        return list(values(param) or [])
+    except Exception:  # noqa: BLE001  取值失败不影响帮助本身
+        return []
+
+
+def help_lines(view: str, line: str, gview: str | None = "", values=None) -> list[tuple[str, str]]:
+    """line 以 ? 结尾。返回 (词, 说明) 列表。
+
+    values(param) -> [(值, 说明)]：参数的可选取值（由 Shell 按设备当前配置提供），
+    列在参数行下面，前面缩进两格，可直接照着输入或 Tab 补全。"""
     body = line[:-1] if line.endswith("?") else line
     tokens = body.split()
     partial = bool(tokens) and not body[-1:].isspace()
@@ -1131,23 +1237,37 @@ def help_lines(view: str, line: str, gview: str | None = "") -> list[tuple[str, 
     if not m.ok or m.node is None:
         return []
     node = m.node
+    last = m.expanded[-1] if m.expanded else ""
     out: list[tuple[str, str]] = []
+
+    def kwh(k: str) -> str:
+        return SCOPED_HELP.get((last, k)) or node.kwhelp.get(k) or _kwh(k)
+
     if partial:
+        low = frag.lower()
         for k in sorted(_kw_children(node)):
-            if k.startswith(frag.lower()):
-                out.append((k, node.kwhelp.get(k) or _kwh(k)))
+            if k.lower().startswith(low):
+                out.append((k, kwh(k)))
+        seen = {w for w, _ in out}
+        for p in sorted(_param_children(node)):
+            for val, desc in _values(values, p):
+                if val.lower().startswith(low) and val not in seen:
+                    seen.add(val)
+                    out.append((val, desc))
         return out
     for k in sorted(_kw_children(node)):
-        out.append((k, node.kwhelp.get(k) or _kwh(k)))
+        out.append((k, kwh(k)))
     for p in sorted(_param_children(node)):
         out.append((p, param_help(p)))
+        for val, desc in _values(values, p):
+            out.append(("  " + val, desc))
     if node.terminal:
         out.append(("<cr>", ""))
     return out
 
 
-def complete(view: str, line: str, gview: str | None = "") -> list[str]:
-    """Tab：返回可补全的候选整行"""
+def complete(view: str, line: str, gview: str | None = "", values=None) -> list[str]:
+    """Tab：返回可补全的候选整行（关键字，以及参数的可选取值）"""
     tokens = line.split()
     if not tokens:
         return [k + " " for k in sorted(_kw_children(tree(view, gview)))]
@@ -1155,14 +1275,19 @@ def complete(view: str, line: str, gview: str | None = "") -> list[str]:
         m = walk(view, tokens, gview)
         if not m.ok or m.node is None:
             return []
-        return [" ".join(m.expanded) + " " + k + " " for k in sorted(_kw_children(m.node))]
+        words = sorted(_kw_children(m.node))
+        for p in sorted(_param_children(m.node)):
+            words += [v for v, _ in _values(values, p) if v not in words]
+        return [" ".join(m.expanded) + " " + k + " " for k in words]
     m = walk(view, tokens[:-1], gview)
     if not m.ok or m.node is None:
         return []
     frag = tokens[-1].lower()
-    cands = [k for k in _kw_children(m.node) if k.startswith(frag)]
+    cands = sorted(k for k in _kw_children(m.node) if k.lower().startswith(frag))
+    for p in sorted(_param_children(m.node)):
+        cands += [v for v, _ in _values(values, p) if v.lower().startswith(frag) and v not in cands]
     prefix = " ".join(m.expanded)
-    return [(prefix + " " if prefix else "") + k + " " for k in sorted(cands)]
+    return [(prefix + " " if prefix else "") + k + " " for k in cands]
 
 
 def expand(view: str, line: str, gview: str | None = "") -> tuple[str, str]:

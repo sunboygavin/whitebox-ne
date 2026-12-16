@@ -55,35 +55,32 @@ KW_HELP = {
 
 SYSTEM_PATTERNS = ["telemetry"]
 TELEMETRY_PATTERNS = [
-    "sensor-group <STRING>",
-    "undo sensor-group <STRING>",
-    "destination-group <STRING>",
-    "undo destination-group <STRING>",
-    "subscription <STRING>",
-    "undo subscription <STRING>",
+    "sensor-group <SENSOR-GROUP>",
+    "undo sensor-group <SENSOR-GROUP>",
+    "destination-group <DEST-GROUP>",
+    "undo destination-group <DEST-GROUP>",
+    "subscription <SUBSCRIPTION>",
+    "undo subscription <SUBSCRIPTION>",
 ]
-SENSOR_PATTERNS = ["sensor-path <TEXT>", "undo sensor-path <TEXT>"]
 DEST_PATTERNS = [
-    "ipv4-address <A.B.C.D> port <1-65535> [ vpn-instance <STRING> ] protocol grpc [ no-tls ]",
-    "ipv6-address <X:X::X:X> port <1-65535> [ vpn-instance <STRING> ] protocol grpc [ no-tls ]",
-    "undo ipv4-address <A.B.C.D> port <1-65535> [ vpn-instance <STRING> ] [ protocol grpc ] [ no-tls ]",
-    "undo ipv6-address <X:X::X:X> port <1-65535> [ vpn-instance <STRING> ] [ protocol grpc ] [ no-tls ]",
+    "ipv4-address <A.B.C.D> port <1-65535> [ vpn-instance <VPN> ] protocol grpc [ no-tls ]",
+    "ipv6-address <X:X::X:X> port <1-65535> [ vpn-instance <VPN> ] protocol grpc [ no-tls ]",
+    "undo ipv4-address <A.B.C.D> port <1-65535> [ vpn-instance <VPN> ] [ protocol grpc ] [ no-tls ]",
+    "undo ipv6-address <X:X::X:X> port <1-65535> [ vpn-instance <VPN> ] [ protocol grpc ] [ no-tls ]",
 ]
 SUB_PATTERNS = [
-    "sensor-group <STRING> [ sample-interval <1-86400000> ]",
-    "undo sensor-group <STRING>",
-    "destination-group <STRING>",
-    "undo destination-group <STRING>",
+    "sensor-group <SENSOR-GROUP> [ sample-interval <1-86400000> ]",
+    "undo sensor-group <SENSOR-GROUP>",
+    "destination-group <DEST-GROUP>",
+    "undo destination-group <DEST-GROUP>",
     "encoding { json | gpb }",
     "undo encoding",
 ]
-VIEW_PATTERNS = {"telemetry": TELEMETRY_PATTERNS, "tm-sensor": SENSOR_PATTERNS, "tm-dest": DEST_PATTERNS,
-                 "tm-sub": SUB_PATTERNS}
 DISPLAY_PATTERNS = [
     "display telemetry sensor-path",
-    "display telemetry sensor [ <STRING> ]",
-    "display telemetry destination [ <STRING> ]",
-    "display telemetry subscription [ <STRING> ]",
+    "display telemetry sensor [ <SENSOR-GROUP> ]",
+    "display telemetry destination [ <DEST-GROUP> ]",
+    "display telemetry subscription [ <SUBSCRIPTION> ]",
 ]
 
 GRPC_METHOD = "/huawei_dialout.gRPCDataservice/dataPublish"
@@ -97,6 +94,14 @@ PATHS = {
     "huawei-devm:devm/memoryInfos/memoryInfo": ("内存占用（系统与转发面主堆）", "memory"),
     "openconfig-bgp:bgp/neighbors/neighbor/state": ("BGP 邻居状态、收到前缀数（全部 VPN 实例）", "bgp"),
 }
+
+# 采样路径只能从本设备支持的路径里选（? 列出全部路径及说明，可缩写、Tab 补全），不能随手填
+_PATH_ALT = "{ " + " | ".join(PATHS) + " }"
+SENSOR_PATTERNS = [f"sensor-path {_PATH_ALT}", f"undo sensor-path {_PATH_ALT}"]
+VIEW_PATTERNS = {"telemetry": TELEMETRY_PATTERNS, "tm-sensor": SENSOR_PATTERNS, "tm-dest": DEST_PATTERNS,
+                 "tm-sub": SUB_PATTERNS}
+# ? 帮助里每条路径的说明：(前一个词, 关键字) -> 说明
+SCOPED_HELP = {("sensor-path", k): v[0] for k, v in PATHS.items()}
 
 
 def _tm(node) -> dict:

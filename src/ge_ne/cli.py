@@ -12,7 +12,7 @@ import time
 import sys
 from pathlib import Path
 
-from . import cmdtree, frrmap
+from . import cmdref, cmdtree, frrmap
 from .backend import CommandError, LiveBackend
 from .node import Node
 from .profile import FeatureDisabled, load_profile
@@ -341,8 +341,8 @@ class Shell:
             return
         # 缩写（dis ver、sys）也要认出查询类/一次性命令：这些不是配置，不进回放记录
         try:
-            full, _ = cmdtree.expand(self._view_before[0] if getattr(self, "_view_before", None) else self.view,
-                                     line, self.gview())
+            full, _ = cmdtree.expand(self.tview(self._view_before[0] if getattr(self, "_view_before", None)
+                                                else self.view), line, self.gview())
         except Exception:  # noqa: BLE001
             full = line
         if full.split()[:1] in (["display"], ["compare"], ["ping"], ["tracert"], ["save"], ["reset"],
@@ -429,6 +429,16 @@ class Shell:
     def gview(self, view: str | None = None) -> str | None:
         return frrmap.gen_view(view or self.view, self.ctx)
 
+    def tview(self, view: str | None = None) -> str:
+        """当前视图用哪棵命令树：多数视图同名；ACL 视图按 ACL 类型（基本/高级、IPv4/IPv6）分树，
+        ? 只列这类 ACL 能写的规则项"""
+        v = view or self.view
+        if v == "acl" and self.ctx.get("acl"):
+            from .acl import tree_view
+
+            return tree_view(self.ctx)
+        return v
+
     def help(self, line: str) -> str:
         try:
             return self._help_impl(line)
@@ -438,7 +448,8 @@ class Shell:
 
     def _help_impl(self, line: str) -> str:
         """line 以 ? 结尾：dis? 列关键字，display ? 列下一级"""
-        return cmdtree.format_help(cmdtree.help_lines(self.view, line, self.gview()))
+        return cmdtree.format_help(cmdtree.help_lines(self.tview(), line, self.gview(),
+                                                      values=cmdref.provider(self.node)))
 
     def complete(self, line: str) -> list[str]:
         try:
@@ -448,13 +459,18 @@ class Shell:
             return []
 
     def _complete_impl(self, line: str) -> list[str]:
-        return cmdtree.complete(self.view, line, self.gview())
+        return cmdtree.complete(self.tview(), line, self.gview(), values=cmdref.provider(self.node))
 
     def _resolve(self, line: str) -> tuple[str, str]:
         """在当前视图展开缩写；当前视图不认识时按 VRP 习惯到上级视图找，找到就退回那一级执行。"""
-        text, err = cmdtree.expand(self.view, line, self.gview())
+        text, err = cmdtree.expand(self.tview(), line, self.gview())
         if not err:
             return text, ""
+        if self.tview() != self.view:
+            # 分类命令树（ACL 规则按基本/高级、IPv4/IPv6 分）不认的，交给兜底树与处理函数给出具体报错
+            ftext, ferr = cmdtree.expand(self.view, line, self.gview())
+            if not ferr:
+                return ftext, ""
         if self.view in ("user",):
             return line, err
         for depth in range(len(self.stack) - 2, 0, -1):
@@ -1162,7 +1178,7 @@ class Shell:
     def _gen_exec(self, line: str) -> str | None:
         """原生命令树没有、由 FRR 命令生成的华为命令：还原成 FRR 命令经 vtysh 执行"""
         tokens = line.split()
-        m = cmdtree.walk(self.view, tokens, self.gview())
+        m = cmdtree.walk(self.tview(), tokens, self.gview())
         node = m.node
         if not m.ok or node is None or not node.terminal or node.native or not node.gen:
             return None

@@ -38,41 +38,125 @@ SYSTEM_PATTERNS = [
     "undo acl ipv6 [ number ] <2000-3999>",
     "undo acl { all | ipv6 all }",
     # 命名 ACL：acl name <名> [ basic | advance | <编号> ]（不写类型为高级 ACL，编号自动分配）
-    "acl name <STRING> [ { basic | advance } ]",
-    "acl name <STRING> <2000-3999>",
-    "acl ipv6 name <STRING> [ { basic | advance } ]",
-    "acl ipv6 name <STRING> <2000-3999>",
-    "undo acl name <STRING>",
-    "undo acl ipv6 name <STRING>",
+    "acl name <ACL-NAME> [ { basic | advance } ]",
+    "acl name <ACL-NAME> <2000-3999>",
+    "acl ipv6 name <ACL6-NAME> [ { basic | advance } ]",
+    "acl ipv6 name <ACL6-NAME> <2000-3999>",
+    "undo acl name <ACL-NAME>",
+    "undo acl ipv6 name <ACL6-NAME>",
 ]
-ACL_VIEW_PATTERNS = [
-    # 规则体由 parse_rule 逐项校验并给出具体报错（协议、地址、通配符、端口、icmp-type）
-    "rule [ <0-4294967294> ] { permit | deny } [ <TEXT> ]",
+# ICMP 报文类型名（与华为 ACL 的 icmp-type 名一致）：名 -> (类型, 代码)
+ICMP_NAMES = {
+    "echo": (8, 0), "echo-reply": (0, 0), "fragmentneed-DFset": (3, 4), "host-redirect": (5, 1),
+    "host-tos-redirect": (5, 3), "host-unreachable": (3, 1), "information-reply": (16, 0),
+    "information-request": (15, 0), "net-redirect": (5, 0), "net-tos-redirect": (5, 2),
+    "net-unreachable": (3, 0), "parameter-problem": (12, 0), "port-unreachable": (3, 3),
+    "protocol-unreachable": (3, 2), "reassembly-timeout": (11, 1), "source-quench": (4, 0),
+    "source-route-failed": (3, 5), "timestamp-reply": (14, 0), "timestamp-request": (13, 0),
+    "ttl-exceeded": (11, 0),
+}
+ICMP6_NAMES = {
+    "echo": (128, 0), "echo-reply": (129, 0), "err-Header-field": (4, 0), "frag-time-exceeded": (3, 1),
+    "hop-limit-exceeded": (3, 0), "host-admin-prohib": (1, 1), "host-unreachable": (1, 3),
+    "neighbor-advertisement": (136, 0), "neighbor-solicitation": (135, 0), "network-unreachable": (1, 0),
+    "packet-too-big": (2, 0), "port-unreachable": (1, 4), "redirect": (137, 0),
+    "router-advertisement": (134, 0), "router-solicitation": (133, 0), "unknown-ipv6-opt": (4, 2),
+    "unknown-next-hdr": (4, 1),
+}
+PROTO4 = ["ip", "icmp", "igmp", "tcp", "udp", "gre", "esp", "ah", "ospf", "pim", "sctp"]
+PROTO6 = ["ipv6", "icmpv6", "tcp", "udp", "gre", "esp", "ah", "ospf", "pim", "sctp"]
+PROTO_HELP = {"ip": "所有 IPv4 报文", "ipv6": "所有 IPv6 报文", "icmp": "ICMP（协议号 1）", "igmp": "IGMP（协议号 2）",
+              "tcp": "TCP（协议号 6）", "udp": "UDP（协议号 17）", "gre": "GRE（协议号 47）", "esp": "ESP（协议号 50）",
+              "ah": "AH（协议号 51）", "icmpv6": "ICMPv6（协议号 58）", "ospf": "OSPF（协议号 89）",
+              "pim": "PIM（协议号 103）", "sctp": "SCTP（协议号 132）"}
+
+# 规则体按 ACL 类型分成四棵命令树（基本 / 高级 × IPv4 / IPv6），? 只列这类 ACL 能写的东西：
+# 基本 ACL 只有源地址；高级 ACL 先选协议，tcp/udp 才有端口，icmp/icmpv6 才有 icmp-type。
+_ADDR4 = "{ <A.B.C.D> [ <ACL-WC> ] | <PREFIX4> | any }"
+_ADDR6 = "{ <X:X::X:X> [ <0-128> ] | <PREFIX6> | any }"
+_PORTS = "{ eq <PORT> | gt <PORT> | lt <PORT> | range <PORT> <PORT> }"
+
+
+def _icmp_alt(names: dict) -> str:
+    return "{ " + " | ".join(names) + " | <0-255> [ <0-255> ] }"
+
+
+def _optsets() -> dict:
+    out = {}
+    for fam, addr, icmp in (("4", _ADDR4, ICMP_NAMES), ("6", _ADDR6, ICMP6_NAMES)):
+        src = ("source", addr, "源地址（any 表示任意）")
+        dst = ("destination", addr, "目的地址（any 表示任意）")
+        frag = ("fragment", None, "只匹配分片报文")
+        ports = [("source-port", _PORTS, "源端口"), ("destination-port", _PORTS, "目的端口")]
+        it = ("icmp-type", _icmp_alt(icmp), "ICMP 报文类型（名字或 类型 代码）")
+        out[f"ACL_B{fam}"] = [src, frag]
+        out[f"ACL_A{fam}"] = [dst, frag, src]
+        out[f"ACL_A{fam}_PORT"] = [dst, ports[1], frag, src, ports[0]]
+        out[f"ACL_A{fam}_ICMP"] = [dst, frag, it, src]
+        out[f"ACL_A{fam}_ANY"] = [dst, ports[1], frag, it, src, ports[0]]
+    return out
+
+
+OPTSETS = _optsets()
+_COMMON_VIEW = [
     "undo rule <0-4294967294>",
     "description <TEXT>",
     "undo description",
     "step <1-20>",
     "undo step",
 ]
+_HEAD = "rule [ <0-4294967294> ] { permit | deny }"
+
+
+def _adv(fam: str, protos: list[str], icmp: str) -> list[str]:
+    plain = [x for x in protos if x not in ("tcp", "udp", icmp)]
+    return [f"{_HEAD} {{ tcp | udp }} @ACL_A{fam}_PORT", f"{_HEAD} {icmp} @ACL_A{fam}_ICMP",
+            f"{_HEAD} {{ {' | '.join(plain)} }} @ACL_A{fam}", f"{_HEAD} <0-255> @ACL_A{fam}_ANY"]
+
+
+RULE_VIEWS = {
+    "acl-basic": [f"{_HEAD} @ACL_B4"] + _COMMON_VIEW,
+    "acl-adv": _adv("4", PROTO4, "icmp") + _COMMON_VIEW,
+    "acl6-basic": [f"{_HEAD} @ACL_B6"] + _COMMON_VIEW,
+    "acl6-adv": _adv("6", PROTO6, "icmpv6") + _COMMON_VIEW,
+}
+# 兜底树（不分类型）：分类树不认的规则交给 parse_rule，给出“基本 ACL 只能匹配源地址”这类具体报错
+ACL_VIEW_PATTERNS = ["rule [ <0-4294967294> ] { permit | deny } [ <TEXT> ]"] + _COMMON_VIEW
+
+
+def tree_view(ctx: dict) -> str:
+    """ACL 视图用哪棵命令树（按当前 ACL 的地址族与编号）"""
+    fam = ctx.get("acl_fam") or "ipv4"
+    try:
+        basic = int(ctx.get("acl") or 3000) < 3000
+    except ValueError:
+        basic = False
+    return ("acl6" if fam == "ipv6" else "acl") + ("-basic" if basic else "-adv")
+
+
+SCOPED_HELP = {(a, k): v for a in ("permit", "deny") for k, v in PROTO_HELP.items()}
+SCOPED_HELP.update({("icmp-type", k): f"类型 {t} 代码 {c}" for k, (t, c) in ICMP_NAMES.items()})
+SCOPED_HELP.update({("icmp-type", k): f"类型 {t} 代码 {c}" for k, (t, c) in ICMP6_NAMES.items()
+                    if k not in ICMP_NAMES})
 INTERFACE_PATTERNS = [
     "traffic-filter { inbound | outbound } acl [ ipv6 ] <2000-3999>",
-    "traffic-filter { inbound | outbound } acl [ ipv6 ] name <STRING>",
+    "traffic-filter { inbound | outbound } acl { name <ACL-NAME> | ipv6 name <ACL6-NAME> }",
     "undo traffic-filter { inbound | outbound } [ ipv6 ]",
     "undo traffic-filter { inbound | outbound } acl [ ipv6 ] <2000-3999>",
-    "undo traffic-filter { inbound | outbound } acl [ ipv6 ] name <STRING>",
+    "undo traffic-filter { inbound | outbound } acl { name <ACL-NAME> | ipv6 name <ACL6-NAME> }",
 ]
 DISPLAY_PATTERNS = [
     "display acl { all | <2000-3999> }",
     "display acl ipv6 { all | <2000-3999> }",
-    "display acl name <STRING>",
-    "display acl ipv6 name <STRING>",
+    "display acl name <ACL-NAME>",
+    "display acl ipv6 name <ACL6-NAME>",
     "display traffic-filter applied-record [ interface <IFNAME> ]",
 ]
 KW_HELP = {
     "traffic-filter": "报文过滤", "inbound": "入方向", "outbound": "出方向", "step": "规则自动编号步长",
     "source-port": "源端口", "destination-port": "目的端口", "eq": "等于", "gt": "大于", "lt": "小于",
     "range": "范围", "icmp-type": "ICMP 类型", "fragment": "分片报文", "applied-record": "应用记录",
-    "icmpv6": "ICMPv6",
+    "icmpv6": "ICMPv6", "any": "任意",
 }
 
 
@@ -233,8 +317,21 @@ def parse_rule(words: list[str], v6: bool, basic: bool) -> dict:
         elif w == "icmp-type":
             if r["proto"] not in (1, 58):
                 raise AclError("只有 icmp / icmpv6 规则能匹配 icmp-type")
+            if i + 1 >= len(words):
+                raise AclError("icmp-type 后面要写类型名或类型号")
+            names = ICMP6_NAMES if v6 else ICMP_NAMES
+            nm = next((k for k in names if k.lower() == words[i + 1].lower()), None)
+            if nm:
+                r["icmp"] = list(names[nm])
+                r["icmp_name"] = nm
+                i += 2
+                continue
+            if not words[i + 1].isdigit() or int(words[i + 1]) > 255:
+                raise AclError(f"ICMP 类型 {words[i + 1]} 不认识（输入 icmp-type ? 查看可选的类型名）")
             t = int(words[i + 1])
             code = int(words[i + 2]) if i + 2 < len(words) and words[i + 2].isdigit() else None
+            if code is not None and code > 255:
+                raise AclError(f"ICMP 代码 {code} 超出 0-255")
             r["icmp"] = [t, code]
             i += 3 if code is not None else 2
         elif w == "fragment":
@@ -261,7 +358,9 @@ def rule_text(r: dict, v6: bool) -> str:
                 out += [kw, str(net.network_address), "0" if net.prefixlen == 32 else str(wc)]
         if r.get(pkey):
             out += [pkw, *_port_text(r[pkey])]
-    if r.get("icmp"):
+    if r.get("icmp_name"):
+        out += ["icmp-type", r["icmp_name"]]
+    elif r.get("icmp"):
         out += ["icmp-type", str(r["icmp"][0])] + ([str(r["icmp"][1])] if r["icmp"][1] is not None else [])
     if r.get("fragment"):
         out.append("fragment")
